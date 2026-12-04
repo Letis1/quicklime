@@ -417,6 +417,10 @@ impl ImageSource for RarSource {
         Some("RAR")
     }
 
+    fn is_sequential_archive(&self) -> bool {
+        true
+    }
+
     fn entry_summaries(&self) -> Vec<EntrySummary> {
         self.data
             .entries

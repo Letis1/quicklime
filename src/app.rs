@@ -8,6 +8,7 @@ use winit::dpi::LogicalSize;
 use winit::event::{ElementState, KeyEvent, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoopProxy};
 use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
+use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::{Fullscreen, Window, WindowId};
 
 use crate::cache::{CacheKey, DEFAULT_CACHE_BUDGET_BYTES, DecodeError, ImageCache, SourceId};
@@ -277,6 +278,7 @@ pub struct QuicklimeApp {
     transform: ViewportTransform,
     last_viewport_rect: ViewportRect,
     last_cursor_pos: Option<[f32; 2]>,
+    wheel_nav_accum: f32,
     modifiers: ModifiersState,
     next_repaint_at: Option<Instant>,
 }
@@ -317,6 +319,7 @@ impl QuicklimeApp {
             transform: ViewportTransform::default(),
             last_viewport_rect: ViewportRect::default(),
             last_cursor_pos: None,
+            wheel_nav_accum: 0.0,
             modifiers: ModifiersState::empty(),
             next_repaint_at: None,
         }
@@ -539,10 +542,12 @@ impl QuicklimeApp {
         empty_message: &str,
     ) {
         self.ui_state.password_prompt = None;
+        self.wheel_nav_accum = 0.0;
         self.source_id = SourceId(self.source_id.0 + 1);
         self.active_archive_path = archive_path;
         self.ui_state.source_label = Some(source_label);
         self.ui_state.active_full_label = None;
+        self.ui_state.source_kind = "Folder";
         self.ui_state.archive_format = source.archive_format();
         self.ui_state.set_entries(source.entry_summaries());
         let is_empty = source.is_empty();
@@ -561,6 +566,7 @@ impl QuicklimeApp {
             self.ui_state.anim_frame_count = 0;
             self.ui_state.anim_playing = false;
             self.ui_state.loading = false;
+            self.ui_state.error_title = Some("No images found".to_owned());
             self.ui_state.error_message = Some(empty_message.to_owned());
             if let Some(gpu) = &mut self.gpu {
                 gpu.frame_renderer.viewport_mut().clear_image();
@@ -586,6 +592,7 @@ impl QuicklimeApp {
         self.ui_state.source_label = None;
         self.ui_state.active_full_label = None;
         self.ui_state.display_name = None;
+        self.ui_state.source_kind = "Folder";
         self.ui_state.archive_format = None;
         self.ui_state.clear_entries();
         self.ui_state.entry_index = 0;
@@ -596,6 +603,7 @@ impl QuicklimeApp {
         self.ui_state.format_name = None;
         self.ui_state.anim_frame_count = 0;
         self.ui_state.anim_playing = false;
+        self.ui_state.error_title = Some("Unable to open source".to_owned());
         self.ui_state.error_message = Some(err.clone());
         self.ui_state.show_toast(err, Duration::from_secs(3));
         if let Some(gpu) = &mut self.gpu {
@@ -656,6 +664,7 @@ impl QuicklimeApp {
         self.ui_state.expand_ancestors_of(index);
         self.ui_state.image_dimensions = None;
         self.ui_state.format_name = None;
+        self.ui_state.error_title = None;
         self.ui_state.error_message = None;
         self.ui_state.anim_frame_index = 0;
         self.ui_state.anim_frame_count = 0;
@@ -696,6 +705,7 @@ impl QuicklimeApp {
                 Ok(scaled) => downscaled_notice = scaled,
                 Err(err) => {
                     self.ui_state.loading = false;
+                    self.ui_state.error_title = Some("Unable to display image".to_owned());
                     self.ui_state.error_message = Some(err);
                     return;
                 }
@@ -706,6 +716,7 @@ impl QuicklimeApp {
         self.anim = AnimPlayback::reset_for_image(img.frames.len(), frame.delay, now);
 
         self.ui_state.loading = false;
+        self.ui_state.error_title = None;
         self.ui_state.error_message = None;
         self.ui_state.image_dimensions = Some((frame.width, frame.height));
         self.ui_state.format_name = Some(img.format_name);
@@ -896,6 +907,7 @@ impl QuicklimeApp {
                     if let Some(archive_path) = self.active_archive_path.clone() {
                         self.open_password_prompt(archive_path, None, Some(self.active_index));
                     } else {
+                        self.ui_state.error_title = Some("Password required".to_owned());
                         self.ui_state.error_message =
                             Some(SourceError::PasswordRequired.to_string());
                     }
@@ -912,12 +924,14 @@ impl QuicklimeApp {
                             Some(self.active_index),
                         );
                     } else {
+                        self.ui_state.error_title = Some("Incorrect password".to_owned());
                         self.ui_state.error_message = Some(SourceError::WrongPassword.to_string());
                     }
                     self.request_redraw();
                 }
                 Err(err) => {
                     self.ui_state.loading = false;
+                    self.ui_state.error_title = Some("Unable to decode image".to_owned());
                     self.ui_state.error_message = Some(err.to_string());
                     if let Some(gpu) = &mut self.gpu {
                         gpu.frame_renderer.viewport_mut().clear_image();
@@ -959,6 +973,15 @@ impl QuicklimeApp {
         Some((frame.width, frame.height, frame.rgba.clone()))
     }
 
+    fn owner_hwnd(&self) -> Option<isize> {
+        let window = self.window.as_ref()?;
+        let handle = window.window_handle().ok()?;
+        match handle.as_raw() {
+            RawWindowHandle::Win32(h) => Some(h.hwnd.get()),
+            _ => None,
+        }
+    }
+
     fn copy_active_image_to_clipboard(&mut self) {
         let Some((width, height, rgba)) = self.export_active_rgba() else {
             self.ui_state
@@ -966,7 +989,7 @@ impl QuicklimeApp {
             self.request_redraw();
             return;
         };
-        match platform::copy_rgba_to_clipboard(width, height, &rgba) {
+        match platform::copy_rgba_to_clipboard(self.owner_hwnd(), width, height, &rgba) {
             Ok(()) => self.ui_state.show_toast(
                 format!("Copied {width}×{height} to clipboard"),
                 Duration::from_secs(2),
@@ -1008,6 +1031,7 @@ impl QuicklimeApp {
                     0,
                     "Clipboard image is empty.",
                 );
+                self.ui_state.source_kind = "Clipboard";
                 self.ui_state
                     .show_toast("Pasted image from clipboard", Duration::from_secs(2));
             }
@@ -1029,6 +1053,7 @@ impl QuicklimeApp {
                             0,
                             "Clipboard image is empty.",
                         );
+                        self.ui_state.source_kind = "Clipboard";
                         self.ui_state.show_toast(
                             format!("Pasted {width}×{height} from clipboard"),
                             Duration::from_secs(2),
@@ -1253,7 +1278,7 @@ impl QuicklimeApp {
                 self.zoom_by(1.0 / ZOOM_STEP_FACTOR, None);
                 true
             }
-            KeyCode::KeyP if !self.modifiers.control_key() => {
+            KeyCode::KeyP if !key_event.repeat && !self.modifiers.control_key() => {
                 self.toggle_anim_play();
                 true
             }
@@ -1265,33 +1290,49 @@ impl QuicklimeApp {
                 self.step_anim_frame(1);
                 true
             }
-            KeyCode::KeyF | KeyCode::F11 if !self.modifiers.control_key() => {
+            KeyCode::KeyF | KeyCode::F11 if !key_event.repeat && !self.modifiers.control_key() => {
                 self.toggle_fullscreen();
                 true
             }
-            KeyCode::Escape if self.ui_state.fullscreen => {
+            KeyCode::Escape if !key_event.repeat && self.ui_state.fullscreen => {
                 self.toggle_fullscreen();
                 true
             }
-            KeyCode::KeyB if !self.modifiers.control_key() && !self.ui_state.fullscreen => {
+            KeyCode::KeyB
+                if !key_event.repeat
+                    && !self.modifiers.control_key()
+                    && !self.ui_state.fullscreen =>
+            {
                 self.ui_state.files_sidebar_open = !self.ui_state.files_sidebar_open;
                 self.request_redraw();
                 true
             }
-            KeyCode::KeyI if !self.modifiers.control_key() && !self.ui_state.fullscreen => {
+            KeyCode::KeyI
+                if !key_event.repeat
+                    && !self.modifiers.control_key()
+                    && !self.ui_state.fullscreen =>
+            {
                 self.ui_state.info_panel_open = !self.ui_state.info_panel_open;
                 self.request_redraw();
                 true
             }
-            KeyCode::KeyC if self.modifiers.control_key() && !self.modifiers.alt_key() => {
+            KeyCode::KeyC
+                if !key_event.repeat
+                    && self.modifiers.control_key()
+                    && !self.modifiers.alt_key() =>
+            {
                 self.copy_active_image_to_clipboard();
                 true
             }
-            KeyCode::KeyV if self.modifiers.control_key() && !self.modifiers.alt_key() => {
+            KeyCode::KeyV
+                if !key_event.repeat
+                    && self.modifiers.control_key()
+                    && !self.modifiers.alt_key() =>
+            {
                 self.paste_from_clipboard();
                 true
             }
-            KeyCode::KeyO if self.modifiers.control_key() => {
+            KeyCode::KeyO if !key_event.repeat && self.modifiers.control_key() => {
                 self.request_open_file_dialog();
                 true
             }
@@ -1338,7 +1379,13 @@ impl QuicklimeApp {
         }
         self.sync_camera_transform();
 
+        let mut actions = ui_output.actions;
+        if ui_output.canvas_double_clicked {
+            actions.push(UiAction::ToggleFullscreen);
+        }
+
         let (Some(window), Some(gpu)) = (&self.window, &mut self.gpu) else {
+            self.handle_ui_actions(actions);
             return;
         };
 
@@ -1354,15 +1401,19 @@ impl QuicklimeApp {
             wgpu::CurrentSurfaceTexture::Lost | wgpu::CurrentSurfaceTexture::Outdated => {
                 gpu.frame_renderer.free_textures(&textures_to_free);
                 gpu.surface.configure(&gpu.device, &gpu.config);
+                self.handle_ui_actions(actions);
+                self.request_redraw();
                 return;
             }
             wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
                 gpu.frame_renderer.free_textures(&textures_to_free);
+                self.handle_ui_actions(actions);
                 return;
             }
             wgpu::CurrentSurfaceTexture::Validation => {
                 gpu.frame_renderer.free_textures(&textures_to_free);
                 eprintln!("surface validation error");
+                self.handle_ui_actions(actions);
                 return;
             }
         };
@@ -1412,10 +1463,6 @@ impl QuicklimeApp {
             None
         };
 
-        let mut actions = ui_output.actions;
-        if ui_output.canvas_double_clicked {
-            actions.push(UiAction::ToggleFullscreen);
-        }
         self.handle_ui_actions(actions);
     }
 }
@@ -1488,6 +1535,7 @@ impl ApplicationHandler<AppEvent> for QuicklimeApp {
     ) {
         if let WindowEvent::ModifiersChanged(mods) = &event {
             self.modifiers = mods.state();
+            self.wheel_nav_accum = 0.0;
         }
         if let WindowEvent::CursorMoved { position, .. } = &event {
             self.last_cursor_pos = Some([position.x as f32, position.y as f32]);
@@ -1503,20 +1551,17 @@ impl ApplicationHandler<AppEvent> for QuicklimeApp {
         {
             let scroll = match delta {
                 MouseScrollDelta::LineDelta(_, y) => *y,
-                MouseScrollDelta::PixelDelta(pos) => pos.y as f32 / 24.0,
+                MouseScrollDelta::PixelDelta(pos) => pos.y as f32 / 40.0,
             };
             if scroll.abs() > f32::EPSILON {
                 if self.modifiers.control_key() {
-                    let factor = if scroll > 0.0 {
-                        ZOOM_STEP_FACTOR
-                    } else {
-                        1.0 / ZOOM_STEP_FACTOR
-                    };
+                    let factor = ZOOM_STEP_FACTOR.powf(scroll.clamp(-8.0, 8.0));
                     self.zoom_by(factor, self.last_cursor_pos);
-                } else if scroll < 0.0 {
-                    self.step_entry(1);
                 } else {
-                    self.step_entry(-1);
+                    let steps = accumulate_wheel_steps(&mut self.wheel_nav_accum, scroll);
+                    if steps != 0 {
+                        self.step_entry(-steps);
+                    }
                 }
                 return;
             }
@@ -1619,6 +1664,19 @@ fn archive_password_key(path: &Path) -> PathBuf {
     }
 }
 
+fn accumulate_wheel_steps(accum: &mut f32, delta: f32) -> isize {
+    if !delta.is_finite() || delta == 0.0 {
+        return 0;
+    }
+    if (*accum > 0.0 && delta < 0.0) || (*accum < 0.0 && delta > 0.0) {
+        *accum = 0.0;
+    }
+    *accum += delta;
+    let steps = *accum as isize;
+    *accum -= steps as f32;
+    steps
+}
+
 fn should_route_wheel_to_viewport(
     cursor_pos: Option<[f32; 2]>,
     viewport_rect: ViewportRect,
@@ -1640,7 +1698,7 @@ fn should_route_wheel_to_viewport(
 mod tests {
     use std::time::{Duration, Instant};
 
-    use super::{AnimPlayback, should_route_wheel_to_viewport};
+    use super::{AnimPlayback, accumulate_wheel_steps, should_route_wheel_to_viewport};
     use crate::codec::{DecodedFrame, LoopCount};
     use crate::render::ViewportRect;
 
@@ -1735,5 +1793,20 @@ mod tests {
         assert!(anim.playing);
         assert!(!anim.completed);
         assert_eq!(anim.frame_index, 0);
+    }
+
+    #[test]
+    fn wheel_accumulator_batches_fine_deltas_and_preserves_remainder() {
+        let mut accum = 0.0;
+        assert_eq!(accumulate_wheel_steps(&mut accum, -0.4), 0);
+        assert_eq!(accumulate_wheel_steps(&mut accum, -0.4), 0);
+        assert_eq!(accumulate_wheel_steps(&mut accum, -0.4), -1);
+        assert!((accum - (-0.2)).abs() < 1e-5);
+
+        // Direction reversal clears stale remainder.
+        assert_eq!(accumulate_wheel_steps(&mut accum, 0.5), 0);
+        assert!((accum - 0.5).abs() < 1e-5);
+        assert_eq!(accumulate_wheel_steps(&mut accum, 2.0), 2);
+        assert!((accum - 0.5).abs() < 1e-5);
     }
 }

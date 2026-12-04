@@ -365,11 +365,13 @@ fn svg_font_db() -> &'static (Arc<resvg::usvg::fontdb::Database>, String) {
 
 fn decode_svg(bytes: &[u8], max_bytes: usize) -> Result<DecodedImage, String> {
     let (fontdb, default_family) = svg_font_db();
-    let opt = resvg::usvg::Options {
+    let mut opt = resvg::usvg::Options {
         fontdb: Arc::clone(fontdb),
         font_family: default_family.clone(),
         ..Default::default()
     };
+    // Disallow relative filesystem image href resolution so untrusted/archive SVGs never probe CWD.
+    opt.image_href_resolver.resolve_string = Box::new(|_, _| None);
     let tree = resvg::usvg::Tree::from_data(bytes, &opt)
         .map_err(|err| format!("SVG parse failed: {err}"))?;
 
@@ -739,10 +741,6 @@ fn collect_image_frames<'a>(
         if out.is_empty() && canvas_bytes > max_bytes {
             return Err("image frame exceeds decoded memory limit".to_owned());
         }
-        if !out.is_empty() && total_bytes.saturating_add(canvas_bytes) > max_bytes {
-            truncated = true;
-            break;
-        }
 
         let Some(frame_res) = frames.next() else {
             break;
@@ -948,6 +946,34 @@ mod tests {
         assert_eq!(decoded.frames.len(), 2);
         assert!(decoded.truncated_frames);
         assert_eq!(decoded.frames[0].delay, Duration::from_millis(100));
+    }
+
+    #[test]
+    fn animation_decode_exact_budget_is_not_marked_truncated() {
+        let mut gif_bytes = Vec::new();
+        {
+            let mut encoder = image::codecs::gif::GifEncoder::new(&mut gif_bytes);
+            for i in 0..2u8 {
+                let frame_img =
+                    image::RgbaImage::from_pixel(3, 3, image::Rgba([i * 80, 120, 200, 255]));
+                let frame = image::Frame::from_parts(
+                    frame_img,
+                    0,
+                    0,
+                    image::Delay::from_numer_denom_ms(100, 1),
+                );
+                encoder.encode_frame(frame).expect("encode gif frame");
+            }
+        }
+
+        // Two 3x3 RGBA frames require exactly 2 * 36 = 72 bytes.
+        let decoded = decode_bytes_with_limit(&gif_bytes, Some("gif"), 72)
+            .expect("exact-budget GIF decode should succeed");
+        assert_eq!(decoded.frames.len(), 2);
+        assert!(
+            !decoded.truncated_frames,
+            "complete animation within exact byte budget must not report truncation"
+        );
     }
 
     #[test]

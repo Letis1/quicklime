@@ -201,8 +201,13 @@ impl ImageCache {
             added = true;
         }
 
+        let sequential = source.is_sequential_archive();
         for offset in [1isize, 2, -1] {
-            let Some(idx) = wrapped_index(active_index, offset, len) else {
+            let Some(idx) = (if sequential {
+                active_index.checked_add_signed(offset).filter(|&i| i < len)
+            } else {
+                wrapped_index(active_index, offset, len)
+            }) else {
                 continue;
             };
             let key = CacheKey {
@@ -517,5 +522,86 @@ mod tests {
             let _ = rx.recv_timeout(remaining);
             let _ = cache.poll_results();
         }
+    }
+
+    #[test]
+    fn sequential_archive_does_not_wrap_prefetch_from_first_entry() {
+        let mut png_bytes = Vec::new();
+        let img = image::RgbaImage::from_pixel(2, 2, image::Rgba([10, 20, 30, 255]));
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(
+                &mut std::io::Cursor::new(&mut png_bytes),
+                image::ImageFormat::Png,
+            )
+            .expect("encode test png");
+
+        struct SequentialSource(Vec<u8>, Arc<Mutex<Vec<usize>>>);
+        impl ImageSource for SequentialSource {
+            fn source_label(&self) -> &str {
+                "seq"
+            }
+            fn len(&self) -> usize {
+                5
+            }
+            fn entry_meta(&self, index: usize) -> Option<EntryMeta> {
+                (index < 5).then(|| EntryMeta {
+                    display_name: format!("{index}.png"),
+                    full_label: format!("{index}.png"),
+                    byte_size: Some(self.0.len() as u64),
+                    extension: Some("png".to_owned()),
+                })
+            }
+            fn read_bytes(&self, index: usize) -> Result<Vec<u8>, SourceError> {
+                self.1.lock().expect("reads lock").push(index);
+                Ok(self.0.clone())
+            }
+            fn entry_path(&self, _index: usize) -> Option<PathBuf> {
+                None
+            }
+            fn is_sequential_archive(&self) -> bool {
+                true
+            }
+        }
+
+        let reads = Arc::new(Mutex::new(Vec::new()));
+        let source: Arc<dyn ImageSource> =
+            Arc::new(SequentialSource(png_bytes, Arc::clone(&reads)));
+        let (tx, rx) = mpsc::channel();
+        let mut cache = ImageCache::with_workers(1024 * 1024, 1, move || {
+            let _ = tx.send(());
+        });
+
+        cache.request_and_prefetch(&source, SourceId(1), 0);
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while cache
+            .get(CacheKey {
+                source_id: SourceId(1),
+                index: 2,
+            })
+            .is_none()
+        {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            assert!(
+                !remaining.is_zero(),
+                "timed out waiting for forward prefetch"
+            );
+            let _ = rx.recv_timeout(remaining);
+            let _ = cache.poll_results();
+        }
+
+        assert!(
+            cache
+                .get(CacheKey {
+                    source_id: SourceId(1),
+                    index: 4,
+                })
+                .is_none(),
+            "sequential archive wrapped around to last entry on index 0"
+        );
+        let recorded = reads.lock().expect("reads lock").clone();
+        assert!(
+            !recorded.contains(&4),
+            "last entry was read during page 1 prefetch: {recorded:?}"
+        );
     }
 }

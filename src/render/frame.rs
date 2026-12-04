@@ -657,4 +657,109 @@ mod tests {
         );
         maybe_dump_png("phase2_tree_cjk", width, height, &rgba);
     }
+
+    #[test]
+    fn headless_1to1_parity_preserves_exact_rgb_columns() {
+        let width = 64u32;
+        let height = 64u32;
+        let rgba_img = [
+            255, 0, 0, 255, // red
+            0, 255, 0, 255, // green
+            0, 0, 255, 255, // blue
+        ];
+        let mut state = UiState {
+            fullscreen: true,
+            active_path: Some(PathBuf::from("parity.png")),
+            ..Default::default()
+        };
+        let (rendered, rect) = render_offscreen_frame(
+            width,
+            height,
+            &mut state,
+            Some((3, 1, &rgba_img)),
+            ViewportTransform {
+                zoom: 1.0,
+                pan_offset: [0.0, 0.0],
+            },
+        );
+        assert_eq!(rect.width, width);
+        assert_eq!(rect.height, height);
+
+        let y = 32usize;
+        let x0 = 31usize;
+        let px = |x: usize| -> [u8; 4] {
+            let idx = (y * width as usize + x) * 4;
+            rendered[idx..idx + 4]
+                .try_into()
+                .expect("pixel slice length 4")
+        };
+        assert_eq!(px(x0), [255, 0, 0, 255], "red column corrupted");
+        assert_eq!(px(x0 + 1), [0, 255, 0, 255], "green column corrupted");
+        assert_eq!(px(x0 + 2), [0, 0, 255, 255], "blue column corrupted");
+    }
+
+    #[test]
+    fn headless_transparent_texel_rgb_does_not_bleed_when_scaled() {
+        let width = 64u32;
+        let height = 64u32;
+
+        let make_img = |transparent_rgb: [u8; 3]| -> Vec<u8> {
+            let mut buf = Vec::with_capacity(4 * 4 * 4);
+            for _y in 0..4 {
+                for x in 0..4 {
+                    if x < 2 {
+                        buf.extend_from_slice(&[255, 0, 0, 255]);
+                    } else {
+                        buf.extend_from_slice(&[
+                            transparent_rgb[0],
+                            transparent_rgb[1],
+                            transparent_rgb[2],
+                            0,
+                        ]);
+                    }
+                }
+            }
+            buf
+        };
+
+        let img_black_alpha0 = make_img([0, 0, 0]);
+        let img_green_alpha0 = make_img([0, 255, 0]);
+
+        for zoom in [1.5f32, 0.5f32] {
+            let mut state_a = UiState {
+                fullscreen: true,
+                active_path: Some(PathBuf::from("alpha_a.png")),
+                ..Default::default()
+            };
+            let mut state_b = UiState {
+                fullscreen: true,
+                active_path: Some(PathBuf::from("alpha_b.png")),
+                ..Default::default()
+            };
+            let (out_a, _) = render_offscreen_frame(
+                width,
+                height,
+                &mut state_a,
+                Some((4, 4, &img_black_alpha0)),
+                ViewportTransform {
+                    zoom,
+                    pan_offset: [0.0, 0.0],
+                },
+            );
+            let (out_b, _) = render_offscreen_frame(
+                width,
+                height,
+                &mut state_b,
+                Some((4, 4, &img_green_alpha0)),
+                ViewportTransform {
+                    zoom,
+                    pan_offset: [0.0, 0.0],
+                },
+            );
+            assert_eq!(
+                out_a, out_b,
+                "fully transparent texel RGB bled into visible pixels at zoom {zoom}"
+            );
+        }
+    }
 }

@@ -27,14 +27,19 @@ pub enum DragOutOutcome {
 }
 
 /// Copies an RGBA8 image to the OS clipboard as both lossless PNG and 24-bit DIB.
-pub fn copy_rgba_to_clipboard(width: u32, height: u32, rgba: &[u8]) -> Result<(), String> {
+pub fn copy_rgba_to_clipboard(
+    owner_hwnd: Option<isize>,
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+) -> Result<(), String> {
     #[cfg(windows)]
     {
-        windows::copy_rgba_to_clipboard(width, height, rgba)
+        windows::copy_rgba_to_clipboard(owner_hwnd, width, height, rgba)
     }
     #[cfg(not(windows))]
     {
-        let _ = (width, height, rgba);
+        let _ = (owner_hwnd, width, height, rgba);
         Err("clipboard copy is only supported on Windows".to_string())
     }
 }
@@ -220,7 +225,7 @@ pub fn dib_to_rgba(dib: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
         return Err(format!("unsupported DIB bit depth {bit_count}bpp"));
     }
 
-    let (masks, mask_bytes_after_header) = if compression == BI_BITFIELDS {
+    let (masks, mask_bytes_after_header, has_explicit_alpha_mask) = if compression == BI_BITFIELDS {
         if header_size >= 56 {
             // BITMAPV4HEADER / BITMAPV5HEADER include channel masks inside the header starting at offset 40.
             let alpha = if header_size >= 108 {
@@ -236,6 +241,7 @@ pub fn dib_to_rgba(dib: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
                     alpha,
                 ],
                 0usize,
+                header_size >= 108 && alpha != 0,
             )
         } else {
             // Legacy 40-byte BITMAPINFOHEADER stores 3 RGB DWORD masks immediately after the header.
@@ -250,10 +256,26 @@ pub fn dib_to_rgba(dib: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
                     0,
                 ],
                 12usize,
+                false,
+            )
+        }
+    } else if header_size >= 108 {
+        let alpha = read_u32_le(dib, 52)?;
+        if alpha != 0 {
+            ([0x00FF_0000, 0x0000_FF00, 0x0000_00FF, alpha], 0usize, true)
+        } else {
+            (
+                [0x00FF_0000, 0x0000_FF00, 0x0000_00FF, 0xFF00_0000],
+                0usize,
+                false,
             )
         }
     } else {
-        ([0x00FF_0000, 0x0000_FF00, 0x0000_00FF, 0xFF00_0000], 0usize)
+        (
+            [0x00FF_0000, 0x0000_FF00, 0x0000_00FF, 0xFF00_0000],
+            0usize,
+            false,
+        )
     };
 
     let palette_bytes = if header_size == 40 {
@@ -286,9 +308,8 @@ pub fn dib_to_rgba(dib: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
         .checked_mul(height as usize)
         .and_then(|px| px.checked_mul(4))
         .ok_or_else(|| "decoded RGBA buffer size overflow".to_string())?;
-    const MAX_CLIPBOARD_BYTES: usize = 512 * 1024 * 1024;
-    if out_len > MAX_CLIPBOARD_BYTES {
-        return Err("clipboard image exceeds 512 MiB limit".to_string());
+    if out_len > crate::codec::MAX_DECODED_IMAGE_BYTES {
+        return Err("clipboard image exceeds 256 MiB limit".to_string());
     }
 
     let mut rgba = vec![0u8; out_len];
@@ -340,8 +361,9 @@ pub fn dib_to_rgba(dib: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
         }
     }
 
-    // Many Windows apps place 32-bit BGRX screenshots on the clipboard with alpha=0 for every pixel.
-    if bit_count == 32 && !saw_nonzero_alpha {
+    // Only promote all-zero alpha for layouts without an explicit V4/V5 alpha mask
+    // (common for legacy 32-bit BGRX screenshots).
+    if bit_count == 32 && !saw_nonzero_alpha && !has_explicit_alpha_mask {
         for px in rgba.as_chunks_mut::<4>().0 {
             px[3] = 255;
         }
@@ -483,6 +505,28 @@ mod tests {
         let (w, h, rgba) = dib_to_rgba(&dib).expect("decode BI_BITFIELDS DIB");
         assert_eq!((w, h), (1, 1));
         assert_eq!(rgba, vec![42, 84, 126, 255]);
+    }
+
+    #[test]
+    fn dibv5_explicit_alpha_mask_preserves_transparent_pixels() {
+        let mut dib = vec![0u8; 124];
+        dib[0..4].copy_from_slice(&124u32.to_le_bytes());
+        dib[4..8].copy_from_slice(&1i32.to_le_bytes());
+        dib[8..12].copy_from_slice(&1i32.to_le_bytes());
+        dib[12..14].copy_from_slice(&1u16.to_le_bytes());
+        dib[14..16].copy_from_slice(&32u16.to_le_bytes());
+        dib[16..20].copy_from_slice(&3u32.to_le_bytes()); // BI_BITFIELDS
+        dib[20..24].copy_from_slice(&4u32.to_le_bytes());
+        dib[40..44].copy_from_slice(&0x00FF_0000u32.to_le_bytes());
+        dib[44..48].copy_from_slice(&0x0000_FF00u32.to_le_bytes());
+        dib[48..52].copy_from_slice(&0x0000_00FFu32.to_le_bytes());
+        dib[52..56].copy_from_slice(&0xFF00_0000u32.to_le_bytes()); // bV4AlphaMask
+        // BGRA transparent red: [B=0, G=0, R=255, A=0]
+        dib.extend_from_slice(&[0, 0, 255, 0]);
+
+        let (w, h, rgba) = dib_to_rgba(&dib).expect("decode DIBV5 with explicit alpha mask");
+        assert_eq!((w, h), (1, 1));
+        assert_eq!(rgba, vec![255, 0, 0, 0]);
     }
 
     #[test]

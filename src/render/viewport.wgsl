@@ -52,6 +52,36 @@ fn cubic_weight(x: f32) -> vec4<f32> {
     return vec4<f32>(w0, w1, w2, w3);
 }
 
+fn load_premul(coord: vec2<i32>, max_coord: vec2<i32>) -> vec4<f32> {
+    let clamped = clamp(coord, vec2<i32>(0), max_coord);
+    let texel = textureLoad(image_texture, clamped, 0);
+    return vec4<f32>(texel.rgb * texel.a, texel.a);
+}
+
+fn sample_nearest_premul(uv: vec2<f32>) -> vec4<f32> {
+    let tex_dims = vec2<i32>(textureDimensions(image_texture));
+    let max_coord = tex_dims - vec2<i32>(1, 1);
+    let coord = vec2<i32>(floor(uv * vec2<f32>(tex_dims)));
+    return load_premul(coord, max_coord);
+}
+
+fn sample_bilinear_premul(uv: vec2<f32>) -> vec4<f32> {
+    let tex_dims = vec2<i32>(textureDimensions(image_texture));
+    let tex_size = vec2<f32>(tex_dims);
+    let coord = uv * tex_size - 0.5;
+    let base = floor(coord);
+    let f = coord - base;
+    let max_coord = tex_dims - vec2<i32>(1, 1);
+    let bx = i32(base.x);
+    let by = i32(base.y);
+
+    let c00 = load_premul(vec2<i32>(bx, by), max_coord);
+    let c10 = load_premul(vec2<i32>(bx + 1, by), max_coord);
+    let c01 = load_premul(vec2<i32>(bx, by + 1), max_coord);
+    let c11 = load_premul(vec2<i32>(bx + 1, by + 1), max_coord);
+    return mix(mix(c00, c10, f.x), mix(c01, c11, f.x), f.y);
+}
+
 fn sample_catmull_rom(uv: vec2<f32>) -> vec4<f32> {
     let tex_dims = vec2<i32>(textureDimensions(image_texture));
     let tex_size = vec2<f32>(tex_dims);
@@ -65,14 +95,16 @@ fn sample_catmull_rom(uv: vec2<f32>) -> vec4<f32> {
     var accum = vec4<f32>(0.0);
     for (var j: i32 = -1; j <= 2; j = j + 1) {
         let wy_j = wy[j + 1];
-        let sy = clamp(i32(base.y) + j, 0, max_coord.y);
+        let sy = i32(base.y) + j;
         for (var i: i32 = -1; i <= 2; i = i + 1) {
-            let sx = clamp(i32(base.x) + i, 0, max_coord.x);
-            let texel = textureLoad(image_texture, vec2<i32>(sx, sy), 0);
+            let sx = i32(base.x) + i;
+            let texel = load_premul(vec2<i32>(sx, sy), max_coord);
             accum = accum + texel * (wx[i + 1] * wy_j);
         }
     }
-    return clamp(accum, vec4<f32>(0.0), vec4<f32>(1.0));
+    let a = clamp(accum.a, 0.0, 1.0);
+    let rgb = clamp(accum.rgb, vec3<f32>(0.0), vec3<f32>(a));
+    return vec4<f32>(rgb, a);
 }
 
 @fragment
@@ -87,23 +119,36 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     let pixel_pos = in.uv * uniforms.viewport_size;
     let center = uniforms.viewport_size * 0.5 + uniforms.pan_offset;
     let scaled_size = uniforms.image_size * uniforms.zoom;
-    let top_left = center - scaled_size * 0.5;
+    let is_one_to_one = abs(uniforms.zoom - 1.0) < 0.0001;
+    let raw_top_left = center - scaled_size * 0.5;
+    // Snap image origin to whole physical pixels at 1:1 and pixel-grid zoom so opposite
+    // image/viewport parities never shift texel centers onto half-pixel boundaries.
+    let top_left = select(raw_top_left, floor(raw_top_left + 0.5), is_one_to_one || uniforms.zoom >= 2.0);
     let img_uv = (pixel_pos - top_left) / scaled_size;
 
     if img_uv.x < 0.0 || img_uv.x > 1.0 || img_uv.y < 0.0 || img_uv.y > 1.0 {
         return vec4<f32>(backdrop, 1.0);
     }
 
+    let tex_dims = vec2<i32>(textureDimensions(image_texture));
+    let max_coord = tex_dims - vec2<i32>(1, 1);
     var sample: vec4<f32>;
-    if uniforms.zoom >= 2.0 {
-        sample = textureSampleLevel(image_texture, nearest_sampler, img_uv, 0.0);
+    if is_one_to_one {
+        if tex_dims.x == i32(uniforms.image_size.x) && tex_dims.y == i32(uniforms.image_size.y) {
+            let texel_coord = vec2<i32>(floor(pixel_pos - top_left));
+            sample = load_premul(texel_coord, max_coord);
+        } else {
+            sample = sample_bilinear_premul(img_uv);
+        }
+    } else if uniforms.zoom >= 2.0 {
+        sample = sample_nearest_premul(img_uv);
     } else if uniforms.zoom < 1.0 {
         sample = sample_catmull_rom(img_uv);
     } else {
-        sample = textureSampleLevel(image_texture, linear_sampler, img_uv, 0.0);
+        sample = sample_bilinear_premul(img_uv);
     }
 
     let bg = checkerboard(pixel_pos);
-    let rgb = mix(bg, sample.rgb, sample.a);
+    let rgb = bg * (1.0 - sample.a) + sample.rgb;
     return vec4<f32>(rgb, 1.0);
 }

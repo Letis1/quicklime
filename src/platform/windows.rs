@@ -6,7 +6,7 @@ use std::time::Duration;
 
 use windows::Win32::Foundation::{
     DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, DRAGDROP_S_USEDEFAULTCURSORS, GlobalFree, HANDLE, HGLOBAL,
-    RPC_E_CHANGED_MODE, S_OK,
+    HWND, RPC_E_CHANGED_MODE, S_OK,
 };
 use windows::Win32::System::Com::IDataObject;
 use windows::Win32::System::DataExchange::{
@@ -56,10 +56,10 @@ impl Drop for OleScope {
 struct ClipboardGuard;
 
 impl ClipboardGuard {
-    fn open() -> Result<Self, String> {
+    fn open(owner: Option<HWND>) -> Result<Self, String> {
         // Retry briefly in case a clipboard manager or OS tool momentarily holds the clipboard lock.
         for attempt in 0..6 {
-            if unsafe { OpenClipboard(None) }.is_ok() {
+            if unsafe { OpenClipboard(owner) }.is_ok() {
                 return Ok(Self);
             }
             if attempt < 5 {
@@ -73,6 +73,43 @@ impl ClipboardGuard {
 impl Drop for ClipboardGuard {
     fn drop(&mut self) {
         let _ = unsafe { CloseClipboard() };
+    }
+}
+
+struct OwnedHGlobal(Option<HGLOBAL>);
+
+impl OwnedHGlobal {
+    fn allocate(bytes: &[u8]) -> Result<Self, String> {
+        let hglobal = unsafe { GlobalAlloc(GMEM_MOVEABLE, bytes.len()) }
+            .map_err(|err| format!("GlobalAlloc failed: {err}"))?;
+        let guard = Self(Some(hglobal));
+
+        let locked = unsafe { GlobalLock(hglobal) };
+        if locked.is_null() {
+            return Err("GlobalLock failed while writing clipboard".to_string());
+        }
+        unsafe {
+            std::ptr::copy_nonoverlapping(bytes.as_ptr(), locked as *mut u8, bytes.len());
+            let _ = GlobalUnlock(hglobal);
+        }
+
+        Ok(guard)
+    }
+
+    fn handle(&self) -> Option<HANDLE> {
+        self.0.map(|h| HANDLE(h.0))
+    }
+
+    fn disarm(&mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for OwnedHGlobal {
+    fn drop(&mut self) {
+        if let Some(hglobal) = self.0.take() {
+            let _ = unsafe { GlobalFree(Some(hglobal)) };
+        }
     }
 }
 
@@ -95,7 +132,17 @@ impl IDropSource_Impl for QuicklimeDropSource_Impl {
     }
 }
 
-pub fn copy_rgba_to_clipboard(width: u32, height: u32, rgba: &[u8]) -> Result<(), String> {
+pub fn copy_rgba_to_clipboard(
+    owner_hwnd: Option<isize>,
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+) -> Result<(), String> {
+    let Some(raw_hwnd) = owner_hwnd else {
+        return Err("clipboard copy requires an active window handle".to_string());
+    };
+    let owner = HWND(raw_hwnd as *mut std::ffi::c_void);
+
     let png_bytes = encode_rgba_to_png(width, height, rgba)?;
     let dib_bytes = rgba_to_dib24(width, height, rgba)?;
 
@@ -104,17 +151,28 @@ pub fn copy_rgba_to_clipboard(width: u32, height: u32, rgba: &[u8]) -> Result<()
         return Err("failed to register PNG clipboard format".to_string());
     }
 
-    let _clipboard = ClipboardGuard::open()?;
+    // Prepare both native allocations before emptying the clipboard so any OOM preserves prior data.
+    let mut png_mem = OwnedHGlobal::allocate(&png_bytes)?;
+    let mut dib_mem = OwnedHGlobal::allocate(&dib_bytes)?;
+
+    // OpenClipboard must bind to an owned HWND so EmptyClipboard assigns ownership and SetClipboardData succeeds.
+    let _clipboard = ClipboardGuard::open(Some(owner))?;
     unsafe { EmptyClipboard() }.map_err(|err| format!("EmptyClipboard failed: {err}"))?;
 
-    set_clipboard_bytes(png_format, &png_bytes)?;
-    set_clipboard_bytes(CF_DIB.0 as u32, &dib_bytes)?;
+    unsafe { SetClipboardData(png_format, png_mem.handle()) }
+        .map_err(|err| format!("SetClipboardData(format={png_format}) failed: {err}"))?;
+    png_mem.disarm();
+
+    unsafe { SetClipboardData(CF_DIB.0 as u32, dib_mem.handle()) }
+        .map_err(|err| format!("SetClipboardData(format={}) failed: {err}", CF_DIB.0))?;
+    dib_mem.disarm();
+
     Ok(())
 }
 
 pub fn read_from_clipboard() -> Result<Option<ClipboardContent>, String> {
     let png_format = unsafe { RegisterClipboardFormatW(w!("PNG")) };
-    let _clipboard = ClipboardGuard::open()?;
+    let _clipboard = ClipboardGuard::open(None)?;
 
     if png_format != 0 && unsafe { IsClipboardFormatAvailable(png_format) }.is_ok() {
         let bytes = read_clipboard_bytes(png_format)?;
@@ -196,29 +254,6 @@ pub fn start_file_drag_out(path: &Path) -> Result<DragOutOutcome, String> {
     }
 }
 
-fn set_clipboard_bytes(format: u32, bytes: &[u8]) -> Result<(), String> {
-    let hglobal = unsafe { GlobalAlloc(GMEM_MOVEABLE, bytes.len()) }
-        .map_err(|err| format!("GlobalAlloc failed: {err}"))?;
-
-    let locked = unsafe { GlobalLock(hglobal) };
-    if locked.is_null() {
-        let _ = unsafe { GlobalFree(Some(hglobal)) };
-        return Err("GlobalLock failed while writing clipboard".to_string());
-    }
-    unsafe {
-        std::ptr::copy_nonoverlapping(bytes.as_ptr(), locked as *mut u8, bytes.len());
-        let _ = GlobalUnlock(hglobal);
-    }
-
-    // SetClipboardData transfers HGLOBAL ownership to Windows on success; free only on error.
-    if let Err(err) = unsafe { SetClipboardData(format, Some(HANDLE(hglobal.0))) } {
-        let _ = unsafe { GlobalFree(Some(hglobal)) };
-        return Err(format!("SetClipboardData(format={format}) failed: {err}"));
-    }
-
-    Ok(())
-}
-
 fn read_clipboard_bytes(format: u32) -> Result<Vec<u8>, String> {
     let handle = unsafe { GetClipboardData(format) }
         .map_err(|err| format!("GetClipboardData(format={format}) failed: {err}"))?;
@@ -226,6 +261,9 @@ fn read_clipboard_bytes(format: u32) -> Result<Vec<u8>, String> {
     let size = unsafe { GlobalSize(hglobal) };
     if size == 0 {
         return Ok(Vec::new());
+    }
+    if size > crate::codec::MAX_DECODED_IMAGE_BYTES {
+        return Err("clipboard payload exceeds 256 MiB limit".to_string());
     }
 
     let locked = unsafe { GlobalLock(hglobal) };

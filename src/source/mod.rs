@@ -72,6 +72,12 @@ pub trait ImageSource: Send + Sync {
         None
     }
 
+    /// Returns true when entries may share a solid sequential compression stream (7z/RAR),
+    /// where wraparound prefetching from the first entry to the last should be suppressed.
+    fn is_sequential_archive(&self) -> bool {
+        false
+    }
+
     /// Returns lightweight entry summaries for the Files inspector drawer.
     fn entry_summaries(&self) -> Vec<EntrySummary> {
         Vec::new()

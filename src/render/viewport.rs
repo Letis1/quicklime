@@ -65,7 +65,8 @@ pub fn compute_effective_zoom(
             }
             let sx = viewport_size[0] as f32 / image_size[0] as f32;
             let sy = viewport_size[1] as f32 / image_size[1] as f32;
-            sx.min(sy).min(1.0).clamp(MIN_ZOOM, MAX_ZOOM)
+            // Allow ultra-wide/tall images to shrink past MIN_ZOOM so Fit never crops.
+            sx.min(sy).clamp(f32::MIN_POSITIVE, 1.0)
         }
     }
 }
@@ -617,6 +618,12 @@ mod tests {
 
         let small = compute_effective_zoom(ZoomMode::FitToWindow, [256, 256], [1000, 800]);
         assert!((small - 1.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn fit_to_window_allows_panoramas_below_manual_min_zoom() {
+        let zoom = compute_effective_zoom(ZoomMode::FitToWindow, [40_000, 400], [600, 600]);
+        assert!((zoom - 0.015).abs() < 1e-5, "expected 0.015, got {zoom}");
     }
 
     #[test]

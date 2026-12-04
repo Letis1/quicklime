@@ -82,6 +82,7 @@ pub struct UiState {
     pub source_label: Option<String>,
     pub active_full_label: Option<String>,
     pub display_name: Option<String>,
+    pub source_kind: &'static str,
     pub archive_format: Option<&'static str>,
     pub entries: Vec<EntrySummary>,
     pub file_tree: Vec<FileTreeNode>,
@@ -99,6 +100,7 @@ pub struct UiState {
     pub zoom_percent: f32,
     pub opening_label: Option<String>,
     pub loading: bool,
+    pub error_title: Option<String>,
     pub error_message: Option<String>,
     pub anim_frame_index: usize,
     pub anim_frame_count: usize,
@@ -114,6 +116,7 @@ impl Default for UiState {
             source_label: None,
             active_full_label: None,
             display_name: None,
+            source_kind: "Folder",
             archive_format: None,
             entries: Vec::new(),
             file_tree: Vec::new(),
@@ -131,6 +134,7 @@ impl Default for UiState {
             zoom_percent: 100.0,
             opening_label: None,
             loading: false,
+            error_title: None,
             error_message: None,
             anim_frame_index: 0,
             anim_frame_count: 0,
@@ -754,7 +758,10 @@ pub fn build_ui(ui: &mut egui::Ui, state: &mut UiState) -> UiFrameOutput {
                         ui.add_space((rect.height() * 0.4).max(0.0));
                         ui.colored_label(
                             Color32::from_rgb(235, 110, 110),
-                            "Unable to decode image",
+                            state
+                                .error_title
+                                .as_deref()
+                                .unwrap_or("Unable to decode image"),
                         );
                         ui.add_space(4.0);
                         ui.weak(err);
@@ -895,7 +902,7 @@ fn build_files_sidebar(ui: &mut egui::Ui, state: &mut UiState, actions: &mut Vec
     ui.horizontal(|ui| {
         ui.strong("Files");
         if total_entries > 0 || state.source_label.is_some() {
-            let tag = state.archive_format.unwrap_or("Folder");
+            let tag = state.archive_format.unwrap_or(state.source_kind);
             ui.weak(format!("{tag} · {total_entries}"));
         }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
