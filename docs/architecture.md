@@ -74,9 +74,9 @@ Built targeting `x86_64-pc-windows-msvc` with a pragmatic mix of pure-Rust crate
 
 ---
 
-## 6. Open Decisions (TBD)
+## 6. Behavioral Decisions
 
-- **Archives in normal folders:** Skip archives during normal folder wheel-scrolling (open explicitly), or allow stepping into archives inline?
-- **`Delete` inside an archive:** Disable single-entry delete with a toast (safest), or support repacking `.zip` archives on entry delete?
-- **Window sizing mode:** Fixed/remembered window size only, or also support MaxView's auto-resize-to-image mode?
-- **Multiple images from Explorer:** Open in a new window, or reuse a single Quicklime instance?
+- **Archives in normal folders:** Folder scrolling visits standalone images only. Archives (`.zip`/`.cbz`, `.7z`/`.cb7`, `.rar`/`.cbr`) are opened explicitly via Explorer double-click, File Open, drag-and-drop, or the archive list.
+- **`Delete` inside an archive:** Single-entry deletion inside archives is disabled and reports a non-intrusive toast (preventing slow/risky repacking). Deleting the archive file itself is only available through an explicit action.
+- **Window sizing:** Fixed / remembered window size only — no automatic window resizing when stepping through images. Images scale to fit inside the viewport.
+- **Multiple images from Explorer:** Opening another image spawns a new window by default (making side-by-side comparison easy), with an optional single-instance mode planned later.
