@@ -366,28 +366,16 @@ impl QuicklimeApp {
 
         self.open_generation += 1;
         let generation = self.open_generation;
+        self.ui_state.password_prompt = None;
         self.ui_state.opening_label = Some("Scanning folder...".to_owned());
         self.ui_state.loading = true;
         self.ui_state.error_message = None;
         self.request_redraw();
 
-        let results = Arc::clone(&self.open_results);
-        let proxy = self.proxy.clone();
-        std::thread::Builder::new()
-            .name("quicklime-open".to_owned())
-            .spawn(move || {
-                let res = FolderSource::open(&path);
-                results
-                    .lock()
-                    .expect("open results lock poisoned")
-                    .push(OpenOutcome {
-                        generation,
-                        path,
-                        result: OpenResult::Folder(res),
-                    });
-                let _ = proxy.send_event(AppEvent::SourceOpened);
-            })
-            .expect("failed to spawn folder open worker");
+        let worker_path = path.clone();
+        self.spawn_open_worker(path, generation, move || {
+            OpenResult::Folder(FolderSource::open(&worker_path))
+        });
     }
 
     fn open_archive_path(
@@ -417,27 +405,47 @@ impl QuicklimeApp {
         self.ui_state.error_message = None;
         self.request_redraw();
 
+        let worker_path = abs_path.clone();
+        self.spawn_open_worker(abs_path, generation, move || {
+            let res = archive::open_archive(&worker_path, worker_pw.as_deref());
+            OpenResult::Archive {
+                explicit_password,
+                resume_entry_index,
+                result: res,
+            }
+        });
+    }
+
+    fn spawn_open_worker(
+        &mut self,
+        path: PathBuf,
+        generation: u64,
+        task: impl FnOnce() -> OpenResult + Send + 'static,
+    ) {
         let results = Arc::clone(&self.open_results);
         let proxy = self.proxy.clone();
-        std::thread::Builder::new()
+        let err_path = path.clone();
+        let spawn_res = std::thread::Builder::new()
             .name("quicklime-open".to_owned())
             .spawn(move || {
-                let res = archive::open_archive(&abs_path, worker_pw.as_deref());
-                results
-                    .lock()
-                    .expect("open results lock poisoned")
-                    .push(OpenOutcome {
+                let result = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(task)) {
+                    Ok(res) => res,
+                    Err(_) => OpenResult::Folder(Err(
+                        "unexpected internal error while opening path".to_owned(),
+                    )),
+                };
+                if let Ok(mut guard) = results.lock() {
+                    guard.push(OpenOutcome {
                         generation,
-                        path: abs_path,
-                        result: OpenResult::Archive {
-                            explicit_password,
-                            resume_entry_index,
-                            result: res,
-                        },
+                        path,
+                        result,
                     });
+                }
                 let _ = proxy.send_event(AppEvent::SourceOpened);
-            })
-            .expect("failed to spawn archive open worker");
+            });
+        if let Err(err) = spawn_res {
+            self.apply_open_error(err_path, format!("failed to start open worker: {err}"));
+        }
     }
 
     fn handle_source_opened(&mut self) {

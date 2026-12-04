@@ -92,6 +92,9 @@ pub struct RarSource {
 impl RarSource {
     /// Opens a RAR/CBR archive at `path`, verifying `password` if headers or entries are encrypted.
     pub fn open(path: &Path, password: Option<&str>) -> Result<Self, ArchiveOpenError> {
+        if password.is_some_and(|pw| pw.contains('\0')) {
+            return Err(ArchiveOpenError::WrongPassword);
+        }
         let archive = open_rar_archive(path, password)
             .open_for_listing()
             .map_err(|err| map_unrar_error(&err, password.is_some()))?;
@@ -446,5 +449,12 @@ mod tests {
         let res = RarSource::open(&path, None);
         let _ = std::fs::remove_file(&path);
         assert!(matches!(res, Err(ArchiveOpenError::Other(_))));
+    }
+
+    #[test]
+    fn rar_source_rejects_nul_password_without_panicking() {
+        let path = std::env::temp_dir().join("quicklime_nul_pw_test.rar");
+        let res = RarSource::open(&path, Some("bad\0pw"));
+        assert!(matches!(res, Err(ArchiveOpenError::WrongPassword)));
     }
 }

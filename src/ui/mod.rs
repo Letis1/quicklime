@@ -403,6 +403,9 @@ pub fn build_ui(ui: &mut egui::Ui, state: &mut UiState) -> UiFrameOutput {
             .exact_size(34.0)
             .frame(toolbar_frame)
             .show(ui, |ui| {
+                if has_modal {
+                    ui.disable();
+                }
                 ui.horizontal_centered(|ui| {
                     if ui
                         .button("Open")
@@ -500,6 +503,9 @@ pub fn build_ui(ui: &mut egui::Ui, state: &mut UiState) -> UiFrameOutput {
             .exact_size(30.0)
             .frame(status_frame)
             .show(ui, |ui| {
+                if has_modal {
+                    ui.disable();
+                }
                 ui.horizontal_centered(|ui| {
                     let file_label = state
                         .display_name
@@ -603,6 +609,9 @@ pub fn build_ui(ui: &mut egui::Ui, state: &mut UiState) -> UiFrameOutput {
                 .size_range(200.0..=420.0)
                 .frame(drawer_frame)
                 .show(ui, |ui| {
+                    if has_modal {
+                        ui.disable();
+                    }
                     ui.horizontal(|ui| {
                         for tab in DrawerTab::ALL {
                             if ui
@@ -862,135 +871,143 @@ fn build_files_drawer_tab(ui: &mut egui::Ui, state: &mut UiState, actions: &mut 
 
     let mut toggle_folder: Option<String> = None;
 
-    egui::ScrollArea::vertical()
-        .id_salt("files_tree_scroll")
-        .auto_shrink([false, false])
-        .show_rows(ui, 22.0, visible_indices.len(), |ui, row_range| {
-            ui.spacing_mut().item_spacing.y = 2.0;
-            let row_width = ui.available_width();
+    ui.scope(|ui| {
+        ui.spacing_mut().item_spacing.y = 2.0;
+        egui::ScrollArea::vertical()
+            .id_salt("files_tree_scroll")
+            .auto_shrink([false, false])
+            .show_rows(ui, 20.0, visible_indices.len(), |ui, row_range| {
+                let row_width = ui.available_width();
 
-            for row in row_range {
-                let node_idx = visible_indices[row];
-                match &state.file_tree[node_idx] {
-                    FileTreeNode::Folder {
-                        path,
-                        name,
-                        depth,
-                        image_count,
-                        ..
-                    } => {
-                        let is_expanded =
-                            !needle.is_empty() || state.expanded_folders.contains(path);
-                        let (rect, resp) = ui
-                            .allocate_exact_size(Vec2::new(row_width, 20.0), egui::Sense::click());
-                        if resp.hovered() {
-                            ui.painter().rect_filled(
-                                rect,
-                                4.0,
-                                ui.visuals().widgets.hovered.bg_fill,
+                for row in row_range {
+                    let node_idx = visible_indices[row];
+                    match &state.file_tree[node_idx] {
+                        FileTreeNode::Folder {
+                            path,
+                            name,
+                            depth,
+                            image_count,
+                            ..
+                        } => {
+                            let is_expanded =
+                                !needle.is_empty() || state.expanded_folders.contains(path);
+                            let (rect, resp) = ui.allocate_exact_size(
+                                Vec2::new(row_width, 20.0),
+                                egui::Sense::click(),
                             );
-                        }
-
-                        let indent = (*depth as f32) * 14.0;
-                        let content_rect = egui::Rect::from_min_max(
-                            egui::pos2((rect.min.x + 4.0 + indent).min(rect.max.x), rect.min.y),
-                            egui::pos2((rect.max.x - 4.0).max(rect.min.x), rect.max.y),
-                        );
-                        let chevron = if is_expanded { "▾" } else { "▸" };
-                        let count_str = format!("({image_count})");
-
-                        ui.scope_builder(egui::UiBuilder::new().max_rect(content_rect), |ui| {
-                            ui.with_layout(
-                                egui::Layout::left_to_right(egui::Align::Center),
-                                |ui| {
-                                    ui.weak(chevron);
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |ui| {
-                                            ui.weak(&count_str);
-                                            ui.with_layout(
-                                                egui::Layout::left_to_right(egui::Align::Center),
-                                                |ui| {
-                                                    ui.add(
-                                                        egui::Label::new(
-                                                            egui::RichText::new(name).strong(),
-                                                        )
-                                                        .truncate()
-                                                        .selectable(false),
-                                                    );
-                                                },
-                                            );
-                                        },
-                                    );
-                                },
-                            );
-                        });
-
-                        let resp = resp.on_hover_text(format!("{path} ({image_count} images)"));
-                        if resp.clicked() && needle.is_empty() {
-                            toggle_folder = Some(path.clone());
-                        }
-                    }
-                    FileTreeNode::File {
-                        entry_index,
-                        name,
-                        depth,
-                        ..
-                    } => {
-                        let entry = &state.entries[*entry_index];
-                        let selected = *entry_index == state.entry_index;
-                        let (rect, resp) = ui
-                            .allocate_exact_size(Vec2::new(row_width, 20.0), egui::Sense::click());
-                        if selected {
-                            ui.painter()
-                                .rect_filled(rect, 4.0, ui.visuals().selection.bg_fill);
-                        } else if resp.hovered() {
-                            ui.painter().rect_filled(
-                                rect,
-                                4.0,
-                                ui.visuals().widgets.hovered.bg_fill,
-                            );
-                        }
-
-                        let indent = (*depth as f32) * 14.0;
-                        let text_rect = egui::Rect::from_min_max(
-                            egui::pos2((rect.min.x + 6.0 + indent).min(rect.max.x), rect.min.y),
-                            egui::pos2((rect.max.x - 4.0).max(rect.min.x), rect.max.y),
-                        );
-                        let text_color = if selected {
-                            Color32::WHITE
-                        } else {
-                            ui.visuals().text_color()
-                        };
-                        let label = format!("{}. {name}", *entry_index + 1);
-                        ui.scope_builder(egui::UiBuilder::new().max_rect(text_rect), |ui| {
-                            ui.with_layout(
-                                egui::Layout::left_to_right(egui::Align::Center),
-                                |ui| {
-                                    ui.add(
-                                        egui::Label::new(
-                                            egui::RichText::new(label).color(text_color),
-                                        )
-                                        .truncate()
-                                        .selectable(false),
-                                    );
-                                },
-                            );
-                        });
-
-                        let resp = resp.on_hover_ui(|ui| {
-                            ui.label(&entry.display_path);
-                            if let Some(size) = entry.byte_size {
-                                ui.weak(format_file_size(size));
+                            if resp.hovered() {
+                                ui.painter().rect_filled(
+                                    rect,
+                                    4.0,
+                                    ui.visuals().widgets.hovered.bg_fill,
+                                );
                             }
-                        });
-                        if resp.clicked() {
-                            actions.push(UiAction::SelectEntry(*entry_index));
+
+                            let indent = (*depth as f32) * 14.0;
+                            let content_rect = egui::Rect::from_min_max(
+                                egui::pos2((rect.min.x + 4.0 + indent).min(rect.max.x), rect.min.y),
+                                egui::pos2((rect.max.x - 4.0).max(rect.min.x), rect.max.y),
+                            );
+                            let chevron = if is_expanded { "▾" } else { "▸" };
+                            let count_str = format!("({image_count})");
+
+                            ui.scope_builder(egui::UiBuilder::new().max_rect(content_rect), |ui| {
+                                ui.with_layout(
+                                    egui::Layout::left_to_right(egui::Align::Center),
+                                    |ui| {
+                                        ui.weak(chevron);
+                                        ui.with_layout(
+                                            egui::Layout::right_to_left(egui::Align::Center),
+                                            |ui| {
+                                                ui.weak(&count_str);
+                                                ui.with_layout(
+                                                    egui::Layout::left_to_right(
+                                                        egui::Align::Center,
+                                                    ),
+                                                    |ui| {
+                                                        ui.add(
+                                                            egui::Label::new(
+                                                                egui::RichText::new(name).strong(),
+                                                            )
+                                                            .truncate()
+                                                            .selectable(false),
+                                                        );
+                                                    },
+                                                );
+                                            },
+                                        );
+                                    },
+                                );
+                            });
+
+                            let resp = resp.on_hover_text(format!("{path} ({image_count} images)"));
+                            if resp.clicked() && needle.is_empty() {
+                                toggle_folder = Some(path.clone());
+                            }
+                        }
+                        FileTreeNode::File {
+                            entry_index,
+                            name,
+                            depth,
+                            ..
+                        } => {
+                            let entry = &state.entries[*entry_index];
+                            let selected = *entry_index == state.entry_index;
+                            let (rect, resp) = ui.allocate_exact_size(
+                                Vec2::new(row_width, 20.0),
+                                egui::Sense::click(),
+                            );
+                            if selected {
+                                ui.painter()
+                                    .rect_filled(rect, 4.0, ui.visuals().selection.bg_fill);
+                            } else if resp.hovered() {
+                                ui.painter().rect_filled(
+                                    rect,
+                                    4.0,
+                                    ui.visuals().widgets.hovered.bg_fill,
+                                );
+                            }
+
+                            let indent = (*depth as f32) * 14.0;
+                            let text_rect = egui::Rect::from_min_max(
+                                egui::pos2((rect.min.x + 6.0 + indent).min(rect.max.x), rect.min.y),
+                                egui::pos2((rect.max.x - 4.0).max(rect.min.x), rect.max.y),
+                            );
+                            let text_color = if selected {
+                                Color32::WHITE
+                            } else {
+                                ui.visuals().text_color()
+                            };
+                            let label = format!("{}. {name}", *entry_index + 1);
+                            ui.scope_builder(egui::UiBuilder::new().max_rect(text_rect), |ui| {
+                                ui.with_layout(
+                                    egui::Layout::left_to_right(egui::Align::Center),
+                                    |ui| {
+                                        ui.add(
+                                            egui::Label::new(
+                                                egui::RichText::new(label).color(text_color),
+                                            )
+                                            .truncate()
+                                            .selectable(false),
+                                        );
+                                    },
+                                );
+                            });
+
+                            let resp = resp.on_hover_ui(|ui| {
+                                ui.label(&entry.display_path);
+                                if let Some(size) = entry.byte_size {
+                                    ui.weak(format_file_size(size));
+                                }
+                            });
+                            if resp.clicked() {
+                                actions.push(UiAction::SelectEntry(*entry_index));
+                            }
                         }
                     }
                 }
-            }
-        });
+            });
+    });
 
     if let Some(folder_path) = toggle_folder
         && !state.expanded_folders.remove(&folder_path)
@@ -1202,10 +1219,6 @@ fn build_password_modal(ui: &egui::Ui, state: &mut UiState, actions: &mut Vec<Ui
                         prompt.request_focus = false;
                     }
 
-                    if ui.input(|i| i.key_pressed(egui::Key::Enter)) && !prompt.password.is_empty()
-                    {
-                        submit_now = true;
-                    }
                     if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                         cancel_now = true;
                     }
@@ -1225,8 +1238,14 @@ fn build_password_modal(ui: &egui::Ui, state: &mut UiState, actions: &mut Vec<Ui
                             {
                                 submit_now = true;
                             }
-                            if ui.button("Cancel").clicked() {
+                            let cancel_resp = ui.button("Cancel");
+                            if cancel_resp.clicked() {
                                 cancel_now = true;
+                            } else if !cancel_resp.has_focus()
+                                && can_submit
+                                && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                            {
+                                submit_now = true;
                             }
                         });
                     });

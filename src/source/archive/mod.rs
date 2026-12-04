@@ -184,14 +184,23 @@ impl SolidSpillStore {
             return Some(copy);
         }
 
-        let (path, size) = self.disk_entries.remove(&index)?;
-        remove_order(&mut self.disk_order, index);
-        self.disk_bytes = self.disk_bytes.saturating_sub(size);
-
+        let (path, size) = self.disk_entries.get(&index)?.clone();
         let Ok(bytes) = std::fs::read(&path) else {
+            self.disk_entries.remove(&index);
+            remove_order(&mut self.disk_order, index);
+            self.disk_bytes = self.disk_bytes.saturating_sub(size);
             let _ = std::fs::remove_file(&path);
             return None;
         };
+
+        if bytes.len() > self.ram_budget {
+            touch_order(&mut self.disk_order, index);
+            return Some(bytes);
+        }
+
+        self.disk_entries.remove(&index);
+        remove_order(&mut self.disk_order, index);
+        self.disk_bytes = self.disk_bytes.saturating_sub(size);
         let _ = std::fs::remove_file(&path);
 
         self.insert_ram_or_spill(index, bytes.clone());
@@ -269,14 +278,22 @@ impl SolidSpillStore {
         if let Some(dir) = &self.disk_dir {
             return Some(dir.clone());
         }
-        let id = NEXT_SPILL_DIR_ID.fetch_add(1, Ordering::Relaxed);
-        let dir = std::env::temp_dir().join(format!("quicklime-cache-{}-{id}", std::process::id()));
-        if std::fs::create_dir_all(&dir).is_ok() {
-            self.disk_dir = Some(dir.clone());
-            Some(dir)
-        } else {
-            None
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        for _ in 0..16 {
+            let id = NEXT_SPILL_DIR_ID.fetch_add(1, Ordering::Relaxed);
+            let dir = std::env::temp_dir().join(format!(
+                "quicklime-cache-{}-{nanos}-{id}",
+                std::process::id()
+            ));
+            if std::fs::create_dir(&dir).is_ok() {
+                self.disk_dir = Some(dir.clone());
+                return Some(dir);
+            }
         }
+        None
     }
 }
 
@@ -323,6 +340,12 @@ mod tests {
             store.insert(idx, vec![idx as u8; 6]);
         }
         assert!(store.disk_bytes <= 20);
+
+        // Reading an entry larger than the RAM budget serves directly from disk without rewriting.
+        let oversized = vec![99u8; 12];
+        store.insert(10, oversized.clone());
+        assert_eq!(store.get(10), Some(oversized.clone()));
+        assert_eq!(store.get(10), Some(oversized));
 
         drop(store);
         assert!(

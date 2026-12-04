@@ -111,10 +111,12 @@ fn fallback_scan_raw_entries(archive: &mut ZipArchive<BufReader<File>>) -> Vec<R
             });
             continue;
         };
+        let raw_name = file.name_raw().to_vec();
+        let is_utf8 = std::str::from_utf8(&raw_name).is_ok();
         out.push(RawZipEntryMeta {
-            raw_name: file.name_raw().to_vec(),
+            raw_name,
             is_dir: file.is_dir(),
-            is_utf8: false,
+            is_utf8,
             encrypted: file.encrypted(),
             byte_size: file.size(),
         });
@@ -198,11 +200,28 @@ fn scan_central_directory(file: &mut File, expected_count: usize) -> Option<Vec<
     if total_entries != expected_count as u64 || cd_size > MAX_CD_BYTES {
         return None;
     }
-    if cd_offset.checked_add(cd_size)? > file_len {
+
+    let actual_cd_offset = if cd_offset
+        .checked_add(cd_size)
+        .is_some_and(|end| end <= file_len)
+    {
+        let mut probe = [0u8; 4];
+        if file.seek(SeekFrom::Start(cd_offset)).is_ok()
+            && file.read_exact(&mut probe).is_ok()
+            && le_u32(&probe) == CD_HEADER_SIG
+        {
+            cd_offset
+        } else {
+            eocd_abs.checked_sub(cd_size)?
+        }
+    } else {
+        eocd_abs.checked_sub(cd_size)?
+    };
+    if actual_cd_offset.checked_add(cd_size)? > file_len {
         return None;
     }
 
-    file.seek(SeekFrom::Start(cd_offset)).ok()?;
+    file.seek(SeekFrom::Start(actual_cd_offset)).ok()?;
     let mut cd_buf = vec![0u8; cd_size as usize];
     file.read_exact(&mut cd_buf).ok()?;
 
@@ -229,7 +248,7 @@ fn scan_central_directory(file: &mut File, expected_count: usize) -> Option<Vec<
             return None;
         }
 
-        let raw_name = &cd_buf[name_start..extra_start];
+        let header_name = &cd_buf[name_start..extra_start];
         let extra = &cd_buf[extra_start..comment_start];
         let byte_size = if uncomp_32 == u32::MAX {
             parse_zip64_uncompressed_size(extra).unwrap_or(u64::from(uncomp_32))
@@ -237,15 +256,22 @@ fn scan_central_directory(file: &mut File, expected_count: usize) -> Option<Vec<
             u64::from(uncomp_32)
         };
 
+        let (raw_name, is_utf8) =
+            if let Some(utf8_override) = parse_unicode_path_extra(extra, header_name) {
+                (utf8_override, true)
+            } else {
+                (header_name.to_vec(), (flags & 0x0800) != 0)
+            };
+
         let is_dir = raw_name.ends_with(b"/")
             || raw_name.ends_with(b"\\")
             || (matches!(host_os, 0 | 10 | 11 | 14) && (ext_attr & 0x10) != 0)
             || (host_os == 3 && ((ext_attr >> 16) & 0o17_0000) == 0o04_0000);
 
         entries.push(RawZipEntryMeta {
-            raw_name: raw_name.to_vec(),
+            raw_name,
             is_dir,
-            is_utf8: (flags & 0x0800) != 0,
+            is_utf8,
             encrypted: (flags & 0x0001) != 0,
             byte_size,
         });
@@ -253,6 +279,39 @@ fn scan_central_directory(file: &mut File, expected_count: usize) -> Option<Vec<
     }
 
     Some(entries)
+}
+
+fn parse_unicode_path_extra(extra: &[u8], raw_name: &[u8]) -> Option<Vec<u8>> {
+    let mut pos = 0usize;
+    while pos + 4 <= extra.len() {
+        let header_id = le_u16(&extra[pos..]);
+        let data_size = le_u16(&extra[pos + 2..]) as usize;
+        pos += 4;
+        if pos + data_size > extra.len() {
+            return None;
+        }
+        if header_id == 0x7075 && data_size >= 5 && extra[pos] == 1 {
+            let stored_crc = le_u32(&extra[pos + 1..]);
+            let utf8_bytes = &extra[pos + 5..pos + data_size];
+            if stored_crc == ieee_crc32(raw_name) && std::str::from_utf8(utf8_bytes).is_ok() {
+                return Some(utf8_bytes.to_vec());
+            }
+        }
+        pos += data_size;
+    }
+    None
+}
+
+fn ieee_crc32(bytes: &[u8]) -> u32 {
+    let mut crc = 0xFFFF_FFFFu32;
+    for &b in bytes {
+        crc ^= u32::from(b);
+        for _ in 0..8 {
+            let mask = (crc & 1).wrapping_neg();
+            crc = (crc >> 1) ^ (0xEDB8_8320 & mask);
+        }
+    }
+    !crc
 }
 
 fn parse_zip64_uncompressed_size(extra: &[u8]) -> Option<u64> {
@@ -277,14 +336,13 @@ fn detect_legacy_filename_encoding(
 ) -> Option<&'static encoding_rs::Encoding> {
     const MAX_SAMPLE_BYTES: usize = 256 * 1024;
     let mut sample = Vec::new();
-    let mut any_non_utf8 = false;
 
     for meta in entries {
-        if meta.is_utf8 || !meta.raw_name.iter().any(|&b| b >= 0x80) {
+        if meta.is_utf8
+            || !meta.raw_name.iter().any(|&b| b >= 0x80)
+            || std::str::from_utf8(&meta.raw_name).is_ok()
+        {
             continue;
-        }
-        if std::str::from_utf8(&meta.raw_name).is_err() {
-            any_non_utf8 = true;
         }
         if sample.len() + meta.raw_name.len() + 1 > MAX_SAMPLE_BYTES {
             break;
@@ -299,9 +357,8 @@ fn detect_legacy_filename_encoding(
 
     let mut detector = chardetng::EncodingDetector::new();
     detector.feed(&sample, true);
-    let guessed = detector.guess(None, !any_non_utf8);
-    if guessed == encoding_rs::UTF_8 && any_non_utf8 {
-        // Unmarked invalid-UTF8 bytes still need a legacy codepage fallback; Shift_JIS is the most common.
+    let guessed = detector.guess(None, false);
+    if guessed == encoding_rs::UTF_8 {
         Some(encoding_rs::SHIFT_JIS)
     } else {
         Some(guessed)
@@ -318,11 +375,11 @@ fn decode_zip_filename(
     if !meta.raw_name.iter().any(|&b| b >= 0x80) {
         return String::from_utf8_lossy(&meta.raw_name).into_owned();
     }
+    if let Ok(valid_utf8) = std::str::from_utf8(&meta.raw_name) {
+        return valid_utf8.to_owned();
+    }
     if let Some(enc) = legacy_encoding {
-        let (decoded, _, had_errors) = enc.decode(&meta.raw_name);
-        if had_errors && let Ok(valid_utf8) = std::str::from_utf8(&meta.raw_name) {
-            return valid_utf8.to_owned();
-        }
+        let (decoded, _, _) = enc.decode(&meta.raw_name);
         return decoded.into_owned();
     }
     String::from_utf8_lossy(&meta.raw_name).into_owned()
@@ -366,10 +423,15 @@ fn map_zip_read_error(err: SourceError, encrypted: bool) -> ArchiveOpenError {
         SourceError::PasswordRequired => ArchiveOpenError::PasswordRequired,
         SourceError::WrongPassword => ArchiveOpenError::WrongPassword,
         SourceError::Other(msg) => {
+            let lower = msg.to_ascii_lowercase();
             if encrypted
-                && (msg.to_ascii_lowercase().contains("password")
-                    || msg.to_ascii_lowercase().contains("hmac")
-                    || msg.to_ascii_lowercase().contains("crc"))
+                && (lower.contains("password")
+                    || lower.contains("hmac")
+                    || lower.contains("crc")
+                    || lower.contains("checksum")
+                    || lower.contains("deflate")
+                    || lower.contains("corrupt")
+                    || lower.contains("invalid data"))
             {
                 ArchiveOpenError::WrongPassword
             } else {
@@ -491,11 +553,11 @@ mod tests {
         out
     }
 
-    fn build_minimal_legacy_zip(entries: &[(&[u8], &[u8])]) -> Vec<u8> {
+    fn build_minimal_legacy_zip(entries: &[(&[u8], &[u8], &[u8])]) -> Vec<u8> {
         let mut buf = Vec::new();
         let mut cd = Vec::new();
 
-        for &(name, data) in entries {
+        for &(name, extra, data) in entries {
             let local_offset = buf.len() as u32;
             // Local File Header (flag bits = 0 => legacy non-UTF8, compression = 0 Store).
             buf.extend_from_slice(&0x0403_4B50u32.to_le_bytes());
@@ -508,8 +570,9 @@ mod tests {
             buf.extend_from_slice(&(data.len() as u32).to_le_bytes());
             buf.extend_from_slice(&(data.len() as u32).to_le_bytes());
             buf.extend_from_slice(&(name.len() as u16).to_le_bytes());
-            buf.extend_from_slice(&0u16.to_le_bytes());
+            buf.extend_from_slice(&(extra.len() as u16).to_le_bytes());
             buf.extend_from_slice(name);
+            buf.extend_from_slice(extra);
             buf.extend_from_slice(data);
 
             // Central Directory Header.
@@ -524,13 +587,14 @@ mod tests {
             cd.extend_from_slice(&(data.len() as u32).to_le_bytes());
             cd.extend_from_slice(&(data.len() as u32).to_le_bytes());
             cd.extend_from_slice(&(name.len() as u16).to_le_bytes());
-            cd.extend_from_slice(&0u16.to_le_bytes());
+            cd.extend_from_slice(&(extra.len() as u16).to_le_bytes());
             cd.extend_from_slice(&0u16.to_le_bytes());
             cd.extend_from_slice(&0u16.to_le_bytes());
             cd.extend_from_slice(&0u16.to_le_bytes());
             cd.extend_from_slice(&0u32.to_le_bytes());
             cd.extend_from_slice(&local_offset.to_le_bytes());
             cd.extend_from_slice(name);
+            cd.extend_from_slice(extra);
         }
 
         let cd_offset = buf.len() as u32;
@@ -628,7 +692,7 @@ mod tests {
     }
 
     #[test]
-    fn zip_source_decodes_legacy_shift_jis_filenames_cleanly() {
+    fn zip_source_decodes_legacy_shift_jis_mixed_utf8_and_unicode_extra_cleanly() {
         let sjis_10 = encoding_rs::SHIFT_JIS
             .encode("転生したらスライムだった件 10/00001.png")
             .0
@@ -641,14 +705,32 @@ mod tests {
             .encode("転生したらスライムだった件 1/00001.png")
             .0
             .into_owned();
+        let unflagged_utf8 = "第1話/01.png".as_bytes();
+
+        // Info-ZIP 0x7075 Unicode Path extra field overriding an ASCII placeholder name.
+        let placeholder_name = b"????/01.png";
+        let extra_utf8 = "補遺/01.png".as_bytes();
+        let crc = super::ieee_crc32(placeholder_name);
+        let mut extra_7075 = Vec::new();
+        extra_7075.extend_from_slice(&0x7075u16.to_le_bytes());
+        extra_7075.extend_from_slice(&((5 + extra_utf8.len()) as u16).to_le_bytes());
+        extra_7075.push(1u8);
+        extra_7075.extend_from_slice(&crc.to_le_bytes());
+        extra_7075.extend_from_slice(extra_utf8);
+
         let img = tiny_png([30, 140, 210]);
 
-        let zip_bytes =
-            build_minimal_legacy_zip(&[(&sjis_10, &img), (&sjis_2, &img), (&sjis_1, &img)]);
-        let path = unique_temp_path("legacy_sjis.zip");
-        std::fs::write(&path, &zip_bytes).expect("write legacy sjis zip");
+        let zip_bytes = build_minimal_legacy_zip(&[
+            (&sjis_10, &[], &img),
+            (&sjis_2, &[], &img),
+            (&sjis_1, &[], &img),
+            (unflagged_utf8, &[], &img),
+            (placeholder_name, &extra_7075, &img),
+        ]);
+        let path = unique_temp_path("legacy_sjis_mixed.zip");
+        std::fs::write(&path, &zip_bytes).expect("write legacy sjis mixed zip");
 
-        let src = ZipSource::open(&path, None).expect("open legacy sjis zip");
+        let src = ZipSource::open(&path, None).expect("open legacy sjis mixed zip");
         let paths: Vec<String> = src
             .entry_summaries()
             .into_iter()
@@ -657,6 +739,8 @@ mod tests {
         assert_eq!(
             paths,
             [
+                "第1話/01.png",
+                "補遺/01.png",
                 "転生したらスライムだった件 1/00001.png",
                 "転生したらスライムだった件 2/00001.png",
                 "転生したらスライムだった件 10/00001.png",

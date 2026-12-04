@@ -4,7 +4,7 @@ use std::io::BufReader;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
-use sevenz_rust2::{Archive, BlockDecoder, Error as SevenZError, Password};
+use sevenz_rust2::{Archive, ArchiveEntry, BlockDecoder, Error as SevenZError, Password};
 
 use super::{
     ArchiveOpenError, MAX_ARCHIVE_ENTRY_BYTES, SOLID_CACHE_BUDGET_BYTES,
@@ -32,6 +32,7 @@ pub struct SevenZSource {
     password: Password,
     archive: Archive,
     entries: Vec<SevenZEntry>,
+    file_index_to_entry: HashMap<usize, usize>,
     block_image_counts: HashMap<usize, usize>,
     decode_lock: Mutex<()>,
     store: Mutex<SolidSpillStore>,
@@ -86,6 +87,12 @@ impl SevenZSource {
 
         entries.sort_by(|a, b| natural_path_cmp(&a.internal_path, &b.internal_path));
 
+        let file_index_to_entry: HashMap<usize, usize> = entries
+            .iter()
+            .enumerate()
+            .map(|(entry_idx, e)| (e.file_index, entry_idx))
+            .collect();
+
         let mut block_image_counts: HashMap<usize, usize> = HashMap::new();
         for entry in &entries {
             if let Some(bi) = entry.block_index {
@@ -99,6 +106,7 @@ impl SevenZSource {
             password: pw,
             archive,
             entries,
+            file_index_to_entry,
             block_image_counts,
             decode_lock: Mutex::new(()),
             store: Mutex::new(SolidSpillStore::new(
@@ -180,11 +188,15 @@ impl SevenZSource {
 
         decoder
             .for_each_entries(&mut |arch_entry, reader| {
-                let matched_entry_idx = self.entries.iter().position(|e| {
-                    e.block_index == Some(block_index)
-                        && e.byte_size == arch_entry.size()
-                        && normalize_archive_path(arch_entry.name()) == e.internal_path
-                });
+                let matched_entry_idx = entry_file_index(&self.archive.files, arch_entry)
+                    .and_then(|file_idx| self.file_index_to_entry.get(&file_idx).copied())
+                    .or_else(|| {
+                        self.entries.iter().position(|e| {
+                            e.block_index == Some(block_index)
+                                && e.byte_size == arch_entry.size()
+                                && normalize_archive_path(arch_entry.name()) == e.internal_path
+                        })
+                    });
 
                 let Some(entry_idx) = matched_entry_idx else {
                     std::io::copy(reader, &mut std::io::sink())?;
@@ -234,6 +246,21 @@ impl SevenZSource {
                 entry.internal_path
             ))
         })
+    }
+}
+
+fn entry_file_index(files: &[ArchiveEntry], arch_entry: &ArchiveEntry) -> Option<usize> {
+    let stride = std::mem::size_of::<ArchiveEntry>();
+    if stride == 0 || files.is_empty() {
+        return None;
+    }
+    let base = files.as_ptr() as usize;
+    let end = base.checked_add(std::mem::size_of_val(files))?;
+    let ptr = (arch_entry as *const ArchiveEntry) as usize;
+    if ptr >= base && ptr < end && (ptr - base).is_multiple_of(stride) {
+        Some((ptr - base) / stride)
+    } else {
+        None
     }
 }
 
@@ -367,6 +394,58 @@ mod tests {
 
         assert_eq!(src.read_bytes(0).expect("read 2.png"), png_a);
         assert_eq!(src.read_bytes(1).expect("read 10.png"), png_b);
+        drop(src);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn sevenz_source_distinguishes_duplicate_paths_with_equal_sizes() {
+        let path = unique_temp_path("dup_paths.cb7");
+        let mut bmp_a = Vec::new();
+        image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            2,
+            2,
+            image::Rgba([10, 20, 30, 255]),
+        ))
+        .write_to(
+            &mut std::io::Cursor::new(&mut bmp_a),
+            image::ImageFormat::Bmp,
+        )
+        .expect("encode bmp a");
+        let mut bmp_b = Vec::new();
+        image::DynamicImage::ImageRgba8(image::RgbaImage::from_pixel(
+            2,
+            2,
+            image::Rgba([200, 180, 50, 255]),
+        ))
+        .write_to(
+            &mut std::io::Cursor::new(&mut bmp_b),
+            image::ImageFormat::Bmp,
+        )
+        .expect("encode bmp b");
+        assert_eq!(bmp_a.len(), bmp_b.len());
+
+        let mut writer = sevenz_rust2::ArchiveWriter::create(&path).expect("create dup 7z");
+        writer
+            .push_archive_entry(
+                sevenz_rust2::ArchiveEntry::new_file("ch1/01.bmp"),
+                Some(bmp_a.as_slice()),
+            )
+            .expect("push ch1/01.bmp");
+        writer
+            .push_archive_entry(
+                sevenz_rust2::ArchiveEntry::new_file(r"ch1\01.bmp"),
+                Some(bmp_b.as_slice()),
+            )
+            .expect("push ch1\\01.bmp");
+        writer.finish().expect("finish dup 7z");
+
+        let src = SevenZSource::open(&path, None).expect("open dup 7z");
+        assert_eq!(src.len(), 2);
+        let first = src.read_bytes(0).expect("read first duplicate");
+        let second = src.read_bytes(1).expect("read second duplicate");
+        assert_ne!(first, second);
+        assert!((first == bmp_a && second == bmp_b) || (first == bmp_b && second == bmp_a));
         drop(src);
         let _ = std::fs::remove_file(&path);
     }

@@ -29,7 +29,7 @@ pub fn natural_cmp(a: &str, b: &str) -> Ordering {
             ia += run_a.byte_len;
             ib += run_b.byte_len;
         } else {
-            let ord = ca.to_ascii_lowercase().cmp(&cb.to_ascii_lowercase());
+            let ord = normalize_char(ca).cmp(&normalize_char(cb));
             if ord != Ordering::Equal {
                 return ord;
             }
@@ -80,6 +80,14 @@ fn decimal_digit(c: char) -> Option<u8> {
         '0'..='9' => Some(c as u8 - b'0'),
         '\u{FF10}'..='\u{FF19}' => Some((c as u32 - 0xFF10) as u8),
         _ => None,
+    }
+}
+
+fn normalize_char(c: char) -> char {
+    if let Some(digit) = decimal_digit(c) {
+        (b'0' + digit) as char
+    } else {
+        c.to_ascii_lowercase()
     }
 }
 
@@ -144,7 +152,7 @@ mod tests {
     }
 
     #[test]
-    fn sorts_fullwidth_and_mixed_width_digits_naturally() {
+    fn sorts_fullwidth_and_mixed_width_digits_without_transitivity_cycles() {
         let mut jp = ["第１０巻", "第２巻", "第１巻", "第０１巻"];
         jp.sort_by(|a, b| natural_cmp(a, b));
         assert_eq!(jp, ["第０１巻", "第１巻", "第２巻", "第１０巻"]);
@@ -152,6 +160,29 @@ mod tests {
         let mut mixed = ["Vol １０", "Vol 2", "Vol １"];
         mixed.sort_by(|a, b| natural_cmp(a, b));
         assert_eq!(mixed, ["Vol １", "Vol 2", "Vol １０"]);
+
+        let mut items = [
+            "2.png",
+            "a.png",
+            "１.png",
+            "1.png",
+            "10.png",
+            "０１.png",
+            "b.png",
+        ];
+        items.sort_by(|a, b| natural_cmp(a, b));
+        for &x in &items {
+            for &y in &items {
+                for &z in &items {
+                    let xy = natural_cmp(x, y);
+                    let yz = natural_cmp(y, z);
+                    let xz = natural_cmp(x, z);
+                    if xy == std::cmp::Ordering::Less && yz == std::cmp::Ordering::Less {
+                        assert_eq!(xz, std::cmp::Ordering::Less, "cycle: {x} < {y} < {z}");
+                    }
+                }
+            }
+        }
     }
 
     #[test]
