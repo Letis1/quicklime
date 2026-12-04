@@ -261,15 +261,13 @@ fn system_font_candidates() -> (Vec<PathBuf>, Vec<PathBuf>, Vec<PathBuf>) {
 /// Builds the non-occluding chrome and returns the unobstructed central viewport rect.
 pub fn build_ui(ui: &mut egui::Ui, state: &UiState) -> UiFrameOutput {
     let mut actions = Vec::new();
-    let panel_stroke = Stroke::new(1.0, Color32::from_rgb(44, 48, 56));
     let can_navigate = state.entry_count > 1;
     let has_image = state.image_dimensions.is_some();
 
     if !state.fullscreen {
         let toolbar_frame = Frame::NONE
             .fill(Color32::from_rgb(28, 30, 35))
-            .inner_margin(Margin::symmetric(8, 5))
-            .stroke(panel_stroke);
+            .inner_margin(Margin::symmetric(8, 5));
 
         egui::Panel::top("top_toolbar")
             .exact_size(34.0)
@@ -366,11 +364,10 @@ pub fn build_ui(ui: &mut egui::Ui, state: &UiState) -> UiFrameOutput {
 
         let status_frame = Frame::NONE
             .fill(Color32::from_rgb(26, 28, 33))
-            .inner_margin(Margin::symmetric(10, 4))
-            .stroke(panel_stroke);
+            .inner_margin(Margin::symmetric(10, 3));
 
         egui::Panel::bottom("status_bar")
-            .exact_size(26.0)
+            .exact_size(30.0)
             .frame(status_frame)
             .show(ui, |ui| {
                 ui.horizontal_centered(|ui| {
@@ -426,6 +423,7 @@ pub fn build_ui(ui: &mut egui::Ui, state: &UiState) -> UiFrameOutput {
 
                         if state.anim_frame_count > 1 {
                             ui.separator();
+                            ui.spacing_mut().button_padding = Vec2::new(6.0, 2.0);
                             if ui
                                 .button(">")
                                 .on_hover_text("Next animation frame (.)")
@@ -461,8 +459,7 @@ pub fn build_ui(ui: &mut egui::Ui, state: &UiState) -> UiFrameOutput {
         if state.drawer_open {
             let drawer_frame = Frame::NONE
                 .fill(Color32::from_rgb(28, 30, 35))
-                .inner_margin(Margin::same(10))
-                .stroke(panel_stroke);
+                .inner_margin(Margin::same(10));
 
             egui::Panel::right("inspector_drawer")
                 .resizable(true)

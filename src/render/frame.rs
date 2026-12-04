@@ -400,7 +400,7 @@ mod tests {
         assert_eq!(rect_empty.y, 34);
         assert_eq!(rect_empty.width, width);
         assert!(
-            rect_empty.y + rect_empty.height < height && rect_empty.height >= height - 64,
+            rect_empty.y + rect_empty.height < height && rect_empty.height >= height - 70,
             "expected viewport between top toolbar and bottom status bar, got {rect_empty:?}"
         );
 
