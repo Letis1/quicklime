@@ -1,8 +1,6 @@
 use std::borrow::Cow;
 
 use bytemuck::{Pod, Zeroable};
-use image::RgbaImage;
-use image::imageops::FilterType;
 
 pub const MIN_ZOOM: f32 = 0.02;
 pub const MAX_ZOOM: f32 = 64.0;
@@ -157,10 +155,68 @@ fn prepare_texture_pixels<'a>(
         return Ok((tex_w, tex_h, Cow::Borrowed(rgba)));
     }
 
-    let src = RgbaImage::from_raw(width, height, rgba.to_vec())
-        .ok_or_else(|| "failed to wrap RGBA image for GPU downscaling".to_owned())?;
-    let resized = image::imageops::resize(&src, tex_w, tex_h, FilterType::Triangle);
-    Ok((tex_w, tex_h, Cow::Owned(resized.into_raw())))
+    Ok((
+        tex_w,
+        tex_h,
+        Cow::Owned(downscale_rgba_premultiplied(
+            width, height, rgba, tex_w, tex_h,
+        )),
+    ))
+}
+
+fn downscale_rgba_premultiplied(
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+    target_w: u32,
+    target_h: u32,
+) -> Vec<u8> {
+    let src_w = width as usize;
+    let src_h = height as usize;
+    let dst_w = target_w as usize;
+    let dst_h = target_h as usize;
+    let mut out = vec![0u8; dst_w * dst_h * 4];
+
+    for dy in 0..dst_h {
+        let y0 = (dy * src_h) / dst_h;
+        let y1 = (((dy + 1) * src_h) / dst_h).max(y0 + 1).min(src_h);
+        for dx in 0..dst_w {
+            let x0 = (dx * src_w) / dst_w;
+            let x1 = (((dx + 1) * src_w) / dst_w).max(x0 + 1).min(src_w);
+
+            let mut sum_r = 0u64;
+            let mut sum_g = 0u64;
+            let mut sum_b = 0u64;
+            let mut sum_a = 0u64;
+            let mut count = 0u64;
+
+            for sy in y0..y1 {
+                let row_base = sy * src_w;
+                for sx in x0..x1 {
+                    let idx = (row_base + sx) * 4;
+                    let a = u64::from(rgba[idx + 3]);
+                    sum_r += u64::from(rgba[idx]) * a;
+                    sum_g += u64::from(rgba[idx + 1]) * a;
+                    sum_b += u64::from(rgba[idx + 2]) * a;
+                    sum_a += a;
+                    count += 1;
+                }
+            }
+
+            let dst_idx = (dy * dst_w + dx) * 4;
+            if sum_a == 0 || count == 0 {
+                continue;
+            }
+            let out_a = ((sum_a + count / 2) / count).min(255) as u8;
+            let half_a = sum_a / 2;
+            out[dst_idx] = ((sum_r + half_a) / sum_a).min(255) as u8;
+            out[dst_idx + 1] = ((sum_g + half_a) / sum_a).min(255) as u8;
+            out[dst_idx + 2] = ((sum_b + half_a) / sum_a).min(255) as u8;
+            out[dst_idx + 3] = out_a;
+        }
+    }
+
+    out
 }
 
 #[repr(C)]
@@ -589,10 +645,11 @@ mod tests {
         assert_eq!(fit_texture_dimensions(16_384, 8_192, 8_192), (8_192, 4_096));
         assert_eq!(fit_texture_dimensions(100, 40_000, 8_192), (20, 8_192));
 
-        let rgba = vec![128u8; 64 * 16 * 4];
+        // 2x2 image: left half opaque red, right half transparent green.
+        let rgba = vec![255, 0, 0, 255, 0, 255, 0, 0, 255, 0, 0, 255, 0, 255, 0, 0];
         let (tw, th, scaled) =
-            prepare_texture_pixels(64, 16, &rgba, 32).expect("downscale should succeed");
-        assert_eq!((tw, th), (32, 8));
-        assert_eq!(scaled.len(), 32 * 8 * 4);
+            prepare_texture_pixels(2, 2, &rgba, 1).expect("downscale should succeed");
+        assert_eq!((tw, th), (1, 1));
+        assert_eq!(scaled.as_ref(), &[255, 0, 0, 128]);
     }
 }

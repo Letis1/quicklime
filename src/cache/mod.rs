@@ -155,7 +155,7 @@ impl ImageCache {
             .expect("decode queue lock poisoned");
         queue.active_key = Some(active_key);
 
-        // Promote a queued prefetch job if its entry just became active, and drop stale prefetches.
+        // Promote a queued prefetch job if its entry just became active, and drop obsolete jobs.
         let mut promoted: Option<DecodeJob> = None;
         let old_jobs = std::mem::take(&mut queue.jobs);
         for mut job in old_jobs {
@@ -163,7 +163,7 @@ impl ImageCache {
                 job.is_prefetch = false;
                 job.generation = generation;
                 promoted = Some(job);
-            } else if job.is_prefetch && job.generation != generation {
+            } else if job.generation != generation {
                 self.in_flight.remove(&job.key);
             } else {
                 queue.jobs.push_back(job);

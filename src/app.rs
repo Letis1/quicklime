@@ -10,7 +10,7 @@ use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
 use winit::window::{Fullscreen, Window, WindowId};
 
 use crate::cache::{CacheKey, DEFAULT_CACHE_BUDGET_BYTES, ImageCache, SourceId};
-use crate::codec::{DecodedImage, LoopCount};
+use crate::codec::{DecodedFrame, DecodedImage, LoopCount};
 use crate::render::{
     FrameRenderer, MAX_ZOOM, MIN_ZOOM, ViewportRect, ViewportTransform, ZoomMode, clamp_pan,
     compute_effective_zoom, zoom_around_cursor,
@@ -59,8 +59,8 @@ impl AnimPlayback {
         }
     }
 
-    fn tick(&mut self, now: Instant, frame_delays: &[Duration], loop_count: LoopCount) -> AnimTick {
-        if !self.playing || frame_delays.len() <= 1 {
+    fn tick(&mut self, now: Instant, frames: &[DecodedFrame], loop_count: LoopCount) -> AnimTick {
+        if !self.playing || frames.len() <= 1 {
             return AnimTick {
                 frame_changed: false,
                 playback_changed: false,
@@ -85,7 +85,7 @@ impl AnimPlayback {
         }
 
         let next_idx = self.frame_index + 1;
-        if next_idx >= frame_delays.len() {
+        if next_idx >= frames.len() {
             self.loops_done += 1;
             if let LoopCount::Finite(max_loops) = loop_count
                 && self.loops_done >= max_loops
@@ -104,7 +104,7 @@ impl AnimPlayback {
             self.frame_index = next_idx;
         }
 
-        let next_deadline = now + frame_delays[self.frame_index];
+        let next_deadline = now + frames[self.frame_index].delay;
         self.next_frame_at = Some(next_deadline);
         AnimTick {
             frame_changed: true,
@@ -115,8 +115,8 @@ impl AnimPlayback {
 
     /// Toggles playback, restarting from frame 0 if a finite animation already completed.
     /// Returns true if `frame_index` jumped back to 0.
-    fn toggle_play(&mut self, now: Instant, frame_delays: &[Duration]) -> bool {
-        if frame_delays.len() <= 1 {
+    fn toggle_play(&mut self, now: Instant, frames: &[DecodedFrame]) -> bool {
+        if frames.len() <= 1 {
             return false;
         }
         if self.playing {
@@ -135,7 +135,7 @@ impl AnimPlayback {
         };
 
         self.playing = true;
-        self.next_frame_at = Some(now + frame_delays[self.frame_index]);
+        self.next_frame_at = Some(now + frames[self.frame_index].delay);
         restarted
     }
 
@@ -343,8 +343,17 @@ impl QuicklimeApp {
                 }
             }
             Err(err) => {
+                // Invalidate any in-flight decode from the previous source so it cannot overwrite the error.
+                self.source_id = SourceId(self.source_id.0 + 1);
+                self.source = None;
+                self.active_index = 0;
                 self.active_image = None;
                 self.anim = AnimPlayback::default();
+                self.ui_state.active_path = Some(path);
+                self.ui_state.display_name = None;
+                self.ui_state.entry_index = 0;
+                self.ui_state.entry_count = 0;
+                self.ui_state.file_size = None;
                 self.ui_state.loading = false;
                 self.ui_state.image_dimensions = None;
                 self.ui_state.format_name = None;
@@ -537,8 +546,7 @@ impl QuicklimeApp {
         let Some(img) = self.active_image.clone() else {
             return;
         };
-        let delays: Vec<Duration> = img.frames.iter().map(|f| f.delay).collect();
-        let restarted = self.anim.toggle_play(Instant::now(), &delays);
+        let restarted = self.anim.toggle_play(Instant::now(), &img.frames);
         self.ui_state.anim_playing = self.anim.playing;
         if restarted {
             self.upload_current_anim_frame(&img);
@@ -575,6 +583,13 @@ impl QuicklimeApp {
     }
 
     fn advance_animation_if_due(&mut self, now: Instant) -> AnimTick {
+        if !self.anim.playing {
+            return AnimTick {
+                frame_changed: false,
+                playback_changed: false,
+                next_deadline: None,
+            };
+        }
         let Some(img) = self.active_image.clone() else {
             return AnimTick {
                 frame_changed: false,
@@ -582,8 +597,7 @@ impl QuicklimeApp {
                 next_deadline: None,
             };
         };
-        let delays: Vec<Duration> = img.frames.iter().map(|f| f.delay).collect();
-        let tick = self.anim.tick(now, &delays, img.loop_count);
+        let tick = self.anim.tick(now, &img.frames, img.loop_count);
         if tick.frame_changed {
             self.upload_current_anim_frame(&img);
         }
@@ -1065,7 +1079,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::{AnimPlayback, should_route_wheel_to_viewport};
-    use crate::codec::LoopCount;
+    use crate::codec::{DecodedFrame, LoopCount};
     use crate::render::ViewportRect;
 
     #[test]
@@ -1101,13 +1115,26 @@ mod tests {
     #[test]
     fn animation_tick_waits_between_frames_and_restarts_after_finite_completion() {
         let t0 = Instant::now();
-        let delays = [Duration::from_millis(100), Duration::from_millis(100)];
-        let mut anim = AnimPlayback::reset_for_image(delays.len(), delays[0], t0);
+        let frames = [
+            DecodedFrame {
+                width: 1,
+                height: 1,
+                rgba: vec![0; 4],
+                delay: Duration::from_millis(100),
+            },
+            DecodedFrame {
+                width: 1,
+                height: 1,
+                rgba: vec![0; 4],
+                delay: Duration::from_millis(100),
+            },
+        ];
+        let mut anim = AnimPlayback::reset_for_image(frames.len(), frames[0].delay, t0);
 
         // Before deadline: must not trigger a frame or playback redraw.
         let early = anim.tick(
             t0 + Duration::from_millis(40),
-            &delays,
+            &frames,
             LoopCount::Finite(1),
         );
         assert!(!early.frame_changed);
@@ -1117,23 +1144,23 @@ mod tests {
         // Advance to frame 1.
         let f1 = anim.tick(
             t0 + Duration::from_millis(100),
-            &delays,
+            &frames,
             LoopCount::Finite(1),
         );
         assert!(f1.frame_changed);
         assert_eq!(anim.frame_index, 1);
 
         // Pause mid-animation and resume: keeps frame index 1.
-        assert!(!anim.toggle_play(t0 + Duration::from_millis(120), &delays));
+        assert!(!anim.toggle_play(t0 + Duration::from_millis(120), &frames));
         assert!(!anim.playing);
-        assert!(!anim.toggle_play(t0 + Duration::from_millis(130), &delays));
+        assert!(!anim.toggle_play(t0 + Duration::from_millis(130), &frames));
         assert!(anim.playing);
         assert_eq!(anim.frame_index, 1);
 
         // Complete finite loop: stops at frame 1 with completed = true.
         let done = anim.tick(
             t0 + Duration::from_millis(240),
-            &delays,
+            &frames,
             LoopCount::Finite(1),
         );
         assert!(!done.frame_changed);
@@ -1142,7 +1169,7 @@ mod tests {
         assert!(anim.completed);
 
         // Pressing Play after finite completion restarts at frame 0.
-        assert!(anim.toggle_play(t0 + Duration::from_millis(300), &delays));
+        assert!(anim.toggle_play(t0 + Duration::from_millis(300), &frames));
         assert!(anim.playing);
         assert!(!anim.completed);
         assert_eq!(anim.frame_index, 0);

@@ -6,7 +6,7 @@ use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use image::metadata::LoopCount as ImageLoopCount;
-use image::{AnimationDecoder, DynamicImage, ImageFormat, ImageReader, Limits};
+use image::{AnimationDecoder, DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits};
 use jxl_oxide::image::ExtraChannelType;
 
 /// Maximum decoded RGBA bytes allowed per image/animation decode (256 MiB).
@@ -284,32 +284,90 @@ fn jxl_channels_to_rgba8(
     rgba
 }
 
-fn svg_font_db() -> &'static Arc<resvg::usvg::fontdb::Database> {
-    static DB: OnceLock<Arc<resvg::usvg::fontdb::Database>> = OnceLock::new();
+fn checked_rgba_bytes(width: u32, height: u32) -> Result<usize, String> {
+    (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| "image dimensions overflow RGBA byte count".to_owned())
+}
+
+fn find_installed_family(
+    db: &resvg::usvg::fontdb::Database,
+    candidates: &[&str],
+) -> Option<String> {
+    for &candidate in candidates {
+        if db.faces().any(|face| {
+            face.families
+                .iter()
+                .any(|(name, _)| name.eq_ignore_ascii_case(candidate))
+        }) {
+            return Some(candidate.to_owned());
+        }
+    }
+    None
+}
+
+fn svg_font_db() -> &'static (Arc<resvg::usvg::fontdb::Database>, String) {
+    static DB: OnceLock<(Arc<resvg::usvg::fontdb::Database>, String)> = OnceLock::new();
     DB.get_or_init(|| {
         let mut db = resvg::usvg::fontdb::Database::new();
         db.load_system_fonts();
-        if cfg!(target_os = "windows") {
-            db.set_sans_serif_family("Segoe UI");
-            db.set_serif_family("Times New Roman");
-            db.set_monospace_family("Consolas");
-        } else {
-            db.set_sans_serif_family("DejaVu Sans");
-            db.set_serif_family("DejaVu Serif");
-            db.set_monospace_family("DejaVu Sans Mono");
+
+        let (sans_candidates, serif_candidates, mono_candidates): (&[&str], &[&str], &[&str]) =
+            if cfg!(target_os = "windows") {
+                (
+                    &["Segoe UI", "Arial", "Calibri"],
+                    &["Times New Roman", "Georgia"],
+                    &["Consolas", "Courier New"],
+                )
+            } else {
+                (
+                    &[
+                        "DejaVu Sans",
+                        "Liberation Sans",
+                        "Noto Sans",
+                        "Ubuntu",
+                        "Helvetica",
+                        "Arial",
+                    ],
+                    &["DejaVu Serif", "Liberation Serif", "Noto Serif", "Times"],
+                    &[
+                        "DejaVu Sans Mono",
+                        "Liberation Mono",
+                        "Noto Sans Mono",
+                        "Menlo",
+                        "Courier",
+                    ],
+                )
+            };
+
+        let sans = find_installed_family(&db, sans_candidates);
+        if let Some(family) = &sans {
+            db.set_sans_serif_family(family);
         }
-        Arc::new(db)
+        if let Some(family) = find_installed_family(&db, serif_candidates) {
+            db.set_serif_family(family);
+        }
+        if let Some(family) = find_installed_family(&db, mono_candidates) {
+            db.set_monospace_family(family);
+        }
+
+        let default_family = sans
+            .or_else(|| {
+                db.faces()
+                    .find_map(|face| face.families.first().map(|(name, _)| name.clone()))
+            })
+            .unwrap_or_else(|| "sans-serif".to_owned());
+
+        (Arc::new(db), default_family)
     })
 }
 
 fn decode_svg(bytes: &[u8], max_bytes: usize) -> Result<DecodedImage, String> {
+    let (fontdb, default_family) = svg_font_db();
     let opt = resvg::usvg::Options {
-        fontdb: Arc::clone(svg_font_db()),
-        font_family: if cfg!(target_os = "windows") {
-            "Segoe UI".to_owned()
-        } else {
-            "DejaVu Sans".to_owned()
-        },
+        fontdb: Arc::clone(fontdb),
+        font_family: default_family.clone(),
         ..Default::default()
     };
     let tree = resvg::usvg::Tree::from_data(bytes, &opt)
@@ -370,8 +428,11 @@ fn decode_svg(bytes: &[u8], max_bytes: usize) -> Result<DecodedImage, String> {
 fn decode_gif(bytes: &[u8], max_bytes: usize) -> Result<DecodedImage, String> {
     let decoder = image::codecs::gif::GifDecoder::new(Cursor::new(bytes))
         .map_err(|err| format!("GIF decode failed: {err}"))?;
-    let loop_count = map_image_loop_count(decoder.loop_count());
-    let (frames, truncated_frames) = collect_image_frames(decoder.into_frames(), max_bytes)?;
+    let (width, height) = decoder.dimensions();
+    let canvas_bytes = checked_rgba_bytes(width, height)?;
+    let loop_count = parse_gif_loop_count(bytes);
+    let (frames, truncated_frames) =
+        collect_image_frames(decoder.into_frames(), canvas_bytes, max_bytes)?;
     Ok(DecodedImage {
         frames,
         format_name: "GIF",
@@ -383,10 +444,13 @@ fn decode_gif(bytes: &[u8], max_bytes: usize) -> Result<DecodedImage, String> {
 fn decode_webp(bytes: &[u8], max_bytes: usize) -> Result<DecodedImage, String> {
     let decoder = image::codecs::webp::WebPDecoder::new(Cursor::new(bytes))
         .map_err(|err| format!("WebP decode failed: {err}"))?;
+    let (width, height) = decoder.dimensions();
+    let canvas_bytes = checked_rgba_bytes(width, height)?;
 
     if decoder.has_animation() {
         let loop_count = map_image_loop_count(decoder.loop_count());
-        let (frames, truncated_frames) = collect_image_frames(decoder.into_frames(), max_bytes)?;
+        let (frames, truncated_frames) =
+            collect_image_frames(decoder.into_frames(), canvas_bytes, max_bytes)?;
         Ok(DecodedImage {
             frames,
             format_name: "WebP",
@@ -394,6 +458,9 @@ fn decode_webp(bytes: &[u8], max_bytes: usize) -> Result<DecodedImage, String> {
             truncated_frames,
         })
     } else {
+        if canvas_bytes > max_bytes {
+            return Err("WebP image exceeds decoded memory limit".to_owned());
+        }
         let rgba_img = DynamicImage::from_decoder(decoder)
             .map_err(|err| format!("WebP decode failed: {err}"))?
             .into_rgba8();
@@ -422,6 +489,8 @@ fn decode_webp(bytes: &[u8], max_bytes: usize) -> Result<DecodedImage, String> {
 fn decode_png_or_apng(bytes: &[u8], max_bytes: usize) -> Result<DecodedImage, String> {
     let decoder = image::codecs::png::PngDecoder::new(Cursor::new(bytes))
         .map_err(|err| format!("PNG decode failed: {err}"))?;
+    let (width, height) = decoder.dimensions();
+    let canvas_bytes = checked_rgba_bytes(width, height)?;
 
     let is_apng = decoder
         .is_apng()
@@ -432,7 +501,8 @@ fn decode_png_or_apng(bytes: &[u8], max_bytes: usize) -> Result<DecodedImage, St
             .apng()
             .map_err(|err| format!("APNG decode failed: {err}"))?;
         let loop_count = map_image_loop_count(apng.loop_count());
-        let (frames, truncated_frames) = collect_image_frames(apng.into_frames(), max_bytes)?;
+        let (frames, truncated_frames) =
+            collect_image_frames(apng.into_frames(), canvas_bytes, max_bytes)?;
         Ok(DecodedImage {
             frames,
             format_name: "APNG",
@@ -440,6 +510,9 @@ fn decode_png_or_apng(bytes: &[u8], max_bytes: usize) -> Result<DecodedImage, St
             truncated_frames,
         })
     } else {
+        if canvas_bytes > max_bytes {
+            return Err("PNG image exceeds decoded memory limit".to_owned());
+        }
         let rgba_img = DynamicImage::from_decoder(decoder)
             .map_err(|err| format!("PNG decode failed: {err}"))?
             .into_rgba8();
@@ -544,6 +617,22 @@ fn decode_via_image_crate(
     ext: Option<&str>,
     max_bytes: usize,
 ) -> Result<DecodedImage, String> {
+    let mut dim_reader = ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .map_err(|err| format!("format detection failed: {err}"))?;
+    if dim_reader.format().is_none()
+        && let Some(ext_str) = ext
+        && let Some(fmt) = ImageFormat::from_extension(ext_str)
+    {
+        dim_reader.set_format(fmt);
+    }
+    if let Ok((w, h)) = dim_reader.into_dimensions() {
+        let canvas_bytes = checked_rgba_bytes(w, h)?;
+        if canvas_bytes > max_bytes {
+            return Err("image exceeds decoded memory limit".to_owned());
+        }
+    }
+
     let mut reader = ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
         .map_err(|err| format!("format detection failed: {err}"))?;
@@ -612,6 +701,24 @@ fn image_format_label(fmt: Option<ImageFormat>, ext: Option<&str>) -> &'static s
     }
 }
 
+fn parse_gif_loop_count(bytes: &[u8]) -> LoopCount {
+    // GIF Netscape/Animexts application extensions store the repeat count *after* the first showing.
+    for window in bytes.windows(19) {
+        if window[0..3] == [0x21, 0xFF, 0x0B]
+            && (&window[3..14] == b"NETSCAPE2.0" || &window[3..14] == b"ANIMEXTS1.0")
+            && window[14..16] == [0x03, 0x01]
+        {
+            let repeats = u16::from_le_bytes([window[16], window[17]]);
+            return if repeats == 0 {
+                LoopCount::Infinite
+            } else {
+                LoopCount::Finite(u32::from(repeats).saturating_add(1))
+            };
+        }
+    }
+    LoopCount::Finite(1)
+}
+
 fn map_image_loop_count(lc: ImageLoopCount) -> LoopCount {
     match lc {
         ImageLoopCount::Infinite => LoopCount::Infinite,
@@ -620,14 +727,26 @@ fn map_image_loop_count(lc: ImageLoopCount) -> LoopCount {
 }
 
 fn collect_image_frames<'a>(
-    frames: image::Frames<'a>,
+    mut frames: image::Frames<'a>,
+    canvas_bytes: usize,
     max_bytes: usize,
 ) -> Result<(Vec<DecodedFrame>, bool), String> {
     let mut out = Vec::new();
     let mut total_bytes = 0usize;
     let mut truncated = false;
 
-    for frame_res in frames {
+    loop {
+        if out.is_empty() && canvas_bytes > max_bytes {
+            return Err("image frame exceeds decoded memory limit".to_owned());
+        }
+        if !out.is_empty() && total_bytes.saturating_add(canvas_bytes) > max_bytes {
+            truncated = true;
+            break;
+        }
+
+        let Some(frame_res) = frames.next() else {
+            break;
+        };
         let frame = frame_res.map_err(|err| format!("animation frame decode failed: {err}"))?;
         let (num, den) = frame.delay().numer_denom_ms();
         let ms = if den == 0 {
@@ -739,7 +858,8 @@ mod tests {
     use std::time::Duration;
 
     use super::{
-        apply_exif_orientation, decode_bytes, decode_bytes_with_limit, jxl_channels_to_rgba8,
+        LoopCount, apply_exif_orientation, decode_bytes, decode_bytes_with_limit,
+        jxl_channels_to_rgba8, parse_gif_loop_count,
     };
 
     #[test]
@@ -842,5 +962,20 @@ mod tests {
         let rgba_assoc = jxl_channels_to_rgba8(&buf_assoc, 1, 1, 4, 3, Some((3, true)));
         assert!((i16::from(rgba_assoc[0]) - 204).abs() <= 2);
         assert!((i16::from(rgba_assoc[3]) - 128).abs() <= 2);
+    }
+
+    #[test]
+    fn gif_loop_count_handles_oneshot_infinite_and_finite_repeats() {
+        assert_eq!(parse_gif_loop_count(b"GIF89a..."), LoopCount::Finite(1));
+
+        let mut inf_ext = vec![0x21, 0xFF, 0x0B];
+        inf_ext.extend_from_slice(b"NETSCAPE2.0");
+        inf_ext.extend_from_slice(&[0x03, 0x01, 0x00, 0x00, 0x00]);
+        assert_eq!(parse_gif_loop_count(&inf_ext), LoopCount::Infinite);
+
+        let mut fin_ext = vec![0x21, 0xFF, 0x0B];
+        fin_ext.extend_from_slice(b"NETSCAPE2.0");
+        fin_ext.extend_from_slice(&[0x03, 0x01, 0x02, 0x00, 0x00]);
+        assert_eq!(parse_gif_loop_count(&fin_ext), LoopCount::Finite(3));
     }
 }
