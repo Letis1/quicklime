@@ -397,40 +397,41 @@ mod tests {
             ViewportTransform::default(),
         );
         assert_eq!(rect_empty.x, 0);
-        assert_eq!(rect_empty.y, 34);
+        assert_eq!(rect_empty.y, 36);
         assert_eq!(rect_empty.width, width);
         assert!(
             rect_empty.y + rect_empty.height < height && rect_empty.height >= height - 70,
             "expected viewport between top toolbar and bottom status bar, got {rect_empty:?}"
         );
 
-        let toolbar_has_bright_glyphs = rgba_empty[..(width * 34 * 4) as usize]
+        let toolbar_has_bright_glyphs = rgba_empty[..(width * 36 * 4) as usize]
             .as_chunks::<4>()
             .0
             .iter()
             .any(|px| px[0] > 140 || px[1] > 140 || px[2] > 140);
         assert!(
             toolbar_has_bright_glyphs,
-            "expected rasterized button glyphs in top toolbar"
+            "expected rasterized icon glyphs in top toolbar"
         );
         maybe_dump_png("phase0_empty", width, height, &rgba_empty);
 
-        let mut drawer_state = UiState {
-            drawer_open: true,
+        let mut panels_state = UiState {
+            files_sidebar_open: true,
+            info_panel_open: true,
             ..Default::default()
         };
         let (rgba_drawer, rect_drawer) = render_offscreen_frame(
             width,
             height,
-            &mut drawer_state,
+            &mut panels_state,
             None,
             ViewportTransform::default(),
         );
         assert_eq!(rect_drawer.y, rect_empty.y);
         assert_eq!(rect_drawer.height, rect_empty.height);
         assert!(
-            rect_drawer.width < rect_empty.width,
-            "inspector drawer should reserve horizontal space outside viewport"
+            rect_drawer.x > 0 && rect_drawer.x + rect_drawer.width < width,
+            "left sidebar and right info panel should reserve horizontal space outside viewport"
         );
         maybe_dump_png("phase0_drawer", width, height, &rgba_drawer);
     }
@@ -496,7 +497,7 @@ mod tests {
             image_dimensions: Some((frame.width, frame.height)),
             file_size: Some(42_500),
             format_name: Some(decoded.format_name),
-            drawer_open: true,
+            info_panel_open: true,
             zoom_mode: crate::render::ZoomMode::FitToWindow,
             zoom_percent: 100.0,
             anim_frame_index: 2,
@@ -544,8 +545,7 @@ mod tests {
             image_dimensions: Some((img_w, img_h)),
             file_size: Some(238_400),
             format_name: Some("PNG"),
-            drawer_open: true,
-            drawer_tab: ui::DrawerTab::Files,
+            files_sidebar_open: true,
             ..Default::default()
         };
         drawer_state.set_entries(vec![
@@ -622,8 +622,8 @@ mod tests {
             image_dimensions: Some((img_w, img_h)),
             file_size: Some(290_800),
             format_name: Some("JPEG"),
-            drawer_open: true,
-            drawer_tab: ui::DrawerTab::Files,
+            files_sidebar_open: true,
+            info_panel_open: true,
             ..Default::default()
         };
         state.set_entries(vec![

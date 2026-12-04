@@ -1,3 +1,5 @@
+pub mod icons;
+
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -7,30 +9,9 @@ use egui::{
     Color32, CornerRadius, FontData, FontDefinitions, FontFamily, Frame, Margin, Stroke, Vec2,
 };
 
+use self::icons::{Icon, draw_icon, icon_button};
 use crate::render::ZoomMode;
 use crate::source::EntrySummary;
-
-/// Active section inside the collapsible right-hand inspector drawer.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum DrawerTab {
-    Info,
-    Navigator,
-    Filters,
-    Files,
-}
-
-impl DrawerTab {
-    const ALL: [Self; 4] = [Self::Info, Self::Navigator, Self::Filters, Self::Files];
-
-    fn label(self) -> &'static str {
-        match self {
-            Self::Info => "Info",
-            Self::Navigator => "Nav",
-            Self::Filters => "Filters",
-            Self::Files => "Files",
-        }
-    }
-}
 
 /// High-level actions emitted by the UI chrome and handled by the application controller.
 #[derive(Debug, Clone)]
@@ -44,8 +25,8 @@ pub enum UiAction {
     ZoomFit,
     ZoomActual,
     ToggleFullscreen,
-    ToggleDrawer,
-    SelectDrawerTab(DrawerTab),
+    ToggleFilesSidebar,
+    ToggleInfoPanel,
     AnimTogglePlay,
     AnimStepPrev,
     AnimStepNext,
@@ -110,8 +91,8 @@ pub struct UiState {
     pub file_size: Option<u64>,
     pub format_name: Option<&'static str>,
     pub fullscreen: bool,
-    pub drawer_open: bool,
-    pub drawer_tab: DrawerTab,
+    pub files_sidebar_open: bool,
+    pub info_panel_open: bool,
     pub zoom_mode: ZoomMode,
     pub zoom_percent: f32,
     pub opening_label: Option<String>,
@@ -142,8 +123,8 @@ impl Default for UiState {
             file_size: None,
             format_name: None,
             fullscreen: false,
-            drawer_open: false,
-            drawer_tab: DrawerTab::Info,
+            files_sidebar_open: false,
+            info_panel_open: false,
             zoom_mode: ZoomMode::FitToWindow,
             zoom_percent: 100.0,
             opening_label: None,
@@ -397,99 +378,151 @@ pub fn build_ui(ui: &mut egui::Ui, state: &mut UiState) -> UiFrameOutput {
     if !state.fullscreen {
         let toolbar_frame = Frame::NONE
             .fill(Color32::from_rgb(28, 30, 35))
-            .inner_margin(Margin::symmetric(8, 5));
+            .inner_margin(Margin::symmetric(8, 4));
+        let tool_btn_size = Vec2::splat(26.0);
 
         egui::Panel::top("top_toolbar")
-            .exact_size(34.0)
+            .exact_size(36.0)
             .frame(toolbar_frame)
             .show(ui, |ui| {
                 if has_modal {
                     ui.disable();
                 }
                 ui.horizontal_centered(|ui| {
-                    if ui
-                        .button("Open")
-                        .on_hover_text("Open image or folder (Ctrl+O)")
-                        .clicked()
+                    ui.spacing_mut().item_spacing.x = 4.0;
+
+                    if icon_button(
+                        ui,
+                        Icon::SidebarLeft,
+                        tool_btn_size,
+                        state.files_sidebar_open,
+                        true,
+                        "Files & archive tree (B)",
+                    )
+                    .clicked()
+                    {
+                        actions.push(UiAction::ToggleFilesSidebar);
+                    }
+
+                    ui.separator();
+
+                    if icon_button(
+                        ui,
+                        Icon::FolderOpen,
+                        tool_btn_size,
+                        false,
+                        true,
+                        "Open image, archive, or folder (Ctrl+O)",
+                    )
+                    .clicked()
                     {
                         actions.push(UiAction::OpenFileDialog);
                     }
 
                     ui.separator();
 
-                    if ui
-                        .add_enabled(can_navigate, egui::Button::new("Prev"))
-                        .on_hover_text("Previous image (Left / Wheel Up)")
-                        .clicked()
+                    if icon_button(
+                        ui,
+                        Icon::ChevronLeft,
+                        tool_btn_size,
+                        false,
+                        can_navigate,
+                        "Previous image (Left / Wheel Up)",
+                    )
+                    .clicked()
                     {
                         actions.push(UiAction::PrevImage);
                     }
-                    if ui
-                        .add_enabled(can_navigate, egui::Button::new("Next"))
-                        .on_hover_text("Next image (Right / Wheel Down)")
-                        .clicked()
+                    if icon_button(
+                        ui,
+                        Icon::ChevronRight,
+                        tool_btn_size,
+                        false,
+                        can_navigate,
+                        "Next image (Right / Wheel Down)",
+                    )
+                    .clicked()
                     {
                         actions.push(UiAction::NextImage);
                     }
 
                     ui.separator();
 
-                    if ui
-                        .add_enabled(
-                            has_image,
-                            egui::Button::selectable(
-                                has_image && state.zoom_mode == ZoomMode::FitToWindow,
-                                "Fit",
-                            ),
-                        )
-                        .on_hover_text("Fit to window (/)")
-                        .clicked()
-                    {
-                        actions.push(UiAction::ZoomFit);
-                    }
-                    if ui
-                        .add_enabled(
-                            has_image,
-                            egui::Button::selectable(
-                                has_image && state.zoom_mode == ZoomMode::ActualSize,
-                                "1:1",
-                            ),
-                        )
-                        .on_hover_text("Actual size 100% (* / 1)")
-                        .clicked()
-                    {
-                        actions.push(UiAction::ZoomActual);
-                    }
-                    if ui
-                        .add_enabled(has_image, egui::Button::new("-"))
-                        .on_hover_text("Zoom out (-)")
-                        .clicked()
+                    if icon_button(
+                        ui,
+                        Icon::ZoomOut,
+                        tool_btn_size,
+                        false,
+                        has_image,
+                        "Zoom out (-)",
+                    )
+                    .clicked()
                     {
                         actions.push(UiAction::ZoomOut);
                     }
-                    if ui
-                        .add_enabled(has_image, egui::Button::new("+"))
-                        .on_hover_text("Zoom in (+)")
-                        .clicked()
+                    if icon_button(
+                        ui,
+                        Icon::ZoomFit,
+                        tool_btn_size,
+                        has_image && state.zoom_mode == ZoomMode::FitToWindow,
+                        has_image,
+                        "Fit to window (/)",
+                    )
+                    .clicked()
+                    {
+                        actions.push(UiAction::ZoomFit);
+                    }
+                    if icon_button(
+                        ui,
+                        Icon::ZoomActual,
+                        tool_btn_size,
+                        has_image && state.zoom_mode == ZoomMode::ActualSize,
+                        has_image,
+                        "Actual size 100% (* / 1)",
+                    )
+                    .clicked()
+                    {
+                        actions.push(UiAction::ZoomActual);
+                    }
+                    if icon_button(
+                        ui,
+                        Icon::ZoomIn,
+                        tool_btn_size,
+                        false,
+                        has_image,
+                        "Zoom in (+)",
+                    )
+                    .clicked()
                     {
                         actions.push(UiAction::ZoomIn);
                     }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        if ui
-                            .button("Fullscreen")
-                            .on_hover_text("Toggle fullscreen (F / F11)")
-                            .clicked()
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        if icon_button(
+                            ui,
+                            Icon::Fullscreen,
+                            tool_btn_size,
+                            false,
+                            true,
+                            "Toggle fullscreen (F / F11)",
+                        )
+                        .clicked()
                         {
                             actions.push(UiAction::ToggleFullscreen);
                         }
 
-                        if ui
-                            .selectable_label(state.drawer_open, "Inspector")
-                            .on_hover_text("Toggle side drawer (I)")
-                            .clicked()
+                        if icon_button(
+                            ui,
+                            Icon::Info,
+                            tool_btn_size,
+                            state.info_panel_open,
+                            true,
+                            "Image info (I)",
+                        )
+                        .clicked()
                         {
-                            actions.push(UiAction::ToggleDrawer);
+                            actions.push(UiAction::ToggleInfoPanel);
                         }
                     });
                 });
@@ -565,26 +598,38 @@ pub fn build_ui(ui: &mut egui::Ui, state: &mut UiState) -> UiFrameOutput {
 
                         if state.anim_frame_count > 1 {
                             ui.separator();
-                            ui.spacing_mut().button_padding = Vec2::new(6.0, 2.0);
-                            if ui
-                                .button(">")
-                                .on_hover_text("Next animation frame (.)")
-                                .clicked()
+                            let media_btn_size = Vec2::splat(22.0);
+                            if icon_button(
+                                ui,
+                                Icon::StepForward,
+                                media_btn_size,
+                                false,
+                                true,
+                                "Next animation frame (.)",
+                            )
+                            .clicked()
                             {
                                 actions.push(UiAction::AnimStepNext);
                             }
-                            let play_label = if state.anim_playing { "Pause" } else { "Play" };
-                            if ui
-                                .button(play_label)
-                                .on_hover_text("Play / Pause animation (P)")
+                            let (play_icon, play_tip) = if state.anim_playing {
+                                (Icon::Pause, "Pause animation (P)")
+                            } else {
+                                (Icon::Play, "Play animation (P)")
+                            };
+                            if icon_button(ui, play_icon, media_btn_size, false, true, play_tip)
                                 .clicked()
                             {
                                 actions.push(UiAction::AnimTogglePlay);
                             }
-                            if ui
-                                .button("<")
-                                .on_hover_text("Previous animation frame (,)")
-                                .clicked()
+                            if icon_button(
+                                ui,
+                                Icon::StepBack,
+                                media_btn_size,
+                                false,
+                                true,
+                                "Previous animation frame (,)",
+                            )
+                            .clicked()
                             {
                                 actions.push(UiAction::AnimStepPrev);
                             }
@@ -598,104 +643,39 @@ pub fn build_ui(ui: &mut egui::Ui, state: &mut UiState) -> UiFrameOutput {
                 });
             });
 
-        if state.drawer_open {
-            let drawer_frame = Frame::NONE
+        if state.files_sidebar_open {
+            let sidebar_frame = Frame::NONE
                 .fill(Color32::from_rgb(28, 30, 35))
                 .inner_margin(Margin::same(10));
 
-            egui::Panel::right("inspector_drawer")
+            egui::Panel::left("files_sidebar")
                 .resizable(true)
                 .default_size(260.0)
                 .size_range(200.0..=420.0)
-                .frame(drawer_frame)
+                .frame(sidebar_frame)
                 .show(ui, |ui| {
                     if has_modal {
                         ui.disable();
                     }
-                    ui.horizontal(|ui| {
-                        for tab in DrawerTab::ALL {
-                            if ui
-                                .selectable_label(state.drawer_tab == tab, tab.label())
-                                .clicked()
-                            {
-                                actions.push(UiAction::SelectDrawerTab(tab));
-                            }
-                        }
-                    });
+                    build_files_sidebar(ui, state, &mut actions);
+                });
+        }
 
-                    ui.separator();
+        if state.info_panel_open {
+            let info_frame = Frame::NONE
+                .fill(Color32::from_rgb(28, 30, 35))
+                .inner_margin(Margin::same(10));
 
-                    match state.drawer_tab {
-                        DrawerTab::Info => {
-                            ui.strong("File & Image Info");
-                            ui.add_space(6.0);
-                            if state.active_path.is_some()
-                                || state.active_full_label.is_some()
-                                || state.source_label.is_some()
-                            {
-                                egui::Grid::new("info_grid")
-                                    .num_columns(2)
-                                    .spacing([10.0, 4.0])
-                                    .show(ui, |ui| {
-                                        if let Some(arch_fmt) = state.archive_format {
-                                            ui.weak("Container");
-                                            ui.label(arch_fmt);
-                                            ui.end_row();
-                                        }
-                                        if let Some(fmt) = state.format_name {
-                                            ui.weak("Format");
-                                            ui.label(fmt);
-                                            ui.end_row();
-                                        }
-                                        if let Some((w, h)) = state.image_dimensions {
-                                            ui.weak("Dimensions");
-                                            ui.label(format!("{w} x {h}"));
-                                            ui.end_row();
-                                        }
-                                        if let Some(bytes) = state.file_size {
-                                            ui.weak("File size");
-                                            ui.label(format_file_size(bytes));
-                                            ui.end_row();
-                                        }
-                                        if state.anim_frame_count > 1 {
-                                            ui.weak("Frames");
-                                            ui.label(format!("{}", state.anim_frame_count));
-                                            ui.end_row();
-                                        }
-                                    });
-                                ui.add_space(6.0);
-                                if state.archive_format.is_some() {
-                                    if let Some(src) = &state.source_label {
-                                        ui.weak("Archive");
-                                        ui.label(src);
-                                        ui.add_space(4.0);
-                                    }
-                                    if let Some(full) = &state.active_full_label {
-                                        ui.weak("Entry");
-                                        ui.label(full);
-                                    }
-                                } else if let Some(path) = &state.active_path {
-                                    ui.weak("Path");
-                                    ui.label(path.display().to_string());
-                                }
-                            } else {
-                                ui.weak("Open an image or archive to inspect metadata.");
-                            }
-                        }
-                        DrawerTab::Navigator => {
-                            ui.strong("Navigator");
-                            ui.add_space(6.0);
-                            ui.weak("Minimap overview will appear here.");
-                        }
-                        DrawerTab::Filters => {
-                            ui.strong("GPU Filters & Adjustments");
-                            ui.add_space(6.0);
-                            ui.weak("Real-time filter controls will attach here.");
-                        }
-                        DrawerTab::Files => {
-                            build_files_drawer_tab(ui, state, &mut actions);
-                        }
+            egui::Panel::right("info_panel")
+                .resizable(true)
+                .default_size(250.0)
+                .size_range(200.0..=380.0)
+                .frame(info_frame)
+                .show(ui, |ui| {
+                    if has_modal {
+                        ui.disable();
                     }
+                    build_info_panel(ui, state, &mut actions);
                 });
         }
     }
@@ -794,64 +774,193 @@ pub fn build_ui(ui: &mut egui::Ui, state: &mut UiState) -> UiFrameOutput {
     }
 }
 
-fn build_files_drawer_tab(ui: &mut egui::Ui, state: &mut UiState, actions: &mut Vec<UiAction>) {
-    if state.entries.is_empty() && state.source_label.is_none() {
-        ui.strong("Files");
-        ui.add_space(6.0);
-        ui.weak("Open an image, folder, or archive to browse entries.");
-        return;
-    }
-
-    let needle = state.file_filter.trim().to_ascii_lowercase();
-    let total_entries = state.entries.len();
-
+fn build_info_panel(ui: &mut egui::Ui, state: &UiState, actions: &mut Vec<UiAction>) {
     ui.horizontal(|ui| {
-        ui.strong("Files");
+        ui.strong("Info");
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let tag = state.archive_format.unwrap_or("Folder");
-            ui.weak(format!("{tag} · {total_entries}"));
+            if icon_button(
+                ui,
+                Icon::Close,
+                Vec2::splat(22.0),
+                false,
+                true,
+                "Close Info panel (I)",
+            )
+            .clicked()
+            {
+                actions.push(UiAction::ToggleInfoPanel);
+            }
         });
     });
+    ui.separator();
     ui.add_space(4.0);
 
-    ui.horizontal(|ui| {
-        let has_filter = !state.file_filter.is_empty();
-        let edit_width = if has_filter {
-            (ui.available_width() - 48.0).max(80.0)
-        } else {
-            ui.available_width()
-        };
-        ui.add_sized(
-            [edit_width, 22.0],
-            egui::TextEdit::singleline(&mut state.file_filter).hint_text("Filter files..."),
-        );
-        if has_filter && ui.button("Clear").clicked() {
-            state.file_filter.clear();
+    if state.active_path.is_some()
+        || state.active_full_label.is_some()
+        || state.source_label.is_some()
+    {
+        egui::Grid::new("info_grid")
+            .num_columns(2)
+            .spacing([12.0, 5.0])
+            .show(ui, |ui| {
+                if let Some(arch_fmt) = state.archive_format {
+                    ui.weak("Container");
+                    ui.label(arch_fmt);
+                    ui.end_row();
+                }
+                if let Some(fmt) = state.format_name {
+                    ui.weak("Format");
+                    ui.label(fmt);
+                    ui.end_row();
+                }
+                if let Some((w, h)) = state.image_dimensions {
+                    ui.weak("Dimensions");
+                    ui.label(format!("{w} x {h}"));
+                    ui.end_row();
+                }
+                if let Some(bytes) = state.file_size {
+                    ui.weak("File size");
+                    ui.label(format_file_size(bytes));
+                    ui.end_row();
+                }
+                if state.anim_frame_count > 1 {
+                    ui.weak("Frames");
+                    ui.label(format!("{}", state.anim_frame_count));
+                    ui.end_row();
+                }
+            });
+        ui.add_space(8.0);
+        if state.archive_format.is_some() {
+            if let Some(src) = &state.source_label {
+                ui.weak("Archive");
+                ui.label(src);
+                ui.add_space(4.0);
+            }
+            if let Some(full) = &state.active_full_label {
+                ui.weak("Entry");
+                ui.label(full);
+            }
+        } else if let Some(path) = &state.active_path {
+            ui.weak("Path");
+            ui.label(path.display().to_string());
         }
-    });
-    ui.add_space(4.0);
+    } else {
+        ui.weak("Open an image or archive to inspect metadata.");
+    }
+}
 
+fn build_files_sidebar(ui: &mut egui::Ui, state: &mut UiState, actions: &mut Vec<UiAction>) {
+    let header_btn = Vec2::splat(22.0);
+    let needle = state.file_filter.trim().to_ascii_lowercase();
+    let total_entries = state.entries.len();
     let has_folders = state
         .file_tree
         .iter()
         .any(|n| matches!(n, FileTreeNode::Folder { .. }));
 
-    if has_folders && needle.is_empty() {
-        ui.horizontal(|ui| {
-            if ui.small_button("Expand All").clicked() {
-                for node in &state.file_tree {
-                    if let FileTreeNode::Folder { path, .. } = node {
-                        state.expanded_folders.insert(path.clone());
+    ui.horizontal(|ui| {
+        ui.strong("Files");
+        if total_entries > 0 || state.source_label.is_some() {
+            let tag = state.archive_format.unwrap_or("Folder");
+            ui.weak(format!("{tag} · {total_entries}"));
+        }
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 2.0;
+            if icon_button(
+                ui,
+                Icon::Close,
+                header_btn,
+                false,
+                true,
+                "Close Files sidebar (B)",
+            )
+            .clicked()
+            {
+                actions.push(UiAction::ToggleFilesSidebar);
+            }
+            if has_folders && needle.is_empty() {
+                if icon_button(
+                    ui,
+                    Icon::CollapseAll,
+                    header_btn,
+                    false,
+                    true,
+                    "Collapse all folders",
+                )
+                .clicked()
+                {
+                    state.expanded_folders.clear();
+                    state.expand_ancestors_of(state.entry_index);
+                }
+                if icon_button(
+                    ui,
+                    Icon::ExpandAll,
+                    header_btn,
+                    false,
+                    true,
+                    "Expand all folders",
+                )
+                .clicked()
+                {
+                    for node in &state.file_tree {
+                        if let FileTreeNode::Folder { path, .. } = node {
+                            state.expanded_folders.insert(path.clone());
+                        }
                     }
                 }
             }
-            if ui.small_button("Collapse All").clicked() {
-                state.expanded_folders.clear();
-                state.expand_ancestors_of(state.entry_index);
-            }
         });
-        ui.add_space(4.0);
+    });
+    ui.separator();
+    ui.add_space(4.0);
+
+    if state.entries.is_empty() && state.source_label.is_none() {
+        ui.weak("Open an image, folder, or archive to browse entries.");
+        return;
     }
+
+    Frame::NONE
+        .fill(Color32::from_rgb(20, 21, 25))
+        .stroke(Stroke::new(1.0, Color32::from_rgb(48, 52, 61)))
+        .corner_radius(CornerRadius::same(4))
+        .inner_margin(Margin::symmetric(6, 3))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 5.0;
+                let (search_rect, _) =
+                    ui.allocate_exact_size(Vec2::splat(14.0), egui::Sense::hover());
+                draw_icon(
+                    ui.painter(),
+                    search_rect,
+                    Icon::Search,
+                    ui.visuals().weak_text_color(),
+                );
+
+                let has_filter = !state.file_filter.is_empty();
+                let clear_reserve = if has_filter { 22.0 } else { 0.0 };
+                let edit_width = (ui.available_width() - clear_reserve).max(60.0);
+                ui.add_sized(
+                    [edit_width, 18.0],
+                    egui::TextEdit::singleline(&mut state.file_filter)
+                        .frame(Frame::NONE)
+                        .hint_text("Filter files..."),
+                );
+                if has_filter
+                    && icon_button(
+                        ui,
+                        Icon::Close,
+                        Vec2::splat(18.0),
+                        false,
+                        true,
+                        "Clear filter",
+                    )
+                    .clicked()
+                {
+                    state.file_filter.clear();
+                }
+            });
+        });
+    ui.add_space(6.0);
 
     let visible_indices = compute_visible_tree_rows(
         &state.file_tree,
@@ -908,14 +1017,39 @@ fn build_files_drawer_tab(ui: &mut egui::Ui, state: &mut UiState, actions: &mut 
                                 egui::pos2((rect.min.x + 4.0 + indent).min(rect.max.x), rect.min.y),
                                 egui::pos2((rect.max.x - 4.0).max(rect.min.x), rect.max.y),
                             );
-                            let chevron = if is_expanded { "▾" } else { "▸" };
                             let count_str = format!("({image_count})");
 
                             ui.scope_builder(egui::UiBuilder::new().max_rect(content_rect), |ui| {
                                 ui.with_layout(
                                     egui::Layout::left_to_right(egui::Align::Center),
                                     |ui| {
-                                        ui.weak(chevron);
+                                        ui.spacing_mut().item_spacing.x = 4.0;
+                                        let (chev_rect, _) = ui.allocate_exact_size(
+                                            Vec2::splat(10.0),
+                                            egui::Sense::hover(),
+                                        );
+                                        draw_icon(
+                                            ui.painter(),
+                                            chev_rect,
+                                            if is_expanded {
+                                                Icon::TreeExpanded
+                                            } else {
+                                                Icon::TreeCollapsed
+                                            },
+                                            ui.visuals().weak_text_color(),
+                                        );
+
+                                        let (folder_rect, _) = ui.allocate_exact_size(
+                                            Vec2::splat(13.0),
+                                            egui::Sense::hover(),
+                                        );
+                                        draw_icon(
+                                            ui.painter(),
+                                            folder_rect,
+                                            Icon::Folder,
+                                            Color32::from_rgb(168, 182, 204),
+                                        );
+
                                         ui.with_layout(
                                             egui::Layout::right_to_left(egui::Align::Center),
                                             |ui| {

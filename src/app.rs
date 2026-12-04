@@ -971,12 +971,12 @@ impl QuicklimeApp {
                 UiAction::ZoomFit => self.set_zoom_mode(ZoomMode::FitToWindow),
                 UiAction::ZoomActual => self.set_zoom_mode(ZoomMode::ActualSize),
                 UiAction::ToggleFullscreen => self.toggle_fullscreen(),
-                UiAction::ToggleDrawer => {
-                    self.ui_state.drawer_open = !self.ui_state.drawer_open;
+                UiAction::ToggleFilesSidebar => {
+                    self.ui_state.files_sidebar_open = !self.ui_state.files_sidebar_open;
                     self.request_redraw();
                 }
-                UiAction::SelectDrawerTab(tab) => {
-                    self.ui_state.drawer_tab = tab;
+                UiAction::ToggleInfoPanel => {
+                    self.ui_state.info_panel_open = !self.ui_state.info_panel_open;
                     self.request_redraw();
                 }
                 UiAction::AnimTogglePlay => self.toggle_anim_play(),
@@ -1062,8 +1062,13 @@ impl QuicklimeApp {
                 self.toggle_fullscreen();
                 true
             }
+            KeyCode::KeyB if !self.modifiers.control_key() && !self.ui_state.fullscreen => {
+                self.ui_state.files_sidebar_open = !self.ui_state.files_sidebar_open;
+                self.request_redraw();
+                true
+            }
             KeyCode::KeyI if !self.modifiers.control_key() && !self.ui_state.fullscreen => {
-                self.ui_state.drawer_open = !self.ui_state.drawer_open;
+                self.ui_state.info_panel_open = !self.ui_state.info_panel_open;
                 self.request_redraw();
                 true
             }
