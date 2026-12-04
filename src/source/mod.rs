@@ -16,9 +16,9 @@ pub struct EntryMeta {
     pub extension: Option<String>,
 }
 
-/// Summary row for listing archive contents in the inspector drawer.
+/// Summary row for listing source contents in the inspector drawer.
 #[derive(Debug, Clone)]
-pub struct ArchiveEntrySummary {
+pub struct EntrySummary {
     pub display_path: String,
     pub byte_size: Option<u64>,
 }
@@ -70,8 +70,8 @@ pub trait ImageSource: Send + Sync {
         None
     }
 
-    /// Returns lightweight entry summaries for archive drawers; empty for filesystem folders.
-    fn archive_entry_summaries(&self) -> Vec<ArchiveEntrySummary> {
+    /// Returns lightweight entry summaries for the Files inspector drawer.
+    fn entry_summaries(&self) -> Vec<EntrySummary> {
         Vec::new()
     }
 }

@@ -1,6 +1,6 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use winit::application::ApplicationHandler;
@@ -31,7 +31,23 @@ const ZOOM_STEP_FACTOR: f32 = 1.18;
 #[derive(Debug, Clone, Copy)]
 pub enum AppEvent {
     DecodeReady,
+    SourceOpened,
     OpenFileDialog,
+}
+
+struct OpenOutcome {
+    generation: u64,
+    path: PathBuf,
+    result: OpenResult,
+}
+
+enum OpenResult {
+    Folder(Result<(FolderSource, usize), String>),
+    Archive {
+        explicit_password: Option<String>,
+        resume_entry_index: Option<usize>,
+        result: Result<Arc<dyn ImageSource>, ArchiveOpenError>,
+    },
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -245,6 +261,8 @@ pub struct QuicklimeApp {
     cache: ImageCache,
     source: Option<Arc<dyn ImageSource>>,
     source_id: SourceId,
+    open_generation: u64,
+    open_results: Arc<Mutex<Vec<OpenOutcome>>>,
     active_archive_path: Option<PathBuf>,
     archive_passwords: HashMap<PathBuf, String>,
     active_index: usize,
@@ -281,6 +299,8 @@ impl QuicklimeApp {
             cache,
             source: None,
             source_id: SourceId(0),
+            open_generation: 0,
+            open_results: Arc::new(Mutex::new(Vec::new())),
             active_archive_path: None,
             archive_passwords: HashMap::new(),
             active_index: 0,
@@ -344,77 +364,30 @@ impl QuicklimeApp {
             return;
         }
 
-        match FolderSource::open(&path) {
-            Ok((folder, start_index)) => {
-                let source_label = folder.source_label().to_owned();
-                let source: Arc<dyn ImageSource> = Arc::new(folder);
-                self.source_id = SourceId(self.source_id.0 + 1);
-                self.active_archive_path = None;
-                self.ui_state.source_label = Some(source_label);
-                self.ui_state.active_full_label = None;
-                self.ui_state.archive_format = None;
-                self.ui_state.archive_entries.clear();
-                self.ui_state.archive_filter.clear();
-                self.ui_state.password_prompt = None;
-                self.source = Some(source);
+        self.open_generation += 1;
+        let generation = self.open_generation;
+        self.ui_state.opening_label = Some("Scanning folder...".to_owned());
+        self.ui_state.loading = true;
+        self.ui_state.error_message = None;
+        self.request_redraw();
 
-                if self.source.as_ref().is_some_and(|s| s.is_empty()) {
-                    self.active_image = None;
-                    self.anim = AnimPlayback::default();
-                    self.ui_state.active_path = Some(path);
-                    self.ui_state.display_name = None;
-                    self.ui_state.entry_index = 0;
-                    self.ui_state.entry_count = 0;
-                    self.ui_state.image_dimensions = None;
-                    self.ui_state.file_size = None;
-                    self.ui_state.format_name = None;
-                    self.ui_state.anim_frame_count = 0;
-                    self.ui_state.anim_playing = false;
-                    self.ui_state.loading = false;
-                    self.ui_state.error_message =
-                        Some("No supported images found in folder.".to_owned());
-                    if let Some(gpu) = &mut self.gpu {
-                        gpu.frame_renderer.viewport_mut().clear_image();
-                    }
-                    self.update_window_title();
-                    self.request_redraw();
-                } else {
-                    self.select_entry(start_index);
-                }
-            }
-            Err(err) => {
-                // Invalidate any in-flight decode from the previous source so it cannot overwrite the error.
-                self.source_id = SourceId(self.source_id.0 + 1);
-                self.source = None;
-                self.active_archive_path = None;
-                self.active_index = 0;
-                self.active_image = None;
-                self.anim = AnimPlayback::default();
-                self.ui_state.active_path = Some(path);
-                self.ui_state.source_label = None;
-                self.ui_state.active_full_label = None;
-                self.ui_state.display_name = None;
-                self.ui_state.archive_format = None;
-                self.ui_state.archive_entries.clear();
-                self.ui_state.archive_filter.clear();
-                self.ui_state.password_prompt = None;
-                self.ui_state.entry_index = 0;
-                self.ui_state.entry_count = 0;
-                self.ui_state.file_size = None;
-                self.ui_state.loading = false;
-                self.ui_state.image_dimensions = None;
-                self.ui_state.format_name = None;
-                self.ui_state.anim_frame_count = 0;
-                self.ui_state.anim_playing = false;
-                self.ui_state.error_message = Some(err.clone());
-                self.ui_state.show_toast(err, Duration::from_secs(3));
-                if let Some(gpu) = &mut self.gpu {
-                    gpu.frame_renderer.viewport_mut().clear_image();
-                }
-                self.update_window_title();
-                self.request_redraw();
-            }
-        }
+        let results = Arc::clone(&self.open_results);
+        let proxy = self.proxy.clone();
+        std::thread::Builder::new()
+            .name("quicklime-open".to_owned())
+            .spawn(move || {
+                let res = FolderSource::open(&path);
+                results
+                    .lock()
+                    .expect("open results lock poisoned")
+                    .push(OpenOutcome {
+                        generation,
+                        path,
+                        result: OpenResult::Folder(res),
+                    });
+                let _ = proxy.send_event(AppEvent::SourceOpened);
+            })
+            .expect("failed to spawn folder open worker");
     }
 
     fn open_archive_path(
@@ -430,93 +403,192 @@ impl QuicklimeApp {
         } else {
             None
         };
-        let effective_pw = explicit_password.as_deref().or(cached_pw.as_deref());
+        let worker_pw = explicit_password.clone().or(cached_pw);
 
-        match archive::open_archive(&abs_path, effective_pw) {
-            Ok(source) => {
-                if let Some(pw) = explicit_password {
-                    self.archive_passwords.insert(pw_key, pw);
-                }
-                self.ui_state.password_prompt = None;
-                self.source_id = SourceId(self.source_id.0 + 1);
-                self.active_archive_path = Some(abs_path.clone());
-                self.ui_state.source_label = Some(source.source_label().to_owned());
-                self.ui_state.active_full_label = None;
-                self.ui_state.archive_format = source.archive_format();
-                self.ui_state.archive_entries = source.archive_entry_summaries();
-                self.ui_state.archive_filter.clear();
-                let is_empty = source.is_empty();
-                self.source = Some(source);
+        self.open_generation += 1;
+        let generation = self.open_generation;
+        self.ui_state.password_prompt = None;
+        self.ui_state.opening_label = Some(if explicit_password.is_some() {
+            "Unlocking archive...".to_owned()
+        } else {
+            "Opening archive...".to_owned()
+        });
+        self.ui_state.loading = true;
+        self.ui_state.error_message = None;
+        self.request_redraw();
 
-                if is_empty {
-                    self.active_image = None;
-                    self.anim = AnimPlayback::default();
-                    self.ui_state.active_path = None;
-                    self.ui_state.display_name = None;
-                    self.ui_state.entry_index = 0;
-                    self.ui_state.entry_count = 0;
-                    self.ui_state.image_dimensions = None;
-                    self.ui_state.file_size = None;
-                    self.ui_state.format_name = None;
-                    self.ui_state.anim_frame_count = 0;
-                    self.ui_state.anim_playing = false;
-                    self.ui_state.loading = false;
-                    self.ui_state.error_message =
-                        Some("No supported images found in archive.".to_owned());
-                    if let Some(gpu) = &mut self.gpu {
-                        gpu.frame_renderer.viewport_mut().clear_image();
-                    }
-                    self.update_window_title();
-                    self.request_redraw();
-                } else {
-                    self.select_entry(resume_entry_index.unwrap_or(0));
+        let results = Arc::clone(&self.open_results);
+        let proxy = self.proxy.clone();
+        std::thread::Builder::new()
+            .name("quicklime-open".to_owned())
+            .spawn(move || {
+                let res = archive::open_archive(&abs_path, worker_pw.as_deref());
+                results
+                    .lock()
+                    .expect("open results lock poisoned")
+                    .push(OpenOutcome {
+                        generation,
+                        path: abs_path,
+                        result: OpenResult::Archive {
+                            explicit_password,
+                            resume_entry_index,
+                            result: res,
+                        },
+                    });
+                let _ = proxy.send_event(AppEvent::SourceOpened);
+            })
+            .expect("failed to spawn archive open worker");
+    }
+
+    fn handle_source_opened(&mut self) {
+        let outcomes = {
+            let mut lock = self
+                .open_results
+                .lock()
+                .expect("open results lock poisoned");
+            std::mem::take(&mut *lock)
+        };
+
+        for outcome in outcomes {
+            if outcome.generation != self.open_generation {
+                continue;
+            }
+            self.ui_state.opening_label = None;
+
+            match outcome.result {
+                OpenResult::Folder(Ok((folder, start_index))) => {
+                    let source_label = folder.source_label().to_owned();
+                    let source: Arc<dyn ImageSource> = Arc::new(folder);
+                    self.apply_opened_source(
+                        source,
+                        source_label,
+                        None,
+                        Some(outcome.path),
+                        start_index,
+                        "No supported images found in folder.",
+                    );
                 }
-            }
-            Err(ArchiveOpenError::PasswordRequired) => {
-                self.open_password_prompt(abs_path, None, resume_entry_index);
-                self.request_redraw();
-            }
-            Err(ArchiveOpenError::WrongPassword) => {
-                self.archive_passwords.remove(&pw_key);
-                self.open_password_prompt(
-                    abs_path,
-                    Some("Incorrect password. Please try again.".to_owned()),
+                OpenResult::Folder(Err(err)) => {
+                    self.apply_open_error(outcome.path, err);
+                }
+                OpenResult::Archive {
+                    explicit_password,
                     resume_entry_index,
-                );
-                self.request_redraw();
-            }
-            Err(ArchiveOpenError::Other(err)) => {
-                self.source_id = SourceId(self.source_id.0 + 1);
-                self.source = None;
-                self.active_archive_path = None;
-                self.active_index = 0;
-                self.active_image = None;
-                self.anim = AnimPlayback::default();
-                self.ui_state.password_prompt = None;
-                self.ui_state.active_path = Some(abs_path);
-                self.ui_state.source_label = None;
-                self.ui_state.active_full_label = None;
-                self.ui_state.display_name = None;
-                self.ui_state.archive_format = None;
-                self.ui_state.archive_entries.clear();
-                self.ui_state.archive_filter.clear();
-                self.ui_state.entry_index = 0;
-                self.ui_state.entry_count = 0;
-                self.ui_state.file_size = None;
-                self.ui_state.loading = false;
-                self.ui_state.image_dimensions = None;
-                self.ui_state.format_name = None;
-                self.ui_state.anim_frame_count = 0;
-                self.ui_state.anim_playing = false;
-                self.ui_state.error_message = Some(err.clone());
-                self.ui_state.show_toast(err, Duration::from_secs(3));
-                if let Some(gpu) = &mut self.gpu {
-                    gpu.frame_renderer.viewport_mut().clear_image();
-                }
-                self.update_window_title();
-                self.request_redraw();
+                    result,
+                } => match result {
+                    Ok(source) => {
+                        if let Some(pw) = explicit_password {
+                            let pw_key = archive_password_key(&outcome.path);
+                            self.archive_passwords.insert(pw_key, pw);
+                        }
+                        let source_label = source.source_label().to_owned();
+                        self.apply_opened_source(
+                            source,
+                            source_label,
+                            Some(outcome.path),
+                            None,
+                            resume_entry_index.unwrap_or(0),
+                            "No supported images found in archive.",
+                        );
+                    }
+                    Err(ArchiveOpenError::PasswordRequired) => {
+                        self.ui_state.loading = false;
+                        self.open_password_prompt(outcome.path, None, resume_entry_index);
+                        self.request_redraw();
+                    }
+                    Err(ArchiveOpenError::WrongPassword) => {
+                        self.ui_state.loading = false;
+                        self.archive_passwords
+                            .remove(&archive_password_key(&outcome.path));
+                        self.open_password_prompt(
+                            outcome.path,
+                            Some("Incorrect password. Please try again.".to_owned()),
+                            resume_entry_index,
+                        );
+                        self.request_redraw();
+                    }
+                    Err(ArchiveOpenError::Other(err)) => {
+                        self.apply_open_error(outcome.path, err);
+                    }
+                },
             }
         }
+    }
+
+    fn apply_opened_source(
+        &mut self,
+        source: Arc<dyn ImageSource>,
+        source_label: String,
+        archive_path: Option<PathBuf>,
+        empty_folder_path: Option<PathBuf>,
+        start_index: usize,
+        empty_message: &str,
+    ) {
+        self.ui_state.password_prompt = None;
+        self.source_id = SourceId(self.source_id.0 + 1);
+        self.active_archive_path = archive_path;
+        self.ui_state.source_label = Some(source_label);
+        self.ui_state.active_full_label = None;
+        self.ui_state.archive_format = source.archive_format();
+        self.ui_state.set_entries(source.entry_summaries());
+        let is_empty = source.is_empty();
+        self.source = Some(source);
+
+        if is_empty {
+            self.active_image = None;
+            self.anim = AnimPlayback::default();
+            self.ui_state.active_path = empty_folder_path;
+            self.ui_state.display_name = None;
+            self.ui_state.entry_index = 0;
+            self.ui_state.entry_count = 0;
+            self.ui_state.image_dimensions = None;
+            self.ui_state.file_size = None;
+            self.ui_state.format_name = None;
+            self.ui_state.anim_frame_count = 0;
+            self.ui_state.anim_playing = false;
+            self.ui_state.loading = false;
+            self.ui_state.error_message = Some(empty_message.to_owned());
+            if let Some(gpu) = &mut self.gpu {
+                gpu.frame_renderer.viewport_mut().clear_image();
+            }
+            self.update_window_title();
+            self.request_redraw();
+        } else {
+            self.select_entry(start_index);
+        }
+    }
+
+    fn apply_open_error(&mut self, path: PathBuf, err: String) {
+        // Invalidate any in-flight decode from the previous source so it cannot overwrite the error.
+        self.source_id = SourceId(self.source_id.0 + 1);
+        self.source = None;
+        self.active_archive_path = None;
+        self.active_index = 0;
+        self.active_image = None;
+        self.anim = AnimPlayback::default();
+        self.ui_state.password_prompt = None;
+        self.ui_state.opening_label = None;
+        self.ui_state.active_path = Some(path);
+        self.ui_state.source_label = None;
+        self.ui_state.active_full_label = None;
+        self.ui_state.display_name = None;
+        self.ui_state.archive_format = None;
+        self.ui_state.clear_entries();
+        self.ui_state.entry_index = 0;
+        self.ui_state.entry_count = 0;
+        self.ui_state.file_size = None;
+        self.ui_state.loading = false;
+        self.ui_state.image_dimensions = None;
+        self.ui_state.format_name = None;
+        self.ui_state.anim_frame_count = 0;
+        self.ui_state.anim_playing = false;
+        self.ui_state.error_message = Some(err.clone());
+        self.ui_state.show_toast(err, Duration::from_secs(3));
+        if let Some(gpu) = &mut self.gpu {
+            gpu.frame_renderer.viewport_mut().clear_image();
+        }
+        self.update_window_title();
+        self.request_redraw();
     }
 
     fn open_password_prompt(
@@ -567,6 +639,7 @@ impl QuicklimeApp {
         }
         self.ui_state.entry_index = index;
         self.ui_state.entry_count = source.len();
+        self.ui_state.expand_ancestors_of(index);
         self.ui_state.image_dimensions = None;
         self.ui_state.format_name = None;
         self.ui_state.error_message = None;
@@ -1161,6 +1234,7 @@ impl ApplicationHandler<AppEvent> for QuicklimeApp {
     fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: AppEvent) {
         match event {
             AppEvent::DecodeReady => self.handle_decode_ready(),
+            AppEvent::SourceOpened => self.handle_source_opened(),
             AppEvent::OpenFileDialog => self.open_file_dialog(),
         }
     }

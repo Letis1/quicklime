@@ -539,34 +539,34 @@ mod tests {
             active_full_label: Some(r"C:\Comics\Vol_01.cbz :: ch1/002.png".to_owned()),
             display_name: Some("002.png".to_owned()),
             archive_format: Some("ZIP"),
-            archive_entries: vec![
-                crate::source::ArchiveEntrySummary {
-                    display_path: "cover.jpg".to_owned(),
-                    byte_size: Some(120_000),
-                },
-                crate::source::ArchiveEntrySummary {
-                    display_path: "ch1/001.png".to_owned(),
-                    byte_size: Some(245_000),
-                },
-                crate::source::ArchiveEntrySummary {
-                    display_path: "ch1/002.png".to_owned(),
-                    byte_size: Some(238_400),
-                },
-                crate::source::ArchiveEntrySummary {
-                    display_path: "ch2/001_very_long_chapter_title_for_truncation_check.png"
-                        .to_owned(),
-                    byte_size: Some(312_000),
-                },
-            ],
             entry_index: 2,
             entry_count: 4,
             image_dimensions: Some((img_w, img_h)),
             file_size: Some(238_400),
             format_name: Some("PNG"),
             drawer_open: true,
-            drawer_tab: ui::DrawerTab::Archive,
+            drawer_tab: ui::DrawerTab::Files,
             ..Default::default()
         };
+        drawer_state.set_entries(vec![
+            crate::source::EntrySummary {
+                display_path: "cover.jpg".to_owned(),
+                byte_size: Some(120_000),
+            },
+            crate::source::EntrySummary {
+                display_path: "ch1/001.png".to_owned(),
+                byte_size: Some(245_000),
+            },
+            crate::source::EntrySummary {
+                display_path: "ch1/002.png".to_owned(),
+                byte_size: Some(238_400),
+            },
+            crate::source::EntrySummary {
+                display_path: "ch2/001_very_long_chapter_title_for_truncation_check.png".to_owned(),
+                byte_size: Some(312_000),
+            },
+        ]);
+        drawer_state.expand_ancestors_of(2);
 
         let width = 1280;
         let height = 800;
@@ -602,5 +602,59 @@ mod tests {
             "expected opaque password modal over screen center, got {modal_center_px:?}"
         );
         maybe_dump_png("phase2_password_modal", width, height, &rgba_modal);
+    }
+
+    #[test]
+    fn headless_render_phase2_cjk_tree() {
+        let img_w = 180u32;
+        let img_h = 240u32;
+        let rgba_img = [60, 175, 130, 255].repeat((img_w * img_h) as usize);
+
+        let mut state = UiState {
+            source_label: Some(r"C:\Manga\転生したらスライムだった件1-24.zip".to_owned()),
+            active_full_label: Some(
+                r"C:\Manga\転生したらスライムだった件1-24.zip :: 転生したらスライムだった件 01/00001.jpg".to_owned(),
+            ),
+            display_name: Some("00001.jpg".to_owned()),
+            archive_format: Some("ZIP"),
+            entry_index: 0,
+            entry_count: 4,
+            image_dimensions: Some((img_w, img_h)),
+            file_size: Some(290_800),
+            format_name: Some("JPEG"),
+            drawer_open: true,
+            drawer_tab: ui::DrawerTab::Files,
+            ..Default::default()
+        };
+        state.set_entries(vec![
+            crate::source::EntrySummary {
+                display_path: "転生したらスライムだった件 01/00001.jpg".to_owned(),
+                byte_size: Some(290_800),
+            },
+            crate::source::EntrySummary {
+                display_path: "転生したらスライムだった件 01/00002.jpg".to_owned(),
+                byte_size: Some(284_100),
+            },
+            crate::source::EntrySummary {
+                display_path: "転生したらスライムだった件 02/00001.jpg".to_owned(),
+                byte_size: Some(301_500),
+            },
+            crate::source::EntrySummary {
+                display_path: "転生したらスライムだった件 10/00001.jpg".to_owned(),
+                byte_size: Some(310_200),
+            },
+        ]);
+        state.expand_ancestors_of(0);
+
+        let width = 1280;
+        let height = 800;
+        let (rgba, _) = render_offscreen_frame(
+            width,
+            height,
+            &mut state,
+            Some((img_w, img_h, &rgba_img)),
+            ViewportTransform::default(),
+        );
+        maybe_dump_png("phase2_tree_cjk", width, height, &rgba);
     }
 }

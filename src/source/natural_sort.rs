@@ -1,48 +1,44 @@
 use std::cmp::Ordering;
 
-/// Compares two strings in human-friendly natural order (case-insensitive text, numeric runs by value).
+/// Compares two strings in human-friendly natural order (ASCII case-insensitive, ASCII & full-width numeric runs by value).
 pub fn natural_cmp(a: &str, b: &str) -> Ordering {
     let mut ia = 0;
     let mut ib = 0;
-    let ba = a.as_bytes();
-    let bb = b.as_bytes();
 
-    while ia < ba.len() && ib < bb.len() {
-        let ca = ba[ia];
-        let cb = bb[ib];
+    while let (Some(ca), Some(cb)) = (a[ia..].chars().next(), b[ib..].chars().next()) {
+        if decimal_digit(ca).is_some() && decimal_digit(cb).is_some() {
+            let run_a = scan_digit_run(&a[ia..]);
+            let run_b = scan_digit_run(&b[ib..]);
 
-        if ca.is_ascii_digit() && cb.is_ascii_digit() {
-            let end_a = scan_digits(ba, ia);
-            let end_b = scan_digits(bb, ib);
-            let num_a = &ba[ia..end_a];
-            let num_b = &bb[ib..end_b];
-
-            let trim_a = strip_leading_zeros(num_a);
-            let trim_b = strip_leading_zeros(num_b);
-
-            let ord = trim_a
-                .len()
-                .cmp(&trim_b.len())
-                .then_with(|| trim_a.cmp(trim_b))
+            let ord = run_a
+                .nonzero_len
+                .cmp(&run_b.nonzero_len)
+                .then_with(|| {
+                    compare_digit_values(
+                        &a[ia + run_a.nonzero_start..],
+                        &b[ib + run_b.nonzero_start..],
+                        run_a.nonzero_len,
+                    )
+                })
                 // More leading zeros sort earlier when numeric values match (e.g., "01" before "1").
-                .then_with(|| num_b.len().cmp(&num_a.len()));
+                .then_with(|| run_b.total_len.cmp(&run_a.total_len));
             if ord != Ordering::Equal {
                 return ord;
             }
 
-            ia = end_a;
-            ib = end_b;
+            ia += run_a.byte_len;
+            ib += run_b.byte_len;
         } else {
             let ord = ca.to_ascii_lowercase().cmp(&cb.to_ascii_lowercase());
             if ord != Ordering::Equal {
                 return ord;
             }
-            ia += 1;
-            ib += 1;
+            ia += ca.len_utf8();
+            ib += cb.len_utf8();
         }
     }
 
-    ba.len().cmp(&bb.len()).then_with(|| a.cmp(b))
+    (a.len() - ia).cmp(&(b.len() - ib)).then_with(|| a.cmp(b))
 }
 
 /// Compares archive/filesystem paths segment-by-segment in natural order so directories stay grouped.
@@ -71,20 +67,62 @@ fn split_path_segments(path: &str) -> (Vec<&str>, &str) {
     (parts, file)
 }
 
-fn scan_digits(bytes: &[u8], start: usize) -> usize {
-    let mut i = start;
-    while i < bytes.len() && bytes[i].is_ascii_digit() {
-        i += 1;
-    }
-    i
+#[derive(Clone, Copy)]
+struct DigitRun {
+    byte_len: usize,
+    total_len: usize,
+    nonzero_start: usize,
+    nonzero_len: usize,
 }
 
-fn strip_leading_zeros(digits: &[u8]) -> &[u8] {
-    let mut i = 0;
-    while i < digits.len() && digits[i] == b'0' {
-        i += 1;
+fn decimal_digit(c: char) -> Option<u8> {
+    match c {
+        '0'..='9' => Some(c as u8 - b'0'),
+        '\u{FF10}'..='\u{FF19}' => Some((c as u32 - 0xFF10) as u8),
+        _ => None,
     }
-    &digits[i..]
+}
+
+fn scan_digit_run(s: &str) -> DigitRun {
+    let mut byte_len = 0;
+    let mut total_len = 0;
+    let mut nonzero_start = None;
+    let mut nonzero_len = 0;
+
+    for (offset, ch) in s.char_indices() {
+        let Some(digit) = decimal_digit(ch) else {
+            break;
+        };
+        if nonzero_start.is_none() && digit != 0 {
+            nonzero_start = Some(offset);
+        }
+        if nonzero_start.is_some() {
+            nonzero_len += 1;
+        }
+        total_len += 1;
+        byte_len = offset + ch.len_utf8();
+    }
+
+    DigitRun {
+        byte_len,
+        total_len,
+        nonzero_start: nonzero_start.unwrap_or(byte_len),
+        nonzero_len,
+    }
+}
+
+fn compare_digit_values(a: &str, b: &str, count: usize) -> Ordering {
+    let mut ca = a.chars();
+    let mut cb = b.chars();
+    for _ in 0..count {
+        let da = ca.next().and_then(decimal_digit);
+        let db = cb.next().and_then(decimal_digit);
+        let ord = da.cmp(&db);
+        if ord != Ordering::Equal {
+            return ord;
+        }
+    }
+    Ordering::Equal
 }
 
 #[cfg(test)]
@@ -103,6 +141,17 @@ mod tests {
         let mut names = ["a2.png", "A1.png", "a01.png"];
         names.sort_by(|a, b| natural_cmp(a, b));
         assert_eq!(names, ["a01.png", "A1.png", "a2.png"]);
+    }
+
+    #[test]
+    fn sorts_fullwidth_and_mixed_width_digits_naturally() {
+        let mut jp = ["第１０巻", "第２巻", "第１巻", "第０１巻"];
+        jp.sort_by(|a, b| natural_cmp(a, b));
+        assert_eq!(jp, ["第０１巻", "第１巻", "第２巻", "第１０巻"]);
+
+        let mut mixed = ["Vol １０", "Vol 2", "Vol １"];
+        mixed.sort_by(|a, b| natural_cmp(a, b));
+        assert_eq!(mixed, ["Vol １", "Vol 2", "Vol １０"]);
     }
 
     #[test]

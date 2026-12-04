@@ -5,16 +5,22 @@ pub mod zip_source;
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::io::Read;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::{ImageSource, SourceError, is_supported_image_extension};
 
 /// Maximum encoded size allowed for a single extracted archive entry (256 MiB).
 pub const MAX_ARCHIVE_ENTRY_BYTES: u64 = 256 * 1024 * 1024;
 
-/// Memory budget for retaining raw bytes decoded from solid 7z/RAR blocks (128 MiB).
+/// RAM budget for retaining raw bytes decoded from solid 7z/RAR blocks (128 MiB).
 pub const SOLID_CACHE_BUDGET_BYTES: usize = 128 * 1024 * 1024;
+
+/// Temp disk spill budget for overflowing solid-block entries (2 GiB).
+pub const SOLID_DISK_SPILL_BUDGET_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
+static NEXT_SPILL_DIR_ID: AtomicU64 = AtomicU64::new(1);
 
 /// Errors returned while opening an archive container.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -139,53 +145,189 @@ pub(crate) fn read_bounded<R: Read>(
     Ok(buf)
 }
 
-pub(crate) struct SolidByteCache {
-    entries: HashMap<usize, Vec<u8>>,
-    order: VecDeque<usize>,
-    total_bytes: usize,
-    max_bytes: usize,
+/// Two-tier LRU store for solid archive entries: bounded RAM with automatic spill to a temp directory.
+pub(crate) struct SolidSpillStore {
+    ram_entries: HashMap<usize, Vec<u8>>,
+    ram_order: VecDeque<usize>,
+    ram_bytes: usize,
+    ram_budget: usize,
+    disk_dir: Option<PathBuf>,
+    disk_entries: HashMap<usize, (PathBuf, u64)>,
+    disk_order: VecDeque<usize>,
+    disk_bytes: u64,
+    disk_budget: u64,
 }
 
-impl SolidByteCache {
-    pub(crate) fn new(max_bytes: usize) -> Self {
+impl SolidSpillStore {
+    pub(crate) fn new(ram_budget: usize, disk_budget: u64) -> Self {
         Self {
-            entries: HashMap::new(),
-            order: VecDeque::new(),
-            total_bytes: 0,
-            max_bytes,
+            ram_entries: HashMap::new(),
+            ram_order: VecDeque::new(),
+            ram_bytes: 0,
+            ram_budget,
+            disk_dir: None,
+            disk_entries: HashMap::new(),
+            disk_order: VecDeque::new(),
+            disk_bytes: 0,
+            disk_budget,
         }
+    }
+
+    pub(crate) fn contains(&self, index: usize) -> bool {
+        self.ram_entries.contains_key(&index) || self.disk_entries.contains_key(&index)
     }
 
     pub(crate) fn get(&mut self, index: usize) -> Option<Vec<u8>> {
-        let data = self.entries.get(&index)?.clone();
-        if let Some(pos) = self.order.iter().position(|&k| k == index) {
-            self.order.remove(pos);
+        if let Some(data) = self.ram_entries.get(&index) {
+            let copy = data.clone();
+            touch_order(&mut self.ram_order, index);
+            return Some(copy);
         }
-        self.order.push_back(index);
-        Some(data)
+
+        let (path, size) = self.disk_entries.remove(&index)?;
+        remove_order(&mut self.disk_order, index);
+        self.disk_bytes = self.disk_bytes.saturating_sub(size);
+
+        let Ok(bytes) = std::fs::read(&path) else {
+            let _ = std::fs::remove_file(&path);
+            return None;
+        };
+        let _ = std::fs::remove_file(&path);
+
+        self.insert_ram_or_spill(index, bytes.clone());
+        Some(bytes)
     }
 
     pub(crate) fn insert(&mut self, index: usize, data: Vec<u8>) {
+        self.remove_existing(index);
+        self.insert_ram_or_spill(index, data);
+    }
+
+    fn insert_ram_or_spill(&mut self, index: usize, data: Vec<u8>) {
         let len = data.len();
-        if len > self.max_bytes {
+        if len > self.ram_budget {
+            self.spill_to_disk(index, &data);
             return;
         }
-        if let Some(old) = self.entries.remove(&index) {
-            self.total_bytes = self.total_bytes.saturating_sub(old.len());
-            if let Some(pos) = self.order.iter().position(|&k| k == index) {
-                self.order.remove(pos);
-            }
-        }
-        while self.total_bytes + len > self.max_bytes {
-            let Some(victim) = self.order.pop_front() else {
+
+        while self.ram_bytes + len > self.ram_budget {
+            let Some(victim_idx) = self.ram_order.pop_front() else {
                 break;
             };
-            if let Some(removed) = self.entries.remove(&victim) {
-                self.total_bytes = self.total_bytes.saturating_sub(removed.len());
+            if let Some(victim_data) = self.ram_entries.remove(&victim_idx) {
+                self.ram_bytes = self.ram_bytes.saturating_sub(victim_data.len());
+                self.spill_to_disk(victim_idx, &victim_data);
             }
         }
-        self.total_bytes += len;
-        self.entries.insert(index, data);
-        self.order.push_back(index);
+
+        self.ram_bytes += len;
+        self.ram_entries.insert(index, data);
+        self.ram_order.push_back(index);
+    }
+
+    fn remove_existing(&mut self, index: usize) {
+        if let Some(old) = self.ram_entries.remove(&index) {
+            self.ram_bytes = self.ram_bytes.saturating_sub(old.len());
+            remove_order(&mut self.ram_order, index);
+        }
+        if let Some((path, size)) = self.disk_entries.remove(&index) {
+            self.disk_bytes = self.disk_bytes.saturating_sub(size);
+            remove_order(&mut self.disk_order, index);
+            let _ = std::fs::remove_file(path);
+        }
+    }
+
+    fn spill_to_disk(&mut self, index: usize, data: &[u8]) {
+        let len = data.len() as u64;
+        if len == 0 || len > self.disk_budget {
+            return;
+        }
+
+        let Some(dir) = self.ensure_disk_dir() else {
+            return;
+        };
+
+        while self.disk_bytes + len > self.disk_budget {
+            let Some(victim_idx) = self.disk_order.pop_front() else {
+                break;
+            };
+            if let Some((victim_path, victim_size)) = self.disk_entries.remove(&victim_idx) {
+                self.disk_bytes = self.disk_bytes.saturating_sub(victim_size);
+                let _ = std::fs::remove_file(victim_path);
+            }
+        }
+
+        let file_path = dir.join(format!("{index}.bin"));
+        if std::fs::write(&file_path, data).is_ok() {
+            self.disk_bytes += len;
+            self.disk_entries.insert(index, (file_path, len));
+            self.disk_order.push_back(index);
+        }
+    }
+
+    fn ensure_disk_dir(&mut self) -> Option<PathBuf> {
+        if let Some(dir) = &self.disk_dir {
+            return Some(dir.clone());
+        }
+        let id = NEXT_SPILL_DIR_ID.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!("quicklime-cache-{}-{id}", std::process::id()));
+        if std::fs::create_dir_all(&dir).is_ok() {
+            self.disk_dir = Some(dir.clone());
+            Some(dir)
+        } else {
+            None
+        }
+    }
+}
+
+impl Drop for SolidSpillStore {
+    fn drop(&mut self) {
+        if let Some(dir) = self.disk_dir.take() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}
+
+fn touch_order(order: &mut VecDeque<usize>, index: usize) {
+    remove_order(order, index);
+    order.push_back(index);
+}
+
+fn remove_order(order: &mut VecDeque<usize>, index: usize) {
+    if let Some(pos) = order.iter().position(|&k| k == index) {
+        order.remove(pos);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::SolidSpillStore;
+
+    #[test]
+    fn spill_store_overflows_to_disk_evicts_and_cleans_up() {
+        let mut store = SolidSpillStore::new(8, 20);
+        store.insert(0, vec![1, 2, 3, 4, 5]);
+        store.insert(1, vec![6, 7, 8, 9, 10]); // Evicts entry 0 from 8-byte RAM into temp disk.
+
+        let spill_dir = store.disk_dir.clone().expect("spill directory created");
+        assert!(spill_dir.exists());
+        assert!(store.contains(0));
+        assert!(store.contains(1));
+
+        // Reading entry 0 restores it from temp disk into RAM (spilling entry 1 to disk).
+        assert_eq!(store.get(0), Some(vec![1, 2, 3, 4, 5]));
+        assert_eq!(store.get(1), Some(vec![6, 7, 8, 9, 10]));
+
+        // Inserting larger entries evicts old disk entries beyond the 20-byte disk cap.
+        for idx in 2..10 {
+            store.insert(idx, vec![idx as u8; 6]);
+        }
+        assert!(store.disk_bytes <= 20);
+
+        drop(store);
+        assert!(
+            !spill_dir.exists(),
+            "temp spill dir should be deleted on drop"
+        );
     }
 }

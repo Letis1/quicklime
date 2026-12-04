@@ -5,9 +5,11 @@ edition = "2024"
 
 [dependencies]
 bytemuck = { version = "1", features = ["derive"] }
+chardetng = "0.1"
 egui = "0.38"
 egui-wgpu = "0.38"
 egui-winit = "0.38"
+encoding_rs = "0.8"
 image = { version = "0.25", default-features = false, features = [
     "bmp",
     "dds",

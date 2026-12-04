@@ -1,3 +1,4 @@
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -7,7 +8,7 @@ use egui::{
 };
 
 use crate::render::ZoomMode;
-use crate::source::ArchiveEntrySummary;
+use crate::source::EntrySummary;
 
 /// Active section inside the collapsible right-hand inspector drawer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -15,18 +16,18 @@ pub enum DrawerTab {
     Info,
     Navigator,
     Filters,
-    Archive,
+    Files,
 }
 
 impl DrawerTab {
-    const ALL: [Self; 4] = [Self::Info, Self::Navigator, Self::Filters, Self::Archive];
+    const ALL: [Self; 4] = [Self::Info, Self::Navigator, Self::Filters, Self::Files];
 
     fn label(self) -> &'static str {
         match self {
             Self::Info => "Info",
             Self::Navigator => "Nav",
             Self::Filters => "Filters",
-            Self::Archive => "Archive",
+            Self::Files => "Files",
         }
     }
 }
@@ -74,6 +75,24 @@ pub struct PasswordPromptState {
     pub resume_entry_index: Option<usize>,
 }
 
+/// Pre-flattened tree node used by the virtualized `Files` inspector drawer.
+#[derive(Debug, Clone)]
+pub enum FileTreeNode {
+    Folder {
+        path: String,
+        name: String,
+        depth: usize,
+        image_count: usize,
+        parent: Option<usize>,
+    },
+    File {
+        entry_index: usize,
+        name: String,
+        depth: usize,
+        parent: Option<usize>,
+    },
+}
+
 /// UI-facing view state rendered by the non-occluding chrome.
 pub struct UiState {
     pub active_path: Option<PathBuf>,
@@ -81,8 +100,10 @@ pub struct UiState {
     pub active_full_label: Option<String>,
     pub display_name: Option<String>,
     pub archive_format: Option<&'static str>,
-    pub archive_entries: Vec<ArchiveEntrySummary>,
-    pub archive_filter: String,
+    pub entries: Vec<EntrySummary>,
+    pub file_tree: Vec<FileTreeNode>,
+    pub expanded_folders: HashSet<String>,
+    pub file_filter: String,
     pub entry_index: usize,
     pub entry_count: usize,
     pub image_dimensions: Option<(u32, u32)>,
@@ -93,6 +114,7 @@ pub struct UiState {
     pub drawer_tab: DrawerTab,
     pub zoom_mode: ZoomMode,
     pub zoom_percent: f32,
+    pub opening_label: Option<String>,
     pub loading: bool,
     pub error_message: Option<String>,
     pub anim_frame_index: usize,
@@ -110,8 +132,10 @@ impl Default for UiState {
             active_full_label: None,
             display_name: None,
             archive_format: None,
-            archive_entries: Vec::new(),
-            archive_filter: String::new(),
+            entries: Vec::new(),
+            file_tree: Vec::new(),
+            expanded_folders: HashSet::new(),
+            file_filter: String::new(),
             entry_index: 0,
             entry_count: 0,
             image_dimensions: None,
@@ -122,6 +146,7 @@ impl Default for UiState {
             drawer_tab: DrawerTab::Info,
             zoom_mode: ZoomMode::FitToWindow,
             zoom_percent: 100.0,
+            opening_label: None,
             loading: false,
             error_message: None,
             anim_frame_index: 0,
@@ -137,6 +162,55 @@ impl UiState {
     /// Returns true when a modal overlay is currently open.
     pub fn has_modal(&self) -> bool {
         self.password_prompt.is_some()
+    }
+
+    /// Replaces the entry list and rebuilds the collapsible `Files` drawer tree.
+    pub fn set_entries(&mut self, entries: Vec<EntrySummary>) {
+        self.file_tree = build_file_tree(&entries);
+        self.entries = entries;
+        self.file_filter.clear();
+        self.expanded_folders.clear();
+
+        let mut folder_paths = self.file_tree.iter().filter_map(|node| match node {
+            FileTreeNode::Folder { path, .. } => Some(path.as_str()),
+            FileTreeNode::File { .. } => None,
+        });
+        if let Some(first_folder) = folder_paths.next()
+            && folder_paths.next().is_none()
+        {
+            self.expanded_folders.insert(first_folder.to_owned());
+        }
+    }
+
+    /// Clears all source entries and the precomputed `Files` tree.
+    pub fn clear_entries(&mut self) {
+        self.entries.clear();
+        self.file_tree.clear();
+        self.expanded_folders.clear();
+        self.file_filter.clear();
+    }
+
+    /// Expands all parent folder nodes leading to `entry_index` so it stays visible in the tree.
+    pub fn expand_ancestors_of(&mut self, entry_index: usize) {
+        let Some(entry) = self.entries.get(entry_index) else {
+            return;
+        };
+        let mut prefix = String::new();
+        let parts: Vec<&str> = entry
+            .display_path
+            .split('/')
+            .filter(|s| !s.is_empty())
+            .collect();
+        if parts.len() <= 1 {
+            return;
+        }
+        for folder in &parts[..parts.len() - 1] {
+            if !prefix.is_empty() {
+                prefix.push('/');
+            }
+            prefix.push_str(folder);
+            self.expanded_folders.insert(prefix.clone());
+        }
     }
     /// Displays a transient toast notification for `duration`.
     pub fn show_toast(&mut self, message: impl Into<String>, duration: Duration) {
@@ -206,15 +280,17 @@ pub fn apply_theme(ctx: &egui::Context) {
     configure_fonts(ctx);
 }
 
-/// Loads native operating-system UI and monospace fonts into `ctx`.
+/// Loads native operating-system UI, symbol, monospace, and CJK fallback fonts into `ctx`.
 pub fn configure_fonts(ctx: &egui::Context) {
     let mut fonts = FontDefinitions::empty();
 
-    let (prop_candidates, sym_candidates, mono_candidates) = system_font_candidates();
+    let (prop_candidates, sym_candidates, mono_candidates, cjk_candidates) =
+        system_font_candidates();
 
     let prop_key = load_first_font(&mut fonts, "ui_proportional", &prop_candidates);
     let sym_key = load_first_font(&mut fonts, "ui_symbols", &sym_candidates);
     let mono_key = load_first_font(&mut fonts, "ui_monospace", &mono_candidates);
+    let cjk_key = load_first_font(&mut fonts, "ui_cjk", &cjk_candidates);
 
     let prop_list = fonts.families.entry(FontFamily::Proportional).or_default();
     if let Some(key) = &prop_key {
@@ -225,6 +301,9 @@ pub fn configure_fonts(ctx: &egui::Context) {
     if let Some(key) = &sym_key {
         prop_list.push(key.clone());
     }
+    if let Some(key) = &cjk_key {
+        prop_list.push(key.clone());
+    }
 
     let mono_list = fonts.families.entry(FontFamily::Monospace).or_default();
     if let Some(key) = &mono_key {
@@ -233,6 +312,9 @@ pub fn configure_fonts(ctx: &egui::Context) {
         mono_list.push(key.clone());
     }
     if let Some(key) = &sym_key {
+        mono_list.push(key.clone());
+    }
+    if let Some(key) = &cjk_key {
         mono_list.push(key.clone());
     }
 
@@ -260,7 +342,7 @@ fn load_first_font(
     None
 }
 
-fn system_font_candidates() -> (Vec<PathBuf>, Vec<PathBuf>, Vec<PathBuf>) {
+fn system_font_candidates() -> (Vec<PathBuf>, Vec<PathBuf>, Vec<PathBuf>, Vec<PathBuf>) {
     if cfg!(target_os = "windows") {
         let fonts_dir = std::env::var_os("WINDIR")
             .map(PathBuf::from)
@@ -273,6 +355,13 @@ fn system_font_candidates() -> (Vec<PathBuf>, Vec<PathBuf>, Vec<PathBuf>) {
                 fonts_dir.join("consola.ttf"),
                 fonts_dir.join("lucon.ttf"),
                 fonts_dir.join("cour.ttf"),
+            ],
+            vec![
+                fonts_dir.join("YuGothR.ttc"),
+                fonts_dir.join("meiryo.ttc"),
+                fonts_dir.join("msgothic.ttc"),
+                fonts_dir.join("msyh.ttc"),
+                fonts_dir.join("malgun.ttf"),
             ],
         )
     } else {
@@ -288,6 +377,11 @@ fn system_font_candidates() -> (Vec<PathBuf>, Vec<PathBuf>, Vec<PathBuf>) {
                 PathBuf::from("/System/Library/Fonts/Menlo.ttc"),
                 PathBuf::from("/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf"),
                 PathBuf::from("/usr/share/fonts/TTF/DejaVuSansMono.ttf"),
+            ],
+            vec![
+                PathBuf::from("/System/Library/Fonts/Hiragino Sans GB.ttc"),
+                PathBuf::from("/usr/share/fonts/opentype/noto/NotoSansCJK-Regular.ttc"),
+                PathBuf::from("/usr/share/fonts/noto-cjk/NotoSansCJK-Regular.ttc"),
             ],
         )
     }
@@ -452,7 +546,9 @@ pub fn build_ui(ui: &mut egui::Ui, state: &mut UiState) -> UiFrameOutput {
                         ui.label(format!("{:.0}%", state.zoom_percent));
                         ui.separator();
 
-                        let status_text = if state.loading {
+                        let status_text = if let Some(opening) = &state.opening_label {
+                            opening.as_str()
+                        } else if state.loading {
                             "Loading..."
                         } else if state.error_message.is_some() {
                             "Error"
@@ -587,8 +683,8 @@ pub fn build_ui(ui: &mut egui::Ui, state: &mut UiState) -> UiFrameOutput {
                             ui.add_space(6.0);
                             ui.weak("Real-time filter controls will attach here.");
                         }
-                        DrawerTab::Archive => {
-                            build_archive_drawer_tab(ui, state, &mut actions);
+                        DrawerTab::Files => {
+                            build_files_drawer_tab(ui, state, &mut actions);
                         }
                     }
                 });
@@ -641,6 +737,13 @@ pub fn build_ui(ui: &mut egui::Ui, state: &mut UiState) -> UiFrameOutput {
                         ui.weak(err);
                     });
                 });
+            } else if let Some(opening) = &state.opening_label {
+                ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
+                    ui.vertical_centered(|ui| {
+                        ui.add_space((rect.height() * 0.45).max(0.0));
+                        ui.weak(opening);
+                    });
+                });
             } else if state.loading && state.image_dimensions.is_none() {
                 ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
                     ui.vertical_centered(|ui| {
@@ -682,44 +785,28 @@ pub fn build_ui(ui: &mut egui::Ui, state: &mut UiState) -> UiFrameOutput {
     }
 }
 
-fn build_archive_drawer_tab(ui: &mut egui::Ui, state: &mut UiState, actions: &mut Vec<UiAction>) {
-    let Some(arch_fmt) = state.archive_format else {
-        ui.strong("Archive Contents");
+fn build_files_drawer_tab(ui: &mut egui::Ui, state: &mut UiState, actions: &mut Vec<UiAction>) {
+    if state.entries.is_empty() && state.source_label.is_none() {
+        ui.strong("Files");
         ui.add_space(6.0);
-        ui.weak("Open a ZIP/CBZ, 7z/CB7, or RAR/CBR archive to browse its entries.");
+        ui.weak("Open an image, folder, or archive to browse entries.");
         return;
-    };
+    }
 
-    let needle = state.archive_filter.trim().to_ascii_lowercase();
-    let filtered: Vec<usize> = state
-        .archive_entries
-        .iter()
-        .enumerate()
-        .filter(|(_, entry)| {
-            needle.is_empty() || entry.display_path.to_ascii_lowercase().contains(&needle)
-        })
-        .map(|(i, _)| i)
-        .collect();
+    let needle = state.file_filter.trim().to_ascii_lowercase();
+    let total_entries = state.entries.len();
 
     ui.horizontal(|ui| {
-        ui.strong("Archive Contents");
+        ui.strong("Files");
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-            let count_text = if needle.is_empty() {
-                format!("{arch_fmt} · {}", state.archive_entries.len())
-            } else {
-                format!(
-                    "{arch_fmt} · {}/{}",
-                    filtered.len(),
-                    state.archive_entries.len()
-                )
-            };
-            ui.weak(count_text);
+            let tag = state.archive_format.unwrap_or("Folder");
+            ui.weak(format!("{tag} · {total_entries}"));
         });
     });
     ui.add_space(4.0);
 
     ui.horizontal(|ui| {
-        let has_filter = !state.archive_filter.is_empty();
+        let has_filter = !state.file_filter.is_empty();
         let edit_width = if has_filter {
             (ui.available_width() - 48.0).max(80.0)
         } else {
@@ -727,72 +814,344 @@ fn build_archive_drawer_tab(ui: &mut egui::Ui, state: &mut UiState, actions: &mu
         };
         ui.add_sized(
             [edit_width, 22.0],
-            egui::TextEdit::singleline(&mut state.archive_filter).hint_text("Filter entries..."),
+            egui::TextEdit::singleline(&mut state.file_filter).hint_text("Filter files..."),
         );
         if has_filter && ui.button("Clear").clicked() {
-            state.archive_filter.clear();
+            state.file_filter.clear();
         }
     });
-    ui.add_space(6.0);
+    ui.add_space(4.0);
 
-    if filtered.is_empty() {
-        ui.weak(if state.archive_entries.is_empty() {
-            "No supported images in archive."
+    let has_folders = state
+        .file_tree
+        .iter()
+        .any(|n| matches!(n, FileTreeNode::Folder { .. }));
+
+    if has_folders && needle.is_empty() {
+        ui.horizontal(|ui| {
+            if ui.small_button("Expand All").clicked() {
+                for node in &state.file_tree {
+                    if let FileTreeNode::Folder { path, .. } = node {
+                        state.expanded_folders.insert(path.clone());
+                    }
+                }
+            }
+            if ui.small_button("Collapse All").clicked() {
+                state.expanded_folders.clear();
+                state.expand_ancestors_of(state.entry_index);
+            }
+        });
+        ui.add_space(4.0);
+    }
+
+    let visible_indices = compute_visible_tree_rows(
+        &state.file_tree,
+        &state.entries,
+        &state.expanded_folders,
+        &needle,
+    );
+
+    if visible_indices.is_empty() {
+        ui.weak(if state.entries.is_empty() {
+            "No supported images found."
         } else {
             "No matching entries."
         });
         return;
     }
 
+    let mut toggle_folder: Option<String> = None;
+
     egui::ScrollArea::vertical()
-        .id_salt("archive_entry_scroll")
+        .id_salt("files_tree_scroll")
         .auto_shrink([false, false])
-        .show_rows(ui, 22.0, filtered.len(), |ui, row_range| {
+        .show_rows(ui, 22.0, visible_indices.len(), |ui, row_range| {
             ui.spacing_mut().item_spacing.y = 2.0;
             let row_width = ui.available_width();
+
             for row in row_range {
-                let orig_idx = filtered[row];
-                let entry = &state.archive_entries[orig_idx];
-                let selected = orig_idx == state.entry_index;
-                let row_label = format!("{}. {}", orig_idx + 1, entry.display_path);
+                let node_idx = visible_indices[row];
+                match &state.file_tree[node_idx] {
+                    FileTreeNode::Folder {
+                        path,
+                        name,
+                        depth,
+                        image_count,
+                        ..
+                    } => {
+                        let is_expanded =
+                            !needle.is_empty() || state.expanded_folders.contains(path);
+                        let (rect, resp) = ui
+                            .allocate_exact_size(Vec2::new(row_width, 20.0), egui::Sense::click());
+                        if resp.hovered() {
+                            ui.painter().rect_filled(
+                                rect,
+                                4.0,
+                                ui.visuals().widgets.hovered.bg_fill,
+                            );
+                        }
 
-                let (rect, resp) =
-                    ui.allocate_exact_size(Vec2::new(row_width, 20.0), egui::Sense::click());
-                if selected {
-                    ui.painter()
-                        .rect_filled(rect, 4.0, ui.visuals().selection.bg_fill);
-                } else if resp.hovered() {
-                    ui.painter()
-                        .rect_filled(rect, 4.0, ui.visuals().widgets.hovered.bg_fill);
-                }
-
-                let text_rect = rect.shrink2(Vec2::new(6.0, 0.0));
-                let text_color = if selected {
-                    Color32::WHITE
-                } else {
-                    ui.visuals().text_color()
-                };
-                ui.scope_builder(egui::UiBuilder::new().max_rect(text_rect), |ui| {
-                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
-                        ui.add(
-                            egui::Label::new(egui::RichText::new(row_label).color(text_color))
-                                .truncate()
-                                .selectable(false),
+                        let indent = (*depth as f32) * 14.0;
+                        let content_rect = egui::Rect::from_min_max(
+                            egui::pos2((rect.min.x + 4.0 + indent).min(rect.max.x), rect.min.y),
+                            egui::pos2((rect.max.x - 4.0).max(rect.min.x), rect.max.y),
                         );
-                    });
-                });
+                        let chevron = if is_expanded { "▾" } else { "▸" };
+                        let count_str = format!("({image_count})");
 
-                let resp = resp.on_hover_ui(|ui| {
-                    ui.label(&entry.display_path);
-                    if let Some(size) = entry.byte_size {
-                        ui.weak(format_file_size(size));
+                        ui.scope_builder(egui::UiBuilder::new().max_rect(content_rect), |ui| {
+                            ui.with_layout(
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    ui.weak(chevron);
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            ui.weak(&count_str);
+                                            ui.with_layout(
+                                                egui::Layout::left_to_right(egui::Align::Center),
+                                                |ui| {
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            egui::RichText::new(name).strong(),
+                                                        )
+                                                        .truncate()
+                                                        .selectable(false),
+                                                    );
+                                                },
+                                            );
+                                        },
+                                    );
+                                },
+                            );
+                        });
+
+                        let resp = resp.on_hover_text(format!("{path} ({image_count} images)"));
+                        if resp.clicked() && needle.is_empty() {
+                            toggle_folder = Some(path.clone());
+                        }
                     }
-                });
-                if resp.clicked() {
-                    actions.push(UiAction::SelectEntry(orig_idx));
+                    FileTreeNode::File {
+                        entry_index,
+                        name,
+                        depth,
+                        ..
+                    } => {
+                        let entry = &state.entries[*entry_index];
+                        let selected = *entry_index == state.entry_index;
+                        let (rect, resp) = ui
+                            .allocate_exact_size(Vec2::new(row_width, 20.0), egui::Sense::click());
+                        if selected {
+                            ui.painter()
+                                .rect_filled(rect, 4.0, ui.visuals().selection.bg_fill);
+                        } else if resp.hovered() {
+                            ui.painter().rect_filled(
+                                rect,
+                                4.0,
+                                ui.visuals().widgets.hovered.bg_fill,
+                            );
+                        }
+
+                        let indent = (*depth as f32) * 14.0;
+                        let text_rect = egui::Rect::from_min_max(
+                            egui::pos2((rect.min.x + 6.0 + indent).min(rect.max.x), rect.min.y),
+                            egui::pos2((rect.max.x - 4.0).max(rect.min.x), rect.max.y),
+                        );
+                        let text_color = if selected {
+                            Color32::WHITE
+                        } else {
+                            ui.visuals().text_color()
+                        };
+                        let label = format!("{}. {name}", *entry_index + 1);
+                        ui.scope_builder(egui::UiBuilder::new().max_rect(text_rect), |ui| {
+                            ui.with_layout(
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(label).color(text_color),
+                                        )
+                                        .truncate()
+                                        .selectable(false),
+                                    );
+                                },
+                            );
+                        });
+
+                        let resp = resp.on_hover_ui(|ui| {
+                            ui.label(&entry.display_path);
+                            if let Some(size) = entry.byte_size {
+                                ui.weak(format_file_size(size));
+                            }
+                        });
+                        if resp.clicked() {
+                            actions.push(UiAction::SelectEntry(*entry_index));
+                        }
+                    }
                 }
             }
         });
+
+    if let Some(folder_path) = toggle_folder
+        && !state.expanded_folders.remove(&folder_path)
+    {
+        state.expanded_folders.insert(folder_path);
+    }
+}
+
+fn compute_visible_tree_rows(
+    nodes: &[FileTreeNode],
+    entries: &[EntrySummary],
+    expanded_folders: &HashSet<String>,
+    needle: &str,
+) -> Vec<usize> {
+    if needle.is_empty() {
+        let mut visible = Vec::with_capacity(nodes.len().min(256));
+        let mut collapsed_depth: Option<usize> = None;
+
+        for (idx, node) in nodes.iter().enumerate() {
+            let node_depth = match node {
+                FileTreeNode::Folder { depth, .. } | FileTreeNode::File { depth, .. } => *depth,
+            };
+            if let Some(min_depth) = collapsed_depth {
+                if node_depth > min_depth {
+                    continue;
+                }
+                collapsed_depth = None;
+            }
+            visible.push(idx);
+            if let FileTreeNode::Folder { path, depth, .. } = node
+                && !expanded_folders.contains(path)
+            {
+                collapsed_depth = Some(*depth);
+            }
+        }
+        return visible;
+    }
+
+    let mut include = vec![false; nodes.len()];
+    for (idx, node) in nodes.iter().enumerate() {
+        if let FileTreeNode::File { entry_index, .. } = node
+            && entries[*entry_index]
+                .display_path
+                .to_ascii_lowercase()
+                .contains(needle)
+        {
+            include[idx] = true;
+            let mut cur_parent = match node {
+                FileTreeNode::File { parent, .. } | FileTreeNode::Folder { parent, .. } => *parent,
+            };
+            while let Some(p) = cur_parent {
+                if include[p] {
+                    break;
+                }
+                include[p] = true;
+                cur_parent = match &nodes[p] {
+                    FileTreeNode::Folder { parent, .. } | FileTreeNode::File { parent, .. } => {
+                        *parent
+                    }
+                };
+            }
+        }
+    }
+
+    include
+        .into_iter()
+        .enumerate()
+        .filter_map(|(idx, keep)| keep.then_some(idx))
+        .collect()
+}
+
+#[derive(Default)]
+struct TempFolderNode {
+    path: String,
+    name: String,
+    files: Vec<(usize, String)>,
+    subfolders: Vec<usize>,
+    child_lookup: HashMap<String, usize>,
+    image_count: usize,
+}
+
+fn build_file_tree(entries: &[EntrySummary]) -> Vec<FileTreeNode> {
+    let mut arena = vec![TempFolderNode::default()];
+
+    for (entry_idx, entry) in entries.iter().enumerate() {
+        let parts: Vec<&str> = entry
+            .display_path
+            .split('/')
+            .filter(|s| !s.is_empty())
+            .collect();
+        let Some((&file_name, dir_parts)) = parts.split_last() else {
+            continue;
+        };
+
+        let mut folder_id = 0usize;
+        arena[0].image_count += 1;
+
+        for &dir_seg in dir_parts {
+            let next_id = if let Some(&existing) = arena[folder_id].child_lookup.get(dir_seg) {
+                existing
+            } else {
+                let parent_path = &arena[folder_id].path;
+                let full_path = if parent_path.is_empty() {
+                    dir_seg.to_owned()
+                } else {
+                    format!("{parent_path}/{dir_seg}")
+                };
+                let new_id = arena.len();
+                arena.push(TempFolderNode {
+                    path: full_path,
+                    name: dir_seg.to_owned(),
+                    ..Default::default()
+                });
+                arena[folder_id]
+                    .child_lookup
+                    .insert(dir_seg.to_owned(), new_id);
+                arena[folder_id].subfolders.push(new_id);
+                new_id
+            };
+            folder_id = next_id;
+            arena[folder_id].image_count += 1;
+        }
+
+        arena[folder_id]
+            .files
+            .push((entry_idx, file_name.to_owned()));
+    }
+
+    let mut flat = Vec::with_capacity(entries.len() + arena.len());
+    flatten_temp_folder(&arena, 0, 0, None, &mut flat);
+    flat
+}
+
+fn flatten_temp_folder(
+    arena: &[TempFolderNode],
+    folder_id: usize,
+    depth: usize,
+    parent_node: Option<usize>,
+    out: &mut Vec<FileTreeNode>,
+) {
+    let node = &arena[folder_id];
+    for &(entry_index, ref file_name) in &node.files {
+        out.push(FileTreeNode::File {
+            entry_index,
+            name: file_name.clone(),
+            depth,
+            parent: parent_node,
+        });
+    }
+    for &sub_id in &node.subfolders {
+        let sub = &arena[sub_id];
+        let folder_node_idx = out.len();
+        out.push(FileTreeNode::Folder {
+            path: sub.path.clone(),
+            name: sub.name.clone(),
+            depth,
+            image_count: sub.image_count,
+            parent: parent_node,
+        });
+        flatten_temp_folder(arena, sub_id, depth + 1, Some(folder_node_idx), out);
+    }
 }
 
 fn build_password_modal(ui: &egui::Ui, state: &mut UiState, actions: &mut Vec<UiAction>) {

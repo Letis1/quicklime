@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
@@ -6,12 +7,12 @@ use std::sync::Mutex;
 use sevenz_rust2::{Archive, BlockDecoder, Error as SevenZError, Password};
 
 use super::{
-    ArchiveOpenError, MAX_ARCHIVE_ENTRY_BYTES, SOLID_CACHE_BUDGET_BYTES, SolidByteCache,
-    entry_file_name, extract_supported_extension, is_ignored_archive_entry, normalize_archive_path,
-    read_bounded,
+    ArchiveOpenError, MAX_ARCHIVE_ENTRY_BYTES, SOLID_CACHE_BUDGET_BYTES,
+    SOLID_DISK_SPILL_BUDGET_BYTES, SolidSpillStore, entry_file_name, extract_supported_extension,
+    is_ignored_archive_entry, normalize_archive_path, read_bounded,
 };
 use crate::source::natural_sort::natural_path_cmp;
-use crate::source::{ArchiveEntrySummary, EntryMeta, ImageSource, SourceError};
+use crate::source::{EntryMeta, EntrySummary, ImageSource, SourceError};
 
 #[derive(Debug, Clone)]
 struct SevenZEntry {
@@ -31,7 +32,9 @@ pub struct SevenZSource {
     password: Password,
     archive: Archive,
     entries: Vec<SevenZEntry>,
-    cache: Mutex<SolidByteCache>,
+    block_image_counts: HashMap<usize, usize>,
+    decode_lock: Mutex<()>,
+    store: Mutex<SolidSpillStore>,
 }
 
 impl SevenZSource {
@@ -83,13 +86,25 @@ impl SevenZSource {
 
         entries.sort_by(|a, b| natural_path_cmp(&a.internal_path, &b.internal_path));
 
+        let mut block_image_counts: HashMap<usize, usize> = HashMap::new();
+        for entry in &entries {
+            if let Some(bi) = entry.block_index {
+                *block_image_counts.entry(bi).or_insert(0) += 1;
+            }
+        }
+
         let source = Self {
             path: path.to_path_buf(),
             label: path.display().to_string(),
             password: pw,
             archive,
             entries,
-            cache: Mutex::new(SolidByteCache::new(SOLID_CACHE_BUDGET_BYTES)),
+            block_image_counts,
+            decode_lock: Mutex::new(()),
+            store: Mutex::new(SolidSpillStore::new(
+                SOLID_CACHE_BUDGET_BYTES,
+                SOLID_DISK_SPILL_BUDGET_BYTES,
+            )),
         };
 
         if let Some((enc_idx, _)) = source.entries.iter().enumerate().find(|(_, e)| e.encrypted) {
@@ -128,8 +143,17 @@ impl SevenZSource {
         }
 
         {
-            let mut cache = self.cache.lock().expect("7z solid cache mutex poisoned");
-            if let Some(cached) = cache.get(index) {
+            let mut store = self.store.lock().expect("7z spill store mutex poisoned");
+            if let Some(cached) = store.get(index) {
+                return Ok(cached);
+            }
+        }
+
+        // Serialize block decoding so parallel prefetch workers do not decode the same solid stream concurrently.
+        let _decode_guard = self.decode_lock.lock().expect("7z decode mutex poisoned");
+        {
+            let mut store = self.store.lock().expect("7z spill store mutex poisoned");
+            if let Some(cached) = store.get(index) {
                 return Ok(cached);
             }
         }
@@ -144,14 +168,18 @@ impl SevenZSource {
         let decoder = BlockDecoder::new(1, block_index, &self.archive, &self.password, &mut file);
 
         let mut target_bytes: Option<Vec<u8>> = None;
-        let mut extracted_siblings: Vec<(usize, Vec<u8>)> = Vec::new();
+        let mut visited_in_block = 0usize;
+        let total_in_block = self
+            .block_image_counts
+            .get(&block_index)
+            .copied()
+            .unwrap_or(0);
         let target_file_index = entry.file_index;
         let had_password = !self.password.is_empty();
         let entry_encrypted = entry.encrypted;
 
         decoder
             .for_each_entries(&mut |arch_entry, reader| {
-                // Find the current entry's file index in archive.files via pointer or name+size.
                 let matched_entry_idx = self.entries.iter().position(|e| {
                     e.block_index == Some(block_index)
                         && e.byte_size == arch_entry.size()
@@ -163,20 +191,34 @@ impl SevenZSource {
                     return Ok(true);
                 };
 
+                visited_in_block += 1;
                 let meta = &self.entries[entry_idx];
+                let already_stored = self
+                    .store
+                    .lock()
+                    .expect("7z spill store mutex poisoned")
+                    .contains(entry_idx);
+
                 if meta.file_index == target_file_index {
                     let bytes = read_bounded(reader, MAX_ARCHIVE_ENTRY_BYTES, Some(meta.byte_size))
                         .map_err(|err| std::io::Error::other(err.to_string()))?;
                     target_bytes = Some(bytes.clone());
-                    extracted_siblings.push((entry_idx, bytes));
-                } else if meta.byte_size <= MAX_ARCHIVE_ENTRY_BYTES {
+                    self.store
+                        .lock()
+                        .expect("7z spill store mutex poisoned")
+                        .insert(entry_idx, bytes);
+                } else if !already_stored && meta.byte_size <= MAX_ARCHIVE_ENTRY_BYTES {
                     let bytes = read_bounded(reader, MAX_ARCHIVE_ENTRY_BYTES, Some(meta.byte_size))
                         .map_err(|err| std::io::Error::other(err.to_string()))?;
-                    extracted_siblings.push((entry_idx, bytes));
+                    self.store
+                        .lock()
+                        .expect("7z spill store mutex poisoned")
+                        .insert(entry_idx, bytes);
                 } else {
                     std::io::copy(reader, &mut std::io::sink())?;
                 }
-                Ok(true)
+
+                Ok(!(target_bytes.is_some() && visited_in_block >= total_in_block))
             })
             .map_err(|err| {
                 if entry_encrypted {
@@ -185,13 +227,6 @@ impl SevenZSource {
                     SourceError::Other(format!("failed decoding 7z block: {err}"))
                 }
             })?;
-
-        if !extracted_siblings.is_empty() {
-            let mut cache = self.cache.lock().expect("7z solid cache mutex poisoned");
-            for (idx, bytes) in extracted_siblings {
-                cache.insert(idx, bytes);
-            }
-        }
 
         target_bytes.ok_or_else(|| {
             SourceError::Other(format!(
@@ -263,10 +298,10 @@ impl ImageSource for SevenZSource {
         Some("7Z")
     }
 
-    fn archive_entry_summaries(&self) -> Vec<ArchiveEntrySummary> {
+    fn entry_summaries(&self) -> Vec<EntrySummary> {
         self.entries
             .iter()
-            .map(|e| ArchiveEntrySummary {
+            .map(|e| EntrySummary {
                 display_path: e.internal_path.clone(),
                 byte_size: Some(e.byte_size),
             })
@@ -326,7 +361,7 @@ mod tests {
         let src = SevenZSource::open(&path, None).expect("open 7z");
         assert_eq!(src.archive_format(), Some("7Z"));
         assert_eq!(src.len(), 2);
-        let summaries = src.archive_entry_summaries();
+        let summaries = src.entry_summaries();
         assert_eq!(summaries[0].display_path, "ch1/2.png");
         assert_eq!(summaries[1].display_path, "ch1/10.png");
 

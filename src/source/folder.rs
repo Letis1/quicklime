@@ -2,7 +2,7 @@ use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 use super::natural_sort::natural_cmp;
-use super::{EntryMeta, ImageSource, SourceError, is_supported_image_extension};
+use super::{EntryMeta, EntrySummary, ImageSource, SourceError, is_supported_image_extension};
 
 #[derive(Debug, Clone)]
 struct FolderEntry {
@@ -149,6 +149,16 @@ impl ImageSource for FolderSource {
 
     fn entry_path(&self, index: usize) -> Option<PathBuf> {
         self.entries.get(index).map(|e| e.path.clone())
+    }
+
+    fn entry_summaries(&self) -> Vec<EntrySummary> {
+        self.entries
+            .iter()
+            .map(|e| EntrySummary {
+                display_path: e.name.clone(),
+                byte_size: None,
+            })
+            .collect()
     }
 }
 

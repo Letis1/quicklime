@@ -1,16 +1,18 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex, mpsc};
+use std::thread::JoinHandle;
 
-use unrar::Archive;
 use unrar::error::{Code, UnrarError};
+use unrar::{Archive, CursorBeforeHeader, OpenArchive, Process};
 
 use super::{
-    ArchiveOpenError, MAX_ARCHIVE_ENTRY_BYTES, SOLID_CACHE_BUDGET_BYTES, SolidByteCache,
-    entry_file_name, extract_supported_extension, is_ignored_archive_entry, normalize_archive_path,
+    ArchiveOpenError, MAX_ARCHIVE_ENTRY_BYTES, SOLID_CACHE_BUDGET_BYTES,
+    SOLID_DISK_SPILL_BUDGET_BYTES, SolidSpillStore, entry_file_name, extract_supported_extension,
+    is_ignored_archive_entry, normalize_archive_path,
 };
 use crate::source::natural_sort::natural_path_cmp;
-use crate::source::{ArchiveEntrySummary, EntryMeta, ImageSource, SourceError};
+use crate::source::{EntryMeta, EntrySummary, ImageSource, SourceError};
 
 #[derive(Debug, Clone)]
 struct RarEntry {
@@ -22,15 +24,69 @@ struct RarEntry {
     encrypted: bool,
 }
 
-/// Read-only `ImageSource` backed by a `.rar` or `.cbr` archive.
-pub struct RarSource {
+struct RarArchiveData {
     path: PathBuf,
-    label: String,
     password: Option<String>,
-    is_solid: bool,
     entries: Vec<RarEntry>,
     raw_to_entry: HashMap<usize, usize>,
-    cache: Mutex<SolidByteCache>,
+}
+
+struct RarStreamRequest {
+    target_index: usize,
+    reply: mpsc::Sender<Result<Vec<u8>, SourceError>>,
+}
+
+struct SolidRarStream {
+    tx: Option<mpsc::Sender<RarStreamRequest>>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl SolidRarStream {
+    fn spawn(data: Arc<RarArchiveData>, store: Arc<Mutex<SolidSpillStore>>) -> Self {
+        let (tx, rx) = mpsc::channel::<RarStreamRequest>();
+        let worker = std::thread::Builder::new()
+            .name("quicklime-rar-solid".to_owned())
+            .spawn(move || solid_rar_worker(rx, data, store))
+            .expect("failed to spawn solid RAR stream worker");
+        Self {
+            tx: Some(tx),
+            worker: Some(worker),
+        }
+    }
+
+    fn extract(&self, target_index: usize) -> Result<Vec<u8>, SourceError> {
+        let Some(tx) = &self.tx else {
+            return Err(SourceError::Other("RAR solid worker shut down".to_owned()));
+        };
+        let (reply_tx, reply_rx) = mpsc::channel();
+        tx.send(RarStreamRequest {
+            target_index,
+            reply: reply_tx,
+        })
+        .map_err(|_| SourceError::Other("RAR solid worker unavailable".to_owned()))?;
+        reply_rx
+            .recv()
+            .map_err(|_| SourceError::Other("RAR solid worker aborted request".to_owned()))?
+    }
+}
+
+impl Drop for SolidRarStream {
+    fn drop(&mut self) {
+        self.tx.take();
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+/// Read-only `ImageSource` backed by a `.rar` or `.cbr` archive.
+pub struct RarSource {
+    label: String,
+    is_solid: bool,
+    data: Arc<RarArchiveData>,
+    store: Arc<Mutex<SolidSpillStore>>,
+    extract_lock: Mutex<()>,
+    solid_stream: Mutex<Option<SolidRarStream>>,
 }
 
 impl RarSource {
@@ -89,16 +145,29 @@ impl RarSource {
             .collect();
 
         let source = Self {
-            path: path.to_path_buf(),
             label: path.display().to_string(),
-            password: password.map(str::to_owned),
             is_solid,
-            entries,
-            raw_to_entry,
-            cache: Mutex::new(SolidByteCache::new(SOLID_CACHE_BUDGET_BYTES)),
+            data: Arc::new(RarArchiveData {
+                path: path.to_path_buf(),
+                password: password.map(str::to_owned),
+                entries,
+                raw_to_entry,
+            }),
+            store: Arc::new(Mutex::new(SolidSpillStore::new(
+                SOLID_CACHE_BUDGET_BYTES,
+                SOLID_DISK_SPILL_BUDGET_BYTES,
+            ))),
+            extract_lock: Mutex::new(()),
+            solid_stream: Mutex::new(None),
         };
 
-        if let Some((enc_idx, _)) = source.entries.iter().enumerate().find(|(_, e)| e.encrypted) {
+        if let Some((enc_idx, _)) = source
+            .data
+            .entries
+            .iter()
+            .enumerate()
+            .find(|(_, e)| e.encrypted)
+        {
             if password.is_none() {
                 return Err(ArchiveOpenError::PasswordRequired);
             }
@@ -114,6 +183,7 @@ impl RarSource {
 
     fn extract_entry(&self, index: usize) -> Result<Vec<u8>, SourceError> {
         let target = self
+            .data
             .entries
             .get(index)
             .ok_or_else(|| SourceError::Other(format!("entry index {index} out of bounds")))?;
@@ -126,40 +196,43 @@ impl RarSource {
         }
 
         {
-            let mut cache = self.cache.lock().expect("rar cache mutex poisoned");
-            if let Some(cached) = cache.get(index) {
+            let mut store = self.store.lock().expect("rar spill store mutex poisoned");
+            if let Some(cached) = store.get(index) {
                 return Ok(cached);
             }
         }
 
-        let had_password = self.password.is_some();
-        let mut cursor = open_rar_archive(&self.path, self.password.as_deref())
+        if self.is_solid {
+            let mut guard = self.solid_stream.lock().expect("rar solid mutex poisoned");
+            let stream = guard.get_or_insert_with(|| {
+                SolidRarStream::spawn(Arc::clone(&self.data), Arc::clone(&self.store))
+            });
+            return stream.extract(index);
+        }
+
+        let _extract_guard = self
+            .extract_lock
+            .lock()
+            .expect("rar extract mutex poisoned");
+        {
+            let mut store = self.store.lock().expect("rar spill store mutex poisoned");
+            if let Some(cached) = store.get(index) {
+                return Ok(cached);
+            }
+        }
+
+        let had_password = self.data.password.is_some();
+        let mut cursor = open_rar_archive(&self.data.path, self.data.password.as_deref())
             .open_for_processing()
             .map_err(|err| SourceError::from(map_unrar_error(&err, had_password)))?;
 
         let mut raw_idx = 0usize;
-        let mut extracted_target: Option<Vec<u8>> = None;
-        let lookahead_end = (index + 4).min(self.entries.len().saturating_sub(1));
-        let mut pending_lookahead: usize = if self.is_solid {
-            ((index + 1)..=lookahead_end)
-                .filter(|&neighbor| {
-                    let meta = &self.entries[neighbor];
-                    meta.raw_index > target.raw_index && meta.byte_size <= MAX_ARCHIVE_ENTRY_BYTES
-                })
-                .count()
-        } else {
-            0
-        };
-        let mut lookahead_buffers: Vec<(usize, Vec<u8>)> = Vec::new();
-        let mut lookahead_bytes: u64 = 0;
-        const MAX_LOOKAHEAD_BYTES: u64 = 32 * 1024 * 1024;
-
         while let Some(header) = cursor
             .read_header()
             .map_err(|err| SourceError::from(map_unrar_error(&err, had_password)))?
         {
             if raw_idx == target.raw_index {
-                let (bytes, next) = header
+                let (bytes, _next) = header
                     .read()
                     .map_err(|err| SourceError::from(map_unrar_error(&err, had_password)))?;
                 if (bytes.len() as u64) > MAX_ARCHIVE_ENTRY_BYTES {
@@ -168,71 +241,123 @@ impl RarSource {
                         target.internal_path, MAX_ARCHIVE_ENTRY_BYTES
                     )));
                 }
-                extracted_target = Some(bytes.clone());
-                lookahead_buffers.push((index, bytes));
-                if pending_lookahead == 0 {
-                    break;
-                }
-                cursor = next;
-                raw_idx += 1;
-                continue;
+                self.store
+                    .lock()
+                    .expect("rar spill store mutex poisoned")
+                    .insert(index, bytes.clone());
+                return Ok(bytes);
             }
-
-            if self.is_solid
-                && let Some(&entry_idx) = self.raw_to_entry.get(&raw_idx)
-            {
-                let neighbor = &self.entries[entry_idx];
-                let should_prefetch = entry_idx > index
-                    && entry_idx <= lookahead_end
-                    && neighbor.byte_size <= MAX_ARCHIVE_ENTRY_BYTES
-                    && lookahead_bytes + neighbor.byte_size <= MAX_LOOKAHEAD_BYTES;
-                if should_prefetch {
-                    let (bytes, next) = header
-                        .read()
-                        .map_err(|err| SourceError::from(map_unrar_error(&err, had_password)))?;
-                    if (bytes.len() as u64) <= MAX_ARCHIVE_ENTRY_BYTES {
-                        lookahead_bytes += bytes.len() as u64;
-                        lookahead_buffers.push((entry_idx, bytes));
-                    }
-                    if raw_idx > target.raw_index {
-                        pending_lookahead = pending_lookahead.saturating_sub(1);
-                    }
-                    cursor = next;
-                    raw_idx += 1;
-                    if extracted_target.is_some() && pending_lookahead == 0 {
-                        break;
-                    }
-                    continue;
-                } else if raw_idx > target.raw_index
-                    && entry_idx > index
-                    && entry_idx <= lookahead_end
-                {
-                    pending_lookahead = pending_lookahead.saturating_sub(1);
-                }
-            }
-
             raw_idx += 1;
             cursor = header
                 .skip()
                 .map_err(|err| SourceError::from(map_unrar_error(&err, had_password)))?;
-            if extracted_target.is_some() && pending_lookahead == 0 {
-                break;
-            }
         }
 
-        if !lookahead_buffers.is_empty() {
-            let mut cache = self.cache.lock().expect("rar cache mutex poisoned");
-            for (cached_idx, bytes) in lookahead_buffers {
-                cache.insert(cached_idx, bytes);
-            }
-        }
+        Err(SourceError::Other(format!(
+            "RAR entry '{}' not found at index {}",
+            target.internal_path, target.raw_index
+        )))
+    }
+}
 
-        extracted_target.ok_or_else(|| {
-            SourceError::Other(format!(
-                "RAR entry '{}' not found at index {}",
-                target.internal_path, target.raw_index
-            ))
-        })
+fn solid_rar_worker(
+    rx: mpsc::Receiver<RarStreamRequest>,
+    data: Arc<RarArchiveData>,
+    store: Arc<Mutex<SolidSpillStore>>,
+) {
+    let mut active_cursor: Option<(usize, OpenArchive<Process, CursorBeforeHeader>)> = None;
+
+    for req in rx {
+        let result = advance_solid_rar(&mut active_cursor, &data, &store, req.target_index);
+        let _ = req.reply.send(result);
+    }
+}
+
+fn advance_solid_rar(
+    active_cursor: &mut Option<(usize, OpenArchive<Process, CursorBeforeHeader>)>,
+    data: &RarArchiveData,
+    store: &Mutex<SolidSpillStore>,
+    target_index: usize,
+) -> Result<Vec<u8>, SourceError> {
+    {
+        let mut guard = store.lock().expect("rar spill store mutex poisoned");
+        if let Some(cached) = guard.get(target_index) {
+            return Ok(cached);
+        }
+    }
+
+    let target = data
+        .entries
+        .get(target_index)
+        .ok_or_else(|| SourceError::Other(format!("entry index {target_index} out of bounds")))?;
+    let had_password = data.password.is_some();
+
+    let (mut raw_idx, mut cursor) = match active_cursor.take() {
+        Some((next_raw, cur)) if next_raw <= target.raw_index => (next_raw, cur),
+        _ => {
+            let cur = open_rar_archive(&data.path, data.password.as_deref())
+                .open_for_processing()
+                .map_err(|err| SourceError::from(map_unrar_error(&err, had_password)))?;
+            (0, cur)
+        }
+    };
+
+    loop {
+        match cursor.read_header() {
+            Ok(Some(header)) => {
+                if raw_idx == target.raw_index {
+                    let (bytes, next) = header
+                        .read()
+                        .map_err(|err| SourceError::from(map_unrar_error(&err, had_password)))?;
+                    if (bytes.len() as u64) > MAX_ARCHIVE_ENTRY_BYTES {
+                        return Err(SourceError::Other(format!(
+                            "archive entry '{}' exceeds {}-byte limit",
+                            target.internal_path, MAX_ARCHIVE_ENTRY_BYTES
+                        )));
+                    }
+                    store
+                        .lock()
+                        .expect("rar spill store mutex poisoned")
+                        .insert(target_index, bytes.clone());
+                    *active_cursor = Some((raw_idx + 1, next));
+                    return Ok(bytes);
+                }
+
+                if let Some(&entry_idx) = data.raw_to_entry.get(&raw_idx) {
+                    let meta = &data.entries[entry_idx];
+                    let already_stored = store
+                        .lock()
+                        .expect("rar spill store mutex poisoned")
+                        .contains(entry_idx);
+                    if !already_stored && meta.byte_size <= MAX_ARCHIVE_ENTRY_BYTES {
+                        let (bytes, next) = header.read().map_err(|err| {
+                            SourceError::from(map_unrar_error(&err, had_password))
+                        })?;
+                        if (bytes.len() as u64) <= MAX_ARCHIVE_ENTRY_BYTES {
+                            store
+                                .lock()
+                                .expect("rar spill store mutex poisoned")
+                                .insert(entry_idx, bytes);
+                        }
+                        raw_idx += 1;
+                        cursor = next;
+                        continue;
+                    }
+                }
+
+                raw_idx += 1;
+                cursor = header
+                    .skip()
+                    .map_err(|err| SourceError::from(map_unrar_error(&err, had_password)))?;
+            }
+            Ok(None) => {
+                return Err(SourceError::Other(format!(
+                    "RAR entry '{}' not found at index {}",
+                    target.internal_path, target.raw_index
+                )));
+            }
+            Err(err) => return Err(SourceError::from(map_unrar_error(&err, had_password))),
+        }
     }
 }
 
@@ -264,11 +389,11 @@ impl ImageSource for RarSource {
     }
 
     fn len(&self) -> usize {
-        self.entries.len()
+        self.data.entries.len()
     }
 
     fn entry_meta(&self, index: usize) -> Option<EntryMeta> {
-        let entry = self.entries.get(index)?;
+        let entry = self.data.entries.get(index)?;
         Some(EntryMeta {
             display_name: entry.display_name.clone(),
             full_label: format!("{} :: {}", self.label, entry.internal_path),
@@ -289,10 +414,11 @@ impl ImageSource for RarSource {
         Some("RAR")
     }
 
-    fn archive_entry_summaries(&self) -> Vec<ArchiveEntrySummary> {
-        self.entries
+    fn entry_summaries(&self) -> Vec<EntrySummary> {
+        self.data
+            .entries
             .iter()
-            .map(|e| ArchiveEntrySummary {
+            .map(|e| EntrySummary {
                 display_path: e.internal_path.clone(),
                 byte_size: Some(e.byte_size),
             })
