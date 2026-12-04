@@ -26,6 +26,7 @@ const ZOOM_STEP_FACTOR: f32 = 1.18;
 #[derive(Debug, Clone, Copy)]
 pub enum AppEvent {
     DecodeReady,
+    OpenFileDialog,
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -230,6 +231,7 @@ impl GpuState {
 /// Top-level `winit` application controller owning the window, GPU state, cache, and UI state.
 pub struct QuicklimeApp {
     initial_path: Option<PathBuf>,
+    proxy: EventLoopProxy<AppEvent>,
     window: Option<Arc<Window>>,
     gpu: Option<GpuState>,
     egui_ctx: egui::Context,
@@ -256,12 +258,14 @@ impl QuicklimeApp {
         let egui_ctx = egui::Context::default();
         ui::apply_theme(&egui_ctx);
 
+        let decode_proxy = proxy.clone();
         let cache = ImageCache::new(DEFAULT_CACHE_BUDGET_BYTES, move || {
-            let _ = proxy.send_event(AppEvent::DecodeReady);
+            let _ = decode_proxy.send_event(AppEvent::DecodeReady);
         });
 
         Self {
             initial_path,
+            proxy,
             window: None,
             gpu: None,
             egui_ctx,
@@ -657,13 +661,19 @@ impl QuicklimeApp {
         self.request_redraw();
     }
 
+    fn request_open_file_dialog(&self) {
+        let _ = self.proxy.send_event(AppEvent::OpenFileDialog);
+    }
+
     fn open_file_dialog(&mut self) {
-        let picked = rfd::FileDialog::new()
+        let mut dialog = rfd::FileDialog::new()
             .set_title("Open Image")
             .add_filter("Supported Images", SUPPORTED_IMAGE_EXTENSIONS)
-            .add_filter("All Files", &["*"])
-            .pick_file();
-        if let Some(path) = picked {
+            .add_filter("All Files", &["*"]);
+        if let Some(window) = &self.window {
+            dialog = dialog.set_parent(window.as_ref());
+        }
+        if let Some(path) = dialog.pick_file() {
             self.open_path(path);
         }
     }
@@ -671,7 +681,7 @@ impl QuicklimeApp {
     fn handle_ui_actions(&mut self, actions: Vec<UiAction>) {
         for action in actions {
             match action {
-                UiAction::OpenFileDialog => self.open_file_dialog(),
+                UiAction::OpenFileDialog => self.request_open_file_dialog(),
                 UiAction::PrevImage => self.step_entry(-1),
                 UiAction::NextImage => self.step_entry(1),
                 UiAction::ZoomIn => self.zoom_by(ZOOM_STEP_FACTOR, None),
@@ -767,7 +777,7 @@ impl QuicklimeApp {
                 true
             }
             KeyCode::KeyO if self.modifiers.control_key() => {
-                self.open_file_dialog();
+                self.request_open_file_dialog();
                 true
             }
             _ => false,
@@ -941,6 +951,7 @@ impl ApplicationHandler<AppEvent> for QuicklimeApp {
     fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: AppEvent) {
         match event {
             AppEvent::DecodeReady => self.handle_decode_ready(),
+            AppEvent::OpenFileDialog => self.open_file_dialog(),
         }
     }
 

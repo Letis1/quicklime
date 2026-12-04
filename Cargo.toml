@@ -28,8 +28,8 @@ jxl-oxide = "0.12"
 kamadak-exif = "0.6"
 pcx = "0.2"
 pollster = "0.4"
-resvg = "0.45"
-rfd = "0.15"
+resvg = "0.50"
+rfd = "0.17"
 wgpu = "30"
 winit = "0.30"
 
@@ -42,3 +42,6 @@ windows = { version = "0.62", features = [
 
 [dev-dependencies]
 png = "0.18"
+
+[profile.dev.package."*"]
+opt-level = 2

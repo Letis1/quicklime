@@ -50,6 +50,7 @@ pub const SUPPORTED_IMAGE_EXTENSIONS: &[&str] = &[
 
 /// Returns true if `ext` (case-insensitive, without leading dot) is a recognized image extension.
 pub fn is_supported_image_extension(ext: &str) -> bool {
-    let lower = ext.to_ascii_lowercase();
-    SUPPORTED_IMAGE_EXTENSIONS.contains(&lower.as_str())
+    SUPPORTED_IMAGE_EXTENSIONS
+        .iter()
+        .any(|&candidate| candidate.eq_ignore_ascii_case(ext))
 }

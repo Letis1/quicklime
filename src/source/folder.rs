@@ -1,3 +1,4 @@
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 use super::natural_sort::natural_cmp;
@@ -7,7 +8,6 @@ use super::{EntryMeta, ImageSource, is_supported_image_extension};
 struct FolderEntry {
     path: PathBuf,
     name: String,
-    byte_size: Option<u64>,
     extension: Option<String>,
 }
 
@@ -42,38 +42,38 @@ impl FolderSource {
             (parent, Some(abs_path))
         };
 
+        let target_file_name = target_file
+            .as_deref()
+            .and_then(|t| t.file_name())
+            .map(OsStr::to_os_string);
+
         let read_dir = std::fs::read_dir(&dir)
             .map_err(|err| format!("failed to read directory {}: {err}", dir.display()))?;
 
         let mut entries = Vec::new();
         for dir_entry in read_dir.flatten() {
-            let entry_path = dir_entry.path();
             let Ok(file_type) = dir_entry.file_type() else {
                 continue;
             };
             if !file_type.is_file() {
                 continue;
             }
-            let ext = entry_path
-                .extension()
-                .and_then(|e| e.to_str())
-                .map(str::to_ascii_lowercase);
-            let is_target = target_file
+
+            let file_name = dir_entry.file_name();
+            let ext_str = Path::new(&file_name).extension().and_then(|e| e.to_str());
+            let supported = ext_str.is_some_and(is_supported_image_extension);
+            let is_target = target_file_name
                 .as_deref()
-                .is_some_and(|t| paths_match(&entry_path, t));
-            let supported = ext.as_deref().is_some_and(is_supported_image_extension);
+                .is_some_and(|t| names_match(&file_name, t));
 
             if !supported && !is_target {
                 continue;
             }
 
-            let name = dir_entry.file_name().to_string_lossy().into_owned();
-            let byte_size = dir_entry.metadata().ok().map(|m| m.len());
             entries.push(FolderEntry {
-                path: entry_path,
-                name,
-                byte_size,
-                extension: ext,
+                path: dir_entry.path(),
+                name: file_name.to_string_lossy().into_owned(),
+                extension: ext_str.map(str::to_ascii_lowercase),
             });
         }
 
@@ -90,11 +90,9 @@ impl FolderSource {
                 .extension()
                 .and_then(|e| e.to_str())
                 .map(str::to_ascii_lowercase);
-            let byte_size = std::fs::metadata(target).ok().map(|m| m.len());
             entries.push(FolderEntry {
                 path: target.clone(),
                 name,
-                byte_size,
                 extension: ext,
             });
         }
@@ -130,10 +128,11 @@ impl ImageSource for FolderSource {
 
     fn entry_meta(&self, index: usize) -> Option<EntryMeta> {
         let entry = self.entries.get(index)?;
+        let byte_size = std::fs::metadata(&entry.path).ok().map(|m| m.len());
         Some(EntryMeta {
             display_name: entry.name.clone(),
             full_label: entry.path.display().to_string(),
-            byte_size: entry.byte_size,
+            byte_size,
             extension: entry.extension.clone(),
         })
     }
@@ -149,6 +148,15 @@ impl ImageSource for FolderSource {
 
     fn entry_path(&self, index: usize) -> Option<PathBuf> {
         self.entries.get(index).map(|e| e.path.clone())
+    }
+}
+
+fn names_match(a: &OsStr, b: &OsStr) -> bool {
+    if cfg!(windows) {
+        a.to_string_lossy()
+            .eq_ignore_ascii_case(&b.to_string_lossy())
+    } else {
+        a == b
     }
 }
 
