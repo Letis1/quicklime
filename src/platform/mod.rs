@@ -1,0 +1,507 @@
+#[cfg(windows)]
+mod windows;
+
+use std::io::Cursor;
+use std::path::{Path, PathBuf};
+
+use image::codecs::png::PngEncoder;
+use image::{ColorType, ImageEncoder};
+
+/// Decoded or encoded image payload read from the OS clipboard.
+#[derive(Debug, Clone)]
+pub enum ClipboardContent {
+    Png(Vec<u8>),
+    Rgba {
+        width: u32,
+        height: u32,
+        rgba: Vec<u8>,
+    },
+    Files(Vec<PathBuf>),
+}
+
+/// Result of a native OS drag-out operation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DragOutOutcome {
+    Copied,
+    Cancelled,
+}
+
+/// Copies an RGBA8 image to the OS clipboard as both lossless PNG and 24-bit DIB.
+pub fn copy_rgba_to_clipboard(width: u32, height: u32, rgba: &[u8]) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        windows::copy_rgba_to_clipboard(width, height, rgba)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (width, height, rgba);
+        Err("clipboard copy is only supported on Windows".to_string())
+    }
+}
+
+/// Reads an image or file list from the OS clipboard if any supported format is present.
+pub fn read_from_clipboard() -> Result<Option<ClipboardContent>, String> {
+    #[cfg(windows)]
+    {
+        windows::read_from_clipboard()
+    }
+    #[cfg(not(windows))]
+    {
+        Err("clipboard paste is only supported on Windows".to_string())
+    }
+}
+
+/// Starts a copy-only native OLE drag-out operation for `path`.
+pub fn start_file_drag_out(path: &Path) -> Result<DragOutOutcome, String> {
+    #[cfg(windows)]
+    {
+        windows::start_file_drag_out(path)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        Err("drag-out is only supported on Windows".to_string())
+    }
+}
+
+/// Sanitizes an arbitrary entry name or virtual path into a safe single Windows filename.
+pub fn sanitize_drag_filename(raw: &str, fallback: &str) -> String {
+    let base = raw.rsplit(['/', '\\']).next().unwrap_or(raw);
+    let mut cleaned: String = base
+        .chars()
+        .map(|ch| {
+            if ch.is_control() || matches!(ch, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
+            {
+                '_'
+            } else {
+                ch
+            }
+        })
+        .collect();
+
+    while cleaned.ends_with(['.', ' ']) {
+        cleaned.pop();
+    }
+    cleaned = cleaned.trim_start().to_string();
+
+    if cleaned.is_empty() || cleaned == "." || cleaned == ".." {
+        return fallback.to_string();
+    }
+
+    let stem = cleaned.split('.').next().unwrap_or("").to_ascii_uppercase();
+    let is_reserved = matches!(
+        stem.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    );
+    if is_reserved {
+        cleaned.insert(0, '_');
+    }
+
+    cleaned
+}
+
+/// Encodes tightly packed `RGBA8` pixels as a PNG byte buffer.
+pub fn encode_rgba_to_png(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, String> {
+    let expected = validated_rgba_len(width, height, rgba)?;
+    let mut png_bytes = Vec::new();
+    let encoder = PngEncoder::new(Cursor::new(&mut png_bytes));
+    encoder
+        .write_image(&rgba[..expected], width, height, ColorType::Rgba8.into())
+        .map_err(|err| format!("failed to encode PNG: {err}"))?;
+    Ok(png_bytes)
+}
+
+/// Encodes `RGBA8` pixels as a bottom-up 24-bit `CF_DIB` payload, compositing alpha over white.
+pub fn rgba_to_dib24(width: u32, height: u32, rgba: &[u8]) -> Result<Vec<u8>, String> {
+    let _expected = validated_rgba_len(width, height, rgba)?;
+    let row_bytes = (width as usize)
+        .checked_mul(3)
+        .ok_or_else(|| "DIB row width overflow".to_string())?;
+    let row_stride = (row_bytes + 3) & !3;
+    let image_size = row_stride
+        .checked_mul(height as usize)
+        .ok_or_else(|| "DIB image byte size overflow".to_string())?;
+    let image_size_u32 = u32::try_from(image_size)
+        .map_err(|_| "DIB image exceeds 4 GiB header limit".to_string())?;
+    let width_i32 = i32::try_from(width).map_err(|_| "DIB width exceeds i32 range".to_string())?;
+    let height_i32 =
+        i32::try_from(height).map_err(|_| "DIB height exceeds i32 range".to_string())?;
+
+    const HEADER_SIZE: usize = 40;
+    let total_size = HEADER_SIZE
+        .checked_add(image_size)
+        .ok_or_else(|| "DIB total size overflow".to_string())?;
+    let mut dib = Vec::with_capacity(total_size);
+
+    dib.extend_from_slice(&(HEADER_SIZE as u32).to_le_bytes());
+    dib.extend_from_slice(&width_i32.to_le_bytes());
+    dib.extend_from_slice(&height_i32.to_le_bytes());
+    dib.extend_from_slice(&1u16.to_le_bytes());
+    dib.extend_from_slice(&24u16.to_le_bytes());
+    dib.extend_from_slice(&0u32.to_le_bytes()); // BI_RGB
+    dib.extend_from_slice(&image_size_u32.to_le_bytes());
+    dib.extend_from_slice(&0i32.to_le_bytes());
+    dib.extend_from_slice(&0i32.to_le_bytes());
+    dib.extend_from_slice(&0u32.to_le_bytes());
+    dib.extend_from_slice(&0u32.to_le_bytes());
+
+    let padding = row_stride - row_bytes;
+    let w = width as usize;
+    let h = height as usize;
+    for y in (0..h).rev() {
+        let src_row = &rgba[y * w * 4..(y + 1) * w * 4];
+        for px in src_row.as_chunks::<4>().0 {
+            let a = px[3] as u16;
+            let inv = 255 - a;
+            let r = ((px[0] as u16 * a + 255 * inv + 127) / 255) as u8;
+            let g = ((px[1] as u16 * a + 255 * inv + 127) / 255) as u8;
+            let b = ((px[2] as u16 * a + 255 * inv + 127) / 255) as u8;
+            dib.push(b);
+            dib.push(g);
+            dib.push(r);
+        }
+        dib.extend(std::iter::repeat_n(0u8, padding));
+    }
+
+    Ok(dib)
+}
+
+/// Decodes a `CF_DIB` or `CF_DIBV5` buffer into tightly packed `RGBA8` pixels.
+pub fn dib_to_rgba(dib: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
+    if dib.len() < 40 {
+        return Err("clipboard DIB header is truncated".to_string());
+    }
+
+    let header_size = read_u32_le(dib, 0)? as usize;
+    if header_size < 40 || header_size > dib.len() {
+        return Err(format!("unsupported DIB header size {header_size}"));
+    }
+
+    let raw_width = read_i32_le(dib, 4)?;
+    let raw_height = read_i32_le(dib, 8)?;
+    if raw_width <= 0 || raw_height == 0 || raw_height == i32::MIN {
+        return Err(format!("invalid DIB dimensions {raw_width}x{raw_height}"));
+    }
+    let width = raw_width as u32;
+    let top_down = raw_height < 0;
+    let height = raw_height.unsigned_abs();
+
+    let bit_count = read_u16_le(dib, 14)?;
+    let compression = read_u32_le(dib, 16)?;
+    let clr_used = read_u32_le(dib, 32)?;
+
+    const BI_RGB: u32 = 0;
+    const BI_BITFIELDS: u32 = 3;
+    if compression != BI_RGB && compression != BI_BITFIELDS {
+        return Err(format!("unsupported DIB compression mode {compression}"));
+    }
+    if bit_count != 24 && bit_count != 32 {
+        return Err(format!("unsupported DIB bit depth {bit_count}bpp"));
+    }
+
+    let (masks, mask_bytes_after_header) = if compression == BI_BITFIELDS {
+        if header_size >= 56 {
+            // BITMAPV4HEADER / BITMAPV5HEADER include channel masks inside the header starting at offset 40.
+            let alpha = if header_size >= 108 {
+                read_u32_le(dib, 52)?
+            } else {
+                0
+            };
+            (
+                [
+                    read_u32_le(dib, 40)?,
+                    read_u32_le(dib, 44)?,
+                    read_u32_le(dib, 48)?,
+                    alpha,
+                ],
+                0usize,
+            )
+        } else {
+            // Legacy 40-byte BITMAPINFOHEADER stores 3 RGB DWORD masks immediately after the header.
+            if dib.len() < header_size + 12 {
+                return Err("clipboard DIB missing BI_BITFIELDS masks".to_string());
+            }
+            (
+                [
+                    read_u32_le(dib, header_size)?,
+                    read_u32_le(dib, header_size + 4)?,
+                    read_u32_le(dib, header_size + 8)?,
+                    0,
+                ],
+                12usize,
+            )
+        }
+    } else {
+        ([0x00FF_0000, 0x0000_FF00, 0x0000_00FF, 0xFF00_0000], 0usize)
+    };
+
+    let palette_bytes = if header_size == 40 {
+        (clr_used as usize)
+            .checked_mul(4)
+            .ok_or_else(|| "DIB palette size overflow".to_string())?
+    } else {
+        0
+    };
+    let pixel_offset = header_size
+        .checked_add(mask_bytes_after_header)
+        .and_then(|v| v.checked_add(palette_bytes))
+        .ok_or_else(|| "DIB pixel offset overflow".to_string())?;
+
+    let row_bits = (width as usize)
+        .checked_mul(bit_count as usize)
+        .ok_or_else(|| "DIB row size overflow".to_string())?;
+    let row_stride = row_bits.div_ceil(32) * 4;
+    let total_pixel_bytes = row_stride
+        .checked_mul(height as usize)
+        .ok_or_else(|| "DIB total pixel byte overflow".to_string())?;
+    let needed = pixel_offset
+        .checked_add(total_pixel_bytes)
+        .ok_or_else(|| "DIB byte length overflow".to_string())?;
+    if dib.len() < needed {
+        return Err("clipboard DIB pixel data is truncated".to_string());
+    }
+
+    let out_len = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| "decoded RGBA buffer size overflow".to_string())?;
+    const MAX_CLIPBOARD_BYTES: usize = 512 * 1024 * 1024;
+    if out_len > MAX_CLIPBOARD_BYTES {
+        return Err("clipboard image exceeds 512 MiB limit".to_string());
+    }
+
+    let mut rgba = vec![0u8; out_len];
+    let w = width as usize;
+    let h = height as usize;
+    let pixels = &dib[pixel_offset..];
+    let mut saw_nonzero_alpha = false;
+
+    for y in 0..h {
+        let src_y = if top_down { y } else { h - 1 - y };
+        let src_row =
+            &pixels[src_y * row_stride..src_y * row_stride + w * (bit_count as usize / 8)];
+        let dst_row = &mut rgba[y * w * 4..(y + 1) * w * 4];
+
+        if bit_count == 24 {
+            for (src, dst) in src_row
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .zip(dst_row.as_chunks_mut::<4>().0.iter_mut())
+            {
+                dst[0] = src[2];
+                dst[1] = src[1];
+                dst[2] = src[0];
+                dst[3] = 255;
+            }
+            saw_nonzero_alpha = true;
+        } else {
+            for (src, dst) in src_row
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(dst_row.as_chunks_mut::<4>().0.iter_mut())
+            {
+                let raw = u32::from_le_bytes(*src);
+                dst[0] = extract_channel(raw, masks[0]);
+                dst[1] = extract_channel(raw, masks[1]);
+                dst[2] = extract_channel(raw, masks[2]);
+                let alpha = if masks[3] != 0 {
+                    extract_channel(raw, masks[3])
+                } else {
+                    255
+                };
+                if alpha != 0 {
+                    saw_nonzero_alpha = true;
+                }
+                dst[3] = alpha;
+            }
+        }
+    }
+
+    // Many Windows apps place 32-bit BGRX screenshots on the clipboard with alpha=0 for every pixel.
+    if bit_count == 32 && !saw_nonzero_alpha {
+        for px in rgba.as_chunks_mut::<4>().0 {
+            px[3] = 255;
+        }
+    }
+
+    Ok((width, height, rgba))
+}
+
+fn validated_rgba_len(width: u32, height: u32, rgba: &[u8]) -> Result<usize, String> {
+    if width == 0 || height == 0 {
+        return Err("image dimensions must be non-zero".to_string());
+    }
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| "image byte size overflow".to_string())?;
+    if rgba.len() < expected {
+        return Err(format!(
+            "RGBA pixel buffer too small ({} < {expected})",
+            rgba.len()
+        ));
+    }
+    Ok(expected)
+}
+
+fn extract_channel(pixel: u32, mask: u32) -> u8 {
+    if mask == 0 {
+        return 0;
+    }
+    let shift = mask.trailing_zeros();
+    let shifted_mask = mask >> shift;
+    let value = (pixel & mask) >> shift;
+    if shifted_mask == 255 {
+        value as u8
+    } else {
+        ((value as u64 * 255 + (shifted_mask as u64 / 2)) / shifted_mask as u64) as u8
+    }
+}
+
+fn read_u16_le(bytes: &[u8], offset: usize) -> Result<u16, String> {
+    let slice: [u8; 2] = bytes
+        .get(offset..offset + 2)
+        .and_then(|s| s.try_into().ok())
+        .ok_or_else(|| "unexpected end of DIB header".to_string())?;
+    Ok(u16::from_le_bytes(slice))
+}
+
+fn read_u32_le(bytes: &[u8], offset: usize) -> Result<u32, String> {
+    let slice: [u8; 4] = bytes
+        .get(offset..offset + 4)
+        .and_then(|s| s.try_into().ok())
+        .ok_or_else(|| "unexpected end of DIB header".to_string())?;
+    Ok(u32::from_le_bytes(slice))
+}
+
+fn read_i32_le(bytes: &[u8], offset: usize) -> Result<i32, String> {
+    let slice: [u8; 4] = bytes
+        .get(offset..offset + 4)
+        .and_then(|s| s.try_into().ok())
+        .ok_or_else(|| "unexpected end of DIB header".to_string())?;
+    Ok(i32::from_le_bytes(slice))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{dib_to_rgba, rgba_to_dib24, sanitize_drag_filename};
+
+    #[test]
+    fn dib24_round_trip_odd_width_and_alpha_over_white() {
+        // 3x2 image: 24-bit stride must pad 9 bytes per row to 12 bytes.
+        let rgba = vec![
+            255, 0, 0, 255, // row 0: red
+            0, 255, 0, 255, // green
+            0, 0, 255, 0, // transparent -> white (255,255,255)
+            10, 20, 30, 255, // row 1: dark
+            0, 0, 0, 128, // half-transparent black -> ~127 grey over white
+            200, 150, 100, 255,
+        ];
+        let dib = rgba_to_dib24(3, 2, &rgba).expect("encode 24-bit DIB");
+        assert_eq!(dib.len(), 40 + 12 * 2);
+
+        let (w, h, decoded) = dib_to_rgba(&dib).expect("decode 24-bit DIB");
+        assert_eq!((w, h), (3, 2));
+        assert_eq!(
+            &decoded[0..12],
+            &[255, 0, 0, 255, 0, 255, 0, 255, 255, 255, 255, 255]
+        );
+        assert_eq!(&decoded[12..16], &[10, 20, 30, 255]);
+        assert_eq!(decoded[16], 127);
+        assert_eq!(decoded[17], 127);
+        assert_eq!(decoded[18], 127);
+        assert_eq!(decoded[19], 255);
+        assert_eq!(&decoded[20..24], &[200, 150, 100, 255]);
+    }
+
+    #[test]
+    fn dib32_top_down_bgrx_zero_alpha_promotes_to_opaque() {
+        let mut dib = Vec::new();
+        dib.extend_from_slice(&40u32.to_le_bytes());
+        dib.extend_from_slice(&2i32.to_le_bytes());
+        dib.extend_from_slice(&(-1i32).to_le_bytes()); // top-down 2x1
+        dib.extend_from_slice(&1u16.to_le_bytes());
+        dib.extend_from_slice(&32u16.to_le_bytes());
+        dib.extend_from_slice(&0u32.to_le_bytes()); // BI_RGB
+        dib.extend_from_slice(&8u32.to_le_bytes());
+        dib.extend_from_slice(&0i32.to_le_bytes());
+        dib.extend_from_slice(&0i32.to_le_bytes());
+        dib.extend_from_slice(&0u32.to_le_bytes());
+        dib.extend_from_slice(&0u32.to_le_bytes());
+        // B, G, R, A=0 for both pixels
+        dib.extend_from_slice(&[50, 100, 200, 0, 10, 20, 30, 0]);
+
+        let (w, h, rgba) = dib_to_rgba(&dib).expect("decode top-down 32-bit DIB");
+        assert_eq!((w, h), (2, 1));
+        assert_eq!(rgba, vec![200, 100, 50, 255, 30, 20, 10, 255]);
+    }
+
+    #[test]
+    fn dib32_bitfields_after_header_decodes_rgb() {
+        let mut dib = Vec::new();
+        dib.extend_from_slice(&40u32.to_le_bytes());
+        dib.extend_from_slice(&1i32.to_le_bytes());
+        dib.extend_from_slice(&1i32.to_le_bytes());
+        dib.extend_from_slice(&1u16.to_le_bytes());
+        dib.extend_from_slice(&32u16.to_le_bytes());
+        dib.extend_from_slice(&3u32.to_le_bytes()); // BI_BITFIELDS
+        dib.extend_from_slice(&4u32.to_le_bytes());
+        dib.extend_from_slice(&0i32.to_le_bytes());
+        dib.extend_from_slice(&0i32.to_le_bytes());
+        dib.extend_from_slice(&0u32.to_le_bytes());
+        dib.extend_from_slice(&0u32.to_le_bytes());
+        // Masks: R=0x000000FF, G=0x0000FF00, B=0x00FF0000
+        dib.extend_from_slice(&0x0000_00FFu32.to_le_bytes());
+        dib.extend_from_slice(&0x0000_FF00u32.to_le_bytes());
+        dib.extend_from_slice(&0x00FF_0000u32.to_le_bytes());
+        // Pixel bytes in RGBA order
+        dib.extend_from_slice(&[42, 84, 126, 0]);
+
+        let (w, h, rgba) = dib_to_rgba(&dib).expect("decode BI_BITFIELDS DIB");
+        assert_eq!((w, h), (1, 1));
+        assert_eq!(rgba, vec![42, 84, 126, 255]);
+    }
+
+    #[test]
+    fn sanitize_drag_filename_handles_paths_reserved_and_chars() {
+        assert_eq!(
+            sanitize_drag_filename("folder/sub/img:1*?.png", "fallback.png"),
+            "img_1__.png"
+        );
+        assert_eq!(
+            sanitize_drag_filename("CON.png", "fallback.png"),
+            "_CON.png"
+        );
+        assert_eq!(
+            sanitize_drag_filename("  ...  ", "fallback.png"),
+            "fallback.png"
+        );
+        assert_eq!(
+            sanitize_drag_filename("image.webp. ", "fallback.png"),
+            "image.webp"
+        );
+    }
+}

@@ -24,6 +24,27 @@ pub enum Icon {
     Close,
     ExpandAll,
     CollapseAll,
+    Copy,
+    DragOut,
+}
+
+/// Draws an icon button that responds to both clicks and drag gestures.
+pub fn drag_icon_button(
+    ui: &mut egui::Ui,
+    icon: Icon,
+    size: Vec2,
+    enabled: bool,
+    tooltip: &str,
+) -> egui::Response {
+    icon_button_with_sense(
+        ui,
+        icon,
+        size,
+        false,
+        enabled,
+        Sense::click_and_drag(),
+        tooltip,
+    )
 }
 
 /// Renders a clickable or hover-only icon button with Quicklime's dark toolbar styling.
@@ -35,8 +56,20 @@ pub fn icon_button(
     enabled: bool,
     tooltip: &str,
 ) -> egui::Response {
+    icon_button_with_sense(ui, icon, size, selected, enabled, Sense::click(), tooltip)
+}
+
+fn icon_button_with_sense(
+    ui: &mut egui::Ui,
+    icon: Icon,
+    size: Vec2,
+    selected: bool,
+    enabled: bool,
+    active_sense: Sense,
+    tooltip: &str,
+) -> egui::Response {
     let sense = if enabled {
-        Sense::click()
+        active_sense
     } else {
         Sense::hover()
     };
@@ -298,6 +331,45 @@ pub fn draw_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color32
             painter.line_segment([p(0.20, 0.50), p(0.80, 0.50)], stroke);
             painter.add(Shape::line(
                 vec![p(0.24, 0.84), p(0.50, 0.62), p(0.76, 0.84)],
+                stroke,
+            ));
+        }
+        Icon::Copy => {
+            painter.add(Shape::line(
+                vec![
+                    p(0.20, 0.34),
+                    p(0.64, 0.34),
+                    p(0.64, 0.82),
+                    p(0.20, 0.82),
+                    p(0.20, 0.34),
+                ],
+                stroke,
+            ));
+            painter.add(Shape::line(
+                vec![
+                    p(0.36, 0.34),
+                    p(0.36, 0.20),
+                    p(0.80, 0.20),
+                    p(0.80, 0.68),
+                    p(0.64, 0.68),
+                ],
+                stroke,
+            ));
+        }
+        Icon::DragOut => {
+            painter.add(Shape::line(
+                vec![
+                    p(0.52, 0.32),
+                    p(0.20, 0.32),
+                    p(0.20, 0.82),
+                    p(0.70, 0.82),
+                    p(0.70, 0.50),
+                ],
+                stroke,
+            ));
+            painter.line_segment([p(0.46, 0.56), p(0.82, 0.20)], stroke);
+            painter.add(Shape::line(
+                vec![p(0.60, 0.20), p(0.82, 0.20), p(0.82, 0.42)],
                 stroke,
             ));
         }

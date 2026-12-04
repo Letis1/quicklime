@@ -1,11 +1,13 @@
 pub mod archive;
 pub mod folder;
+pub mod memory;
 pub mod natural_sort;
 
 use std::fmt;
 use std::path::{Path, PathBuf};
 
 pub use folder::FolderSource;
+pub use memory::MemorySource;
 
 /// Lightweight metadata describing an entry inside an `ImageSource`.
 #[derive(Debug, Clone)]

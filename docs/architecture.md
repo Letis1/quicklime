@@ -14,7 +14,7 @@
 
 ```text
 +---------------------------------------------------------------------------------+
-| [Files] | [Open] | [<] [>] | [-] [Fit] [1:1] [+]                  [Info] [Full] |
+| [Files] | [Open] | [<] [>] | [-] [Fit] [1:1] [+] | [Copy] [Drag]    [Info] [Full] |
 +-------------------+---------------------------------------------+---------------+
 | Files             |                                             | Info          |
 | ▾ Vol 01      (2) |                                             | Dimensions    |
@@ -33,13 +33,13 @@
 
 ## 3. Module Architecture
 
-- **`source`**: Virtual `ImageSource` trait unifying `FolderSource`, `ZipSource`, `SevenZSource`, and `RarSource`, with natural sorting, entry metadata, and session password handling.
+- **`source`**: Virtual `ImageSource` trait unifying `FolderSource`, `ZipSource`, `SevenZSource`, `RarSource`, and in-memory `MemorySource`, with natural sorting, entry metadata, and session password handling.
 - **`codec`**: Format detection, static and animated decoding (with accurate per-frame disposal/timing), encoding for Save As, EXIF/XMP parsing, ICC profile extraction, and Windows WIC fallback.
 - **`cache`**: Bounded-memory LRU cache of decoded frames and GPU textures, plus a background prefetch pool with generation-token cancellation.
 - **`render`**: `wgpu` image viewport pipeline, filter uniforms, resampling shaders, magnifier lens pass, and texture tiling.
 - **`ops`**: Non-destructive filter/adjustment parameters, general editing (crop, resize, rotate/flip), lossless JPEG MCU transforms, and dual Undo/Redo stacks (File Undo vs. Edit Undo).
 - **`ui`**: `egui` toolbar, status/animation bar, collapsible right drawer, modal dialogs (password prompt, Save As, rename, favorite-folder move/copy, preferences).
-- **`platform`**: Trait abstraction with Windows implementation (`windows` crate) for Recycle Bin delete + Shell restore, desktop wallpaper, printing, clipboard, file watching (external editor reload), and WIC codecs.
+- **`platform`**: Platform abstraction with Windows implementation (`windows` crate) for lossless PNG + 24-bit `CF_DIB` clipboard copy, `PNG`/`CF_DIBV5`/`CF_DIB`/`CF_HDROP` clipboard paste, copy-only OLE `DoDragDrop` (`IShellItem` + `BHID_DataObject`) file drag-out, WIC codecs, and planned Recycle Bin delete + Shell restore, wallpaper, printing, and file watching.
 
 ---
 
@@ -68,7 +68,9 @@ Built targeting `x86_64-pc-windows-msvc` with a pragmatic mix of pure-Rust crate
 1. **Phase 0 — Window & GPU Shell *(Implemented)*:** `winit` + `wgpu` + `egui` non-occluding layout, reactive ~0% idle loop, native OS fonts, dark theme, file open & drag-and-drop, headless offscreen `wgpu` visual test harness.
 2. **Phase 1 — Core Viewer, Modern Formats & Animation *(Implemented)*:** `ImageSource` (`FolderSource`), async prefetch cache, JXL / animated WebP / APNG / GIF / core formats / SVG (`resvg 0.50`) / PCX / WIC fallback, MaxView input bindings, Catmull-Rom & nearest-neighbor GPU resampling, animation playback bar.
 3. **Phase 2 — First-Class Archives & Comics *(Implemented)*:** `ZipSource` (`zip 9` with contiguous Central Directory scanning + `chardetng`/`encoding_rs` legacy filename decoding), `SevenZSource` (`sevenz-rust2 0.26`), `RarSource` (`unrar 0.5` with persistent streaming solid-archive worker), full-width digit `natural_sort`, two-tier 128 MiB RAM + 2 GiB temp-disk spill cache (`SolidSpillStore`), non-blocking background archive/folder opening, CJK fallback UI fonts, virtualized collapsible `Files` drawer tree, and encrypted archive password modal.
-4. **Phase 3 — Undoable Delete, Inspection & File Workflow:** Immediate Recycle Bin delete + Shell `Ctrl+Z` restore & re-select, Magnifier glass, Navigator minimap, EXIF + Histogram drawer, Clipboard, Rename (`F2`), Favorite-folder Move/Copy, External Editor (`E`) + auto-reload, in-app sort modes & Explorer sort-order matching.
+4. **Phase 3 — Clipboard, Drag-Out, Undoable Delete & Workflow:**
+   - **3A *(Implemented)*:** Filter-ready `export_active_rgba` copy (`Ctrl+C` + toolbar Copy icon) writing dual lossless `"PNG"` + 24-bit `CF_DIB` (alpha-over-white) to the Windows clipboard; `Ctrl+V` paste supporting clipboard images via `MemorySource` and `CF_HDROP` file paths; copy-only native OLE `DoDragDrop` (`IShellItem::BindToHandler(BHID_DataObject)`, `DROPEFFECT_COPY`) via `Alt+Drag` or the toolbar Drag-Out icon, with staged temp-dir cleanup on exit.
+   - **3B–3C *(Planned)*:** Immediate Recycle Bin delete + Shell `Ctrl+Z` restore & re-select, Magnifier glass, Navigator minimap, EXIF + Histogram drawer, Rename (`F2`), Favorite-folder Move/Copy, External Editor (`E`) + auto-reload, in-app sort modes & Explorer sort-order matching.
 5. **Phase 4 — GPU Filters, Quick Editing & Lossless JPEG:** Real-time GPU filters (Negative, Monochrome, Sepia, Blur, Sharpen, Brightness/Contrast/Gamma/Saturation/Levels), Crop, Resize, Lossless JPEG rotate/flip/crop, Save As modern formats, Edit Undo/Redo.
 6. **Phase 5 — Windows Extras & Extended Parity:** Per-user Windows file associations (`HKCU\Software\Classes` + `RegisteredApplications`) with embedded per-format `.ico` resources, Wallpaper, Printing, Color Management (`moxcms`), Slideshow (GPU transitions + audio), Draw Board annotations, Touch/Trackpad gestures, Preferences & Keybinding editor.
 

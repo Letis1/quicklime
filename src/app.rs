@@ -12,14 +12,15 @@ use winit::window::{Fullscreen, Window, WindowId};
 
 use crate::cache::{CacheKey, DEFAULT_CACHE_BUDGET_BYTES, DecodeError, ImageCache, SourceId};
 use crate::codec::{DecodedFrame, DecodedImage, LoopCount};
+use crate::platform::{self, ClipboardContent, DragOutOutcome};
 use crate::render::{
     FrameRenderer, MAX_ZOOM, MIN_ZOOM, ViewportRect, ViewportTransform, ZoomMode, clamp_pan,
     compute_effective_zoom, zoom_around_cursor,
 };
 use crate::source::archive::{self, ArchiveOpenError};
 use crate::source::{
-    FolderSource, ImageSource, SUPPORTED_ARCHIVE_EXTENSIONS, SUPPORTED_IMAGE_EXTENSIONS,
-    SourceError, is_archive_path,
+    FolderSource, ImageSource, MemorySource, SUPPORTED_ARCHIVE_EXTENSIONS,
+    SUPPORTED_IMAGE_EXTENSIONS, SourceError, is_archive_path,
 };
 use crate::ui::{self, PasswordPromptState, UiAction, UiState};
 
@@ -33,6 +34,7 @@ pub enum AppEvent {
     DecodeReady,
     SourceOpened,
     OpenFileDialog,
+    StartDragOut,
 }
 
 struct OpenOutcome {
@@ -264,6 +266,8 @@ pub struct QuicklimeApp {
     open_generation: u64,
     open_results: Arc<Mutex<Vec<OpenOutcome>>>,
     active_archive_path: Option<PathBuf>,
+    drag_temp_dir: Option<PathBuf>,
+    drag_temp_seq: u64,
     archive_passwords: HashMap<PathBuf, String>,
     active_index: usize,
     active_image: Option<Arc<DecodedImage>>,
@@ -302,6 +306,8 @@ impl QuicklimeApp {
             open_generation: 0,
             open_results: Arc::new(Mutex::new(Vec::new())),
             active_archive_path: None,
+            drag_temp_dir: None,
+            drag_temp_seq: 0,
             archive_passwords: HashMap::new(),
             active_index: 0,
             active_image: None,
@@ -939,6 +945,209 @@ impl QuicklimeApp {
         let _ = self.proxy.send_event(AppEvent::OpenFileDialog);
     }
 
+    fn request_drag_out(&self) {
+        let _ = self.proxy.send_event(AppEvent::StartDragOut);
+    }
+
+    /// Exports the currently displayed frame as tightly packed RGBA8 pixels.
+    fn export_active_rgba(&self) -> Option<(u32, u32, Vec<u8>)> {
+        let img = self.active_image.as_ref()?;
+        let frame = img
+            .frames
+            .get(self.anim.frame_index)
+            .or_else(|| img.frames.first())?;
+        Some((frame.width, frame.height, frame.rgba.clone()))
+    }
+
+    fn copy_active_image_to_clipboard(&mut self) {
+        let Some((width, height, rgba)) = self.export_active_rgba() else {
+            self.ui_state
+                .show_toast("No image loaded to copy", Duration::from_secs(2));
+            self.request_redraw();
+            return;
+        };
+        match platform::copy_rgba_to_clipboard(width, height, &rgba) {
+            Ok(()) => self.ui_state.show_toast(
+                format!("Copied {width}×{height} to clipboard"),
+                Duration::from_secs(2),
+            ),
+            Err(err) => self
+                .ui_state
+                .show_toast(format!("Copy failed: {err}"), Duration::from_secs(3)),
+        }
+        self.request_redraw();
+    }
+
+    fn paste_from_clipboard(&mut self) {
+        match platform::read_from_clipboard() {
+            Ok(Some(ClipboardContent::Files(paths))) => {
+                if let Some(path) = paths.into_iter().find(|p| p.exists()) {
+                    self.open_path(path);
+                } else {
+                    self.ui_state.show_toast(
+                        "Clipboard file path no longer exists",
+                        Duration::from_secs(3),
+                    );
+                    self.request_redraw();
+                }
+            }
+            Ok(Some(ClipboardContent::Png(bytes))) => {
+                let source: Arc<dyn ImageSource> = Arc::new(MemorySource::from_encoded(
+                    "Clipboard",
+                    "clipboard.png",
+                    Some("png".to_string()),
+                    bytes,
+                ));
+                self.open_generation += 1;
+                self.ui_state.opening_label = None;
+                self.apply_opened_source(
+                    source,
+                    "Clipboard".to_owned(),
+                    None,
+                    None,
+                    0,
+                    "Clipboard image is empty.",
+                );
+                self.ui_state
+                    .show_toast("Pasted image from clipboard", Duration::from_secs(2));
+            }
+            Ok(Some(ClipboardContent::Rgba {
+                width,
+                height,
+                rgba,
+            })) => {
+                match MemorySource::from_rgba("Clipboard", "clipboard.png", width, height, &rgba) {
+                    Ok(mem) => {
+                        let source: Arc<dyn ImageSource> = Arc::new(mem);
+                        self.open_generation += 1;
+                        self.ui_state.opening_label = None;
+                        self.apply_opened_source(
+                            source,
+                            "Clipboard".to_owned(),
+                            None,
+                            None,
+                            0,
+                            "Clipboard image is empty.",
+                        );
+                        self.ui_state.show_toast(
+                            format!("Pasted {width}×{height} from clipboard"),
+                            Duration::from_secs(2),
+                        );
+                    }
+                    Err(err) => {
+                        self.ui_state
+                            .show_toast(format!("Paste failed: {err}"), Duration::from_secs(3));
+                        self.request_redraw();
+                    }
+                }
+            }
+            Ok(None) => {
+                self.ui_state.show_toast(
+                    "Clipboard has no supported image or file",
+                    Duration::from_secs(2),
+                );
+                self.request_redraw();
+            }
+            Err(err) => {
+                self.ui_state
+                    .show_toast(format!("Paste failed: {err}"), Duration::from_secs(3));
+                self.request_redraw();
+            }
+        }
+    }
+
+    fn ensure_drag_temp_dir(&mut self) -> Result<PathBuf, String> {
+        if let Some(dir) = &self.drag_temp_dir
+            && dir.is_dir()
+        {
+            return Ok(dir.clone());
+        }
+        let dir = std::env::temp_dir().join(format!("quicklime_drag_{}", std::process::id()));
+        std::fs::create_dir_all(&dir)
+            .map_err(|err| format!("failed to create drag temp directory: {err}"))?;
+        self.drag_temp_dir = Some(dir.clone());
+        Ok(dir)
+    }
+
+    fn allocate_drag_stage_path(&mut self, filename: &str) -> Result<PathBuf, String> {
+        let root = self.ensure_drag_temp_dir()?;
+        self.drag_temp_seq += 1;
+        let sub = root.join(self.drag_temp_seq.to_string());
+        std::fs::create_dir_all(&sub)
+            .map_err(|err| format!("failed to create drag stage subdirectory: {err}"))?;
+        Ok(sub.join(filename))
+    }
+
+    fn prepare_drag_out_file(&mut self) -> Result<PathBuf, String> {
+        if let Some(source) = &self.source {
+            if let Some(path) = source.entry_path(self.active_index)
+                && path.is_file()
+            {
+                return Ok(path);
+            }
+
+            let raw_name = source
+                .entry_meta(self.active_index)
+                .map(|m| m.display_name)
+                .unwrap_or_else(|| "quicklime_image.png".to_string());
+            let filename = platform::sanitize_drag_filename(&raw_name, "quicklime_image.png");
+            if let Ok(bytes) = source.read_bytes(self.active_index) {
+                let staged = self.allocate_drag_stage_path(&filename)?;
+                std::fs::write(&staged, bytes)
+                    .map_err(|err| format!("failed to stage drag-out file: {err}"))?;
+                return Ok(staged);
+            }
+        }
+
+        let (width, height, rgba) = self
+            .export_active_rgba()
+            .ok_or_else(|| "no decoded image available to drag out".to_string())?;
+        let png_bytes = platform::encode_rgba_to_png(width, height, &rgba)?;
+        let staged = self.allocate_drag_stage_path("quicklime_image.png")?;
+        std::fs::write(&staged, png_bytes)
+            .map_err(|err| format!("failed to stage drag-out PNG: {err}"))?;
+        Ok(staged)
+    }
+
+    fn run_drag_out(&mut self) {
+        match self
+            .prepare_drag_out_file()
+            .and_then(|path| platform::start_file_drag_out(&path))
+        {
+            Ok(DragOutOutcome::Copied) => {
+                self.ui_state
+                    .show_toast("Dropped image copy", Duration::from_secs(2));
+            }
+            Ok(DragOutOutcome::Cancelled) => {}
+            Err(err) => {
+                self.ui_state
+                    .show_toast(format!("Drag out failed: {err}"), Duration::from_secs(3));
+            }
+        }
+
+        // OLE DoDragDrop swallows WM_LBUTTONUP inside its modal loop; release egui drag capture.
+        if let Some(egui_state) = &mut self.egui_state {
+            let pos = self
+                .last_cursor_pos
+                .and_then(|[x, y]| {
+                    self.window.as_ref().map(|w| {
+                        let scale = w.scale_factor() as f32;
+                        egui::pos2(x / scale, y / scale)
+                    })
+                })
+                .unwrap_or(egui::Pos2::ZERO);
+            let input = egui_state.egui_input_mut();
+            input.events.push(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            });
+            input.events.push(egui::Event::PointerGone);
+        }
+        self.request_redraw();
+    }
+
     fn open_file_dialog(&mut self) {
         let all_supported: Vec<&str> = SUPPORTED_IMAGE_EXTENSIONS
             .iter()
@@ -970,6 +1179,8 @@ impl QuicklimeApp {
                 UiAction::ZoomOut => self.zoom_by(1.0 / ZOOM_STEP_FACTOR, None),
                 UiAction::ZoomFit => self.set_zoom_mode(ZoomMode::FitToWindow),
                 UiAction::ZoomActual => self.set_zoom_mode(ZoomMode::ActualSize),
+                UiAction::CopyImage => self.copy_active_image_to_clipboard(),
+                UiAction::StartDragOut => self.request_drag_out(),
                 UiAction::ToggleFullscreen => self.toggle_fullscreen(),
                 UiAction::ToggleFilesSidebar => {
                     self.ui_state.files_sidebar_open = !self.ui_state.files_sidebar_open;
@@ -1070,6 +1281,14 @@ impl QuicklimeApp {
             KeyCode::KeyI if !self.modifiers.control_key() && !self.ui_state.fullscreen => {
                 self.ui_state.info_panel_open = !self.ui_state.info_panel_open;
                 self.request_redraw();
+                true
+            }
+            KeyCode::KeyC if self.modifiers.control_key() && !self.modifiers.alt_key() => {
+                self.copy_active_image_to_clipboard();
+                true
+            }
+            KeyCode::KeyV if self.modifiers.control_key() && !self.modifiers.alt_key() => {
+                self.paste_from_clipboard();
                 true
             }
             KeyCode::KeyO if self.modifiers.control_key() => {
@@ -1201,6 +1420,14 @@ impl QuicklimeApp {
     }
 }
 
+impl Drop for QuicklimeApp {
+    fn drop(&mut self) {
+        if let Some(dir) = self.drag_temp_dir.take() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}
+
 impl ApplicationHandler<AppEvent> for QuicklimeApp {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.window.is_some() {
@@ -1249,6 +1476,7 @@ impl ApplicationHandler<AppEvent> for QuicklimeApp {
             AppEvent::DecodeReady => self.handle_decode_ready(),
             AppEvent::SourceOpened => self.handle_source_opened(),
             AppEvent::OpenFileDialog => self.open_file_dialog(),
+            AppEvent::StartDragOut => self.run_drag_out(),
         }
     }
 

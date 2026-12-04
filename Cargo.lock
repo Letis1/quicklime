@@ -2612,6 +2612,7 @@ dependencies = [
  "unrar",
  "wgpu",
  "windows",
+ "windows-core",
  "winit",
  "zip",
 ]

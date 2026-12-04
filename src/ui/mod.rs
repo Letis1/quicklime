@@ -9,7 +9,7 @@ use egui::{
     Color32, CornerRadius, FontData, FontDefinitions, FontFamily, Frame, Margin, Stroke, Vec2,
 };
 
-use self::icons::{Icon, draw_icon, icon_button};
+use self::icons::{Icon, drag_icon_button, draw_icon, icon_button};
 use crate::render::ZoomMode;
 use crate::source::EntrySummary;
 
@@ -24,6 +24,8 @@ pub enum UiAction {
     ZoomOut,
     ZoomFit,
     ZoomActual,
+    CopyImage,
+    StartDragOut,
     ToggleFullscreen,
     ToggleFilesSidebar,
     ToggleInfoPanel,
@@ -497,6 +499,32 @@ pub fn build_ui(ui: &mut egui::Ui, state: &mut UiState) -> UiFrameOutput {
                         actions.push(UiAction::ZoomIn);
                     }
 
+                    ui.separator();
+
+                    if icon_button(
+                        ui,
+                        Icon::Copy,
+                        tool_btn_size,
+                        false,
+                        has_image,
+                        "Copy image to clipboard (Ctrl+C)",
+                    )
+                    .clicked()
+                    {
+                        actions.push(UiAction::CopyImage);
+                    }
+                    if drag_icon_button(
+                        ui,
+                        Icon::DragOut,
+                        tool_btn_size,
+                        has_image,
+                        "Drag file out to another app (or Alt+Drag image)",
+                    )
+                    .drag_started_by(egui::PointerButton::Primary)
+                    {
+                        actions.push(UiAction::StartDragOut);
+                    }
+
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
                         if icon_button(
@@ -695,7 +723,13 @@ pub fn build_ui(ui: &mut egui::Ui, state: &mut UiState) -> UiFrameOutput {
                 if response.double_clicked() {
                     canvas_double_clicked = true;
                 }
-                if response.dragged_by(egui::PointerButton::Primary) {
+                let alt_down = ui.input(|i| i.modifiers.alt);
+                if state.image_dimensions.is_some()
+                    && alt_down
+                    && response.drag_started_by(egui::PointerButton::Primary)
+                {
+                    actions.push(UiAction::StartDragOut);
+                } else if response.dragged_by(egui::PointerButton::Primary) && !alt_down {
                     canvas_drag_delta = response.drag_delta();
                 }
             }
