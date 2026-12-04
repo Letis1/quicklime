@@ -13,7 +13,10 @@ var<uniform> uniforms: ViewportUniforms;
 var image_texture: texture_2d<f32>;
 
 @group(0) @binding(2)
-var image_sampler: sampler;
+var linear_sampler: sampler;
+
+@group(0) @binding(3)
+var nearest_sampler: sampler;
 
 struct VertexOutput {
     @builtin(position) position: vec4<f32>,
@@ -39,6 +42,37 @@ fn checkerboard(pixel_pos: vec2<f32>) -> vec3<f32> {
     return select(vec3<f32>(0.013, 0.014, 0.018), vec3<f32>(0.020, 0.021, 0.027), even);
 }
 
+fn cubic_weight(x: f32) -> vec4<f32> {
+    let x2 = x * x;
+    let x3 = x2 * x;
+    let w0 = -0.5 * x3 + x2 - 0.5 * x;
+    let w1 = 1.5 * x3 - 2.5 * x2 + 1.0;
+    let w2 = -1.5 * x3 + 2.0 * x2 + 0.5 * x;
+    let w3 = 0.5 * x3 - 0.5 * x2;
+    return vec4<f32>(w0, w1, w2, w3);
+}
+
+fn sample_catmull_rom(uv: vec2<f32>, tex_size: vec2<f32>) -> vec4<f32> {
+    let coord = uv * tex_size - 0.5;
+    let base = floor(coord);
+    let f = coord - base;
+    let wx = cubic_weight(f.x);
+    let wy = cubic_weight(f.y);
+    let max_coord = vec2<i32>(tex_size) - vec2<i32>(1, 1);
+
+    var accum = vec4<f32>(0.0);
+    for (var j: i32 = -1; j <= 2; j = j + 1) {
+        let wy_j = wy[j + 1];
+        let sy = clamp(i32(base.y) + j, 0, max_coord.y);
+        for (var i: i32 = -1; i <= 2; i = i + 1) {
+            let sx = clamp(i32(base.x) + i, 0, max_coord.x);
+            let texel = textureLoad(image_texture, vec2<i32>(sx, sy), 0);
+            accum = accum + texel * (wx[i + 1] * wy_j);
+        }
+    }
+    return clamp(accum, vec4<f32>(0.0), vec4<f32>(1.0));
+}
+
 @fragment
 fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     // Linear RGB for #16171a on an sRGB render target.
@@ -58,7 +92,15 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         return vec4<f32>(backdrop, 1.0);
     }
 
-    let sample = textureSample(image_texture, image_sampler, img_uv);
+    var sample: vec4<f32>;
+    if uniforms.zoom >= 2.0 {
+        sample = textureSampleLevel(image_texture, nearest_sampler, img_uv, 0.0);
+    } else if uniforms.zoom < 1.0 {
+        sample = sample_catmull_rom(img_uv, uniforms.image_size);
+    } else {
+        sample = textureSampleLevel(image_texture, linear_sampler, img_uv, 0.0);
+    }
+
     let bg = checkerboard(pixel_pos);
     let rgb = mix(bg, sample.rgb, sample.a);
     return vec4<f32>(rgb, 1.0);

@@ -477,4 +477,53 @@ mod tests {
             "unexpected center viewport pixel: {center_px:?}"
         );
     }
+
+    #[test]
+    fn headless_render_phase1_active_viewer() {
+        let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="320" height="240">
+            <rect width="320" height="240" rx="24" fill="rgb(32, 48, 72)"/>
+            <circle cx="160" cy="120" r="76" fill="rgb(95, 200, 140)"/>
+        </svg>"#;
+        let decoded = crate::codec::decode_bytes(svg, Some("svg")).expect("SVG decode failed");
+        let frame = &decoded.frames[0];
+
+        let state = UiState {
+            active_path: Some(PathBuf::from(r"C:\Pictures\demo_vector.svg")),
+            display_name: Some("demo_vector.svg".to_owned()),
+            entry_index: 4,
+            entry_count: 18,
+            image_dimensions: Some((frame.width, frame.height)),
+            file_size: Some(42_500),
+            format_name: Some(decoded.format_name),
+            drawer_open: true,
+            zoom_mode: crate::render::ZoomMode::FitToWindow,
+            zoom_percent: 100.0,
+            anim_frame_index: 2,
+            anim_frame_count: 12,
+            anim_playing: true,
+            ..Default::default()
+        };
+
+        let width = 1280;
+        let height = 800;
+        let (rgba, rect) = render_offscreen_frame(
+            width,
+            height,
+            &state,
+            Some((frame.width, frame.height, &frame.rgba)),
+            ViewportTransform::default(),
+        );
+        maybe_dump_png("phase1_viewer", width, height, &rgba);
+
+        let cx = rect.x + rect.width / 2;
+        let cy = rect.y + rect.height / 2;
+        let idx = ((cy * width + cx) * 4) as usize;
+        let center_px = &rgba[idx..idx + 4];
+        assert!(
+            (i16::from(center_px[0]) - 95).abs() <= 3
+                && (i16::from(center_px[1]) - 200).abs() <= 3
+                && (i16::from(center_px[2]) - 140).abs() <= 3,
+            "unexpected decoded SVG center pixel: {center_px:?}"
+        );
+    }
 }

@@ -4,16 +4,29 @@ use std::time::{Duration, Instant};
 
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
-use winit::event::{ElementState, KeyEvent, WindowEvent};
-use winit::event_loop::{ActiveEventLoop, ControlFlow};
+use winit::event::{ElementState, KeyEvent, MouseScrollDelta, WindowEvent};
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoopProxy};
 use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
 use winit::window::{Fullscreen, Window, WindowId};
 
-use crate::render::{FrameRenderer, ViewportTransform};
+use crate::cache::{CacheKey, DEFAULT_CACHE_BUDGET_BYTES, ImageCache, SourceId};
+use crate::codec::{DecodedImage, LoopCount};
+use crate::render::{
+    FrameRenderer, MAX_ZOOM, MIN_ZOOM, ViewportRect, ViewportTransform, ZoomMode, clamp_pan,
+    compute_effective_zoom, zoom_around_cursor,
+};
+use crate::source::{FolderSource, ImageSource, SUPPORTED_IMAGE_EXTENSIONS};
 use crate::ui::{self, UiAction, UiState};
 
 const INITIAL_WINDOW_SIZE: (f64, f64) = (1280.0, 800.0);
 const MIN_WINDOW_SIZE: (f64, f64) = (480.0, 320.0);
+const ZOOM_STEP_FACTOR: f32 = 1.18;
+
+/// Custom user events routed through the `winit` event loop.
+#[derive(Debug, Clone, Copy)]
+pub enum AppEvent {
+    DecodeReady,
+}
 
 struct GpuState {
     surface: wgpu::Surface<'static>,
@@ -91,36 +104,63 @@ impl GpuState {
     }
 }
 
-/// Top-level `winit` application controller owning the window, GPU state, and UI state.
+/// Top-level `winit` application controller owning the window, GPU state, cache, and UI state.
 pub struct QuicklimeApp {
+    initial_path: Option<PathBuf>,
     window: Option<Arc<Window>>,
     gpu: Option<GpuState>,
     egui_ctx: egui::Context,
     egui_state: Option<egui_winit::State>,
     ui_state: UiState,
+    cache: ImageCache,
+    source: Option<Arc<dyn ImageSource>>,
+    source_id: SourceId,
+    active_index: usize,
+    active_image: Option<Arc<DecodedImage>>,
+    anim_frame_index: usize,
+    anim_playing: bool,
+    anim_loops_done: u32,
+    next_anim_frame_at: Option<Instant>,
+    zoom_mode: ZoomMode,
+    pan_offset: [f32; 2],
     transform: ViewportTransform,
+    last_viewport_rect: ViewportRect,
+    last_cursor_pos: Option<[f32; 2]>,
     modifiers: ModifiersState,
     next_repaint_at: Option<Instant>,
 }
 
 impl QuicklimeApp {
-    /// Creates the application state, optionally pre-selecting an initial path from CLI arguments.
-    pub fn new(initial_path: Option<PathBuf>) -> Self {
+    /// Creates the application state, optionally pre-loading `initial_path` once the window resumes.
+    pub fn new(initial_path: Option<PathBuf>, proxy: EventLoopProxy<AppEvent>) -> Self {
         let egui_ctx = egui::Context::default();
         ui::apply_theme(&egui_ctx);
 
-        let mut ui_state = UiState::default();
-        if let Some(path) = initial_path {
-            ui_state.active_path = Some(path);
-        }
+        let cache = ImageCache::new(DEFAULT_CACHE_BUDGET_BYTES, move || {
+            let _ = proxy.send_event(AppEvent::DecodeReady);
+        });
 
         Self {
+            initial_path,
             window: None,
             gpu: None,
             egui_ctx,
             egui_state: None,
-            ui_state,
+            ui_state: UiState::default(),
+            cache,
+            source: None,
+            source_id: SourceId(0),
+            active_index: 0,
+            active_image: None,
+            anim_frame_index: 0,
+            anim_playing: false,
+            anim_loops_done: 0,
+            next_anim_frame_at: None,
+            zoom_mode: ZoomMode::FitToWindow,
+            pan_offset: [0.0, 0.0],
             transform: ViewportTransform::default(),
+            last_viewport_rect: ViewportRect::default(),
+            last_cursor_pos: None,
             modifiers: ModifiersState::empty(),
             next_repaint_at: None,
         }
@@ -136,28 +176,335 @@ impl QuicklimeApp {
         let Some(window) = &self.window else {
             return;
         };
-        let title = match self
-            .ui_state
-            .active_path
-            .as_deref()
-            .and_then(|p| p.file_name())
-        {
-            Some(name) => format!("{} — Quicklime", name.to_string_lossy()),
+        let title = match self.ui_state.display_name.as_deref().or_else(|| {
+            self.ui_state
+                .active_path
+                .as_deref()
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str())
+        }) {
+            Some(name) if self.ui_state.entry_count > 0 => format!(
+                "{name} ({}/{}) — Quicklime",
+                self.ui_state.entry_index + 1,
+                self.ui_state.entry_count
+            ),
+            Some(name) => format!("{name} — Quicklime"),
             None => "Quicklime".to_owned(),
         };
         window.set_title(&title);
     }
 
-    fn set_active_path(&mut self, path: PathBuf) {
-        let display_name = path
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| path.display().to_string());
-        self.ui_state.active_path = Some(path);
-        self.ui_state
-            .show_toast(format!("Selected {display_name}"), Duration::from_secs(2));
+    fn open_path(&mut self, path: PathBuf) {
+        match FolderSource::open(&path) {
+            Ok((folder, start_index)) => {
+                let source: Arc<dyn ImageSource> = Arc::new(folder);
+                self.source_id = SourceId(self.source_id.0 + 1);
+                self.source = Some(source);
+
+                if self.source.as_ref().is_some_and(|s| s.is_empty()) {
+                    self.active_image = None;
+                    self.ui_state.active_path = Some(path);
+                    self.ui_state.display_name = None;
+                    self.ui_state.entry_index = 0;
+                    self.ui_state.entry_count = 0;
+                    self.ui_state.image_dimensions = None;
+                    self.ui_state.file_size = None;
+                    self.ui_state.format_name = None;
+                    self.ui_state.anim_frame_count = 0;
+                    self.ui_state.loading = false;
+                    self.ui_state.error_message =
+                        Some("No supported images found in folder.".to_owned());
+                    if let Some(gpu) = &mut self.gpu {
+                        gpu.frame_renderer.viewport_mut().clear_image();
+                    }
+                    self.update_window_title();
+                    self.request_redraw();
+                } else {
+                    self.select_entry(start_index);
+                }
+            }
+            Err(err) => {
+                self.ui_state.error_message = Some(err.clone());
+                self.ui_state.show_toast(err, Duration::from_secs(3));
+                self.request_redraw();
+            }
+        }
+    }
+
+    fn select_entry(&mut self, index: usize) {
+        let Some(source) = self.source.clone() else {
+            return;
+        };
+        if source.is_empty() {
+            return;
+        }
+        let index = index.min(source.len() - 1);
+        self.active_index = index;
+        self.active_image = None;
+        self.anim_frame_index = 0;
+        self.anim_playing = false;
+        self.anim_loops_done = 0;
+        self.next_anim_frame_at = None;
+        self.zoom_mode = ZoomMode::FitToWindow;
+        self.pan_offset = [0.0, 0.0];
+
+        if let Some(meta) = source.entry_meta(index) {
+            self.ui_state.active_path = source.entry_path(index);
+            self.ui_state.display_name = Some(meta.display_name);
+            self.ui_state.file_size = meta.byte_size;
+        } else {
+            self.ui_state.active_path = None;
+            self.ui_state.display_name = None;
+            self.ui_state.file_size = None;
+        }
+        self.ui_state.entry_index = index;
+        self.ui_state.entry_count = source.len();
+        self.ui_state.image_dimensions = None;
+        self.ui_state.format_name = None;
+        self.ui_state.error_message = None;
+        self.ui_state.anim_frame_index = 0;
+        self.ui_state.anim_frame_count = 0;
+        self.ui_state.anim_playing = false;
+
+        let key = CacheKey {
+            source_id: self.source_id,
+            index,
+        };
+        if let Some(cached) = self.cache.get(key) {
+            self.activate_decoded_image(cached);
+        } else {
+            self.ui_state.loading = true;
+            if let Some(gpu) = &mut self.gpu {
+                gpu.frame_renderer.viewport_mut().clear_image();
+            }
+        }
+
+        self.cache
+            .request_and_prefetch(&source, self.source_id, index);
         self.update_window_title();
         self.request_redraw();
+    }
+
+    fn activate_decoded_image(&mut self, img: Arc<DecodedImage>) {
+        let Some(frame) = img.frames.first() else {
+            return;
+        };
+        if let Some(gpu) = &mut self.gpu {
+            gpu.frame_renderer.viewport_mut().set_image(
+                &gpu.device,
+                &gpu.queue,
+                frame.width,
+                frame.height,
+                &frame.rgba,
+            );
+        }
+
+        let is_anim = img.is_animated();
+        self.anim_frame_index = 0;
+        self.anim_loops_done = 0;
+        self.anim_playing = is_anim;
+        self.next_anim_frame_at = if is_anim {
+            Some(Instant::now() + frame.delay)
+        } else {
+            None
+        };
+
+        self.ui_state.loading = false;
+        self.ui_state.error_message = None;
+        self.ui_state.image_dimensions = Some((frame.width, frame.height));
+        self.ui_state.format_name = Some(img.format_name);
+        self.ui_state.anim_frame_index = 0;
+        self.ui_state.anim_frame_count = img.frames.len();
+        self.ui_state.anim_playing = is_anim;
+
+        self.active_image = Some(img);
+        self.sync_camera_transform();
+    }
+
+    fn sync_camera_transform(&mut self) {
+        let Some(img) = &self.active_image else {
+            self.transform = ViewportTransform::default();
+            self.ui_state.zoom_mode = self.zoom_mode;
+            self.ui_state.zoom_percent = 100.0;
+            return;
+        };
+
+        let (iw, ih) = img.dimensions();
+        let vp = [
+            self.last_viewport_rect.width,
+            self.last_viewport_rect.height,
+        ];
+        let zoom = compute_effective_zoom(self.zoom_mode, [iw, ih], vp);
+        self.pan_offset = clamp_pan(self.pan_offset, [iw, ih], vp, zoom);
+        self.transform = ViewportTransform {
+            zoom,
+            pan_offset: self.pan_offset,
+        };
+        self.ui_state.zoom_mode = self.zoom_mode;
+        self.ui_state.zoom_percent = zoom * 100.0;
+    }
+
+    fn step_entry(&mut self, delta: isize) {
+        let Some(source) = &self.source else {
+            return;
+        };
+        let len = source.len();
+        if len <= 1 {
+            return;
+        }
+        let next = (self.active_index as isize + delta).rem_euclid(len as isize) as usize;
+        self.select_entry(next);
+    }
+
+    fn set_zoom_mode(&mut self, mode: ZoomMode) {
+        self.zoom_mode = mode;
+        if mode == ZoomMode::FitToWindow {
+            self.pan_offset = [0.0, 0.0];
+        }
+        self.sync_camera_transform();
+        self.request_redraw();
+    }
+
+    fn zoom_by(&mut self, factor: f32, cursor_in_window: Option<[f32; 2]>) {
+        let Some(img) = &self.active_image else {
+            return;
+        };
+        let (iw, ih) = img.dimensions();
+        let vp = [
+            self.last_viewport_rect.width,
+            self.last_viewport_rect.height,
+        ];
+        let old_zoom = compute_effective_zoom(self.zoom_mode, [iw, ih], vp);
+        let new_zoom = (old_zoom * factor).clamp(MIN_ZOOM, MAX_ZOOM);
+
+        if let Some([wx, wy]) = cursor_in_window {
+            let local = [
+                wx - self.last_viewport_rect.x as f32,
+                wy - self.last_viewport_rect.y as f32,
+            ];
+            self.pan_offset = zoom_around_cursor(old_zoom, new_zoom, self.pan_offset, local, vp);
+        }
+
+        self.zoom_mode = ZoomMode::Manual(new_zoom);
+        self.sync_camera_transform();
+        self.request_redraw();
+    }
+
+    fn toggle_anim_play(&mut self) {
+        let Some(img) = &self.active_image else {
+            return;
+        };
+        if !img.is_animated() {
+            return;
+        }
+        self.anim_playing = !self.anim_playing;
+        self.ui_state.anim_playing = self.anim_playing;
+        self.next_anim_frame_at = if self.anim_playing {
+            let delay = img.frames[self.anim_frame_index].delay;
+            Some(Instant::now() + delay)
+        } else {
+            None
+        };
+        self.request_redraw();
+    }
+
+    fn step_anim_frame(&mut self, delta: isize) {
+        let Some(img) = self.active_image.clone() else {
+            return;
+        };
+        let count = img.frames.len();
+        if count <= 1 {
+            return;
+        }
+        self.anim_playing = false;
+        self.ui_state.anim_playing = false;
+        self.next_anim_frame_at = None;
+        self.anim_frame_index =
+            (self.anim_frame_index as isize + delta).rem_euclid(count as isize) as usize;
+        self.upload_current_anim_frame(&img);
+        self.request_redraw();
+    }
+
+    fn upload_current_anim_frame(&mut self, img: &DecodedImage) {
+        let Some(frame) = img.frames.get(self.anim_frame_index) else {
+            return;
+        };
+        if let Some(gpu) = &mut self.gpu {
+            gpu.frame_renderer.viewport_mut().update_image_pixels(
+                &gpu.device,
+                &gpu.queue,
+                frame.width,
+                frame.height,
+                &frame.rgba,
+            );
+        }
+        self.ui_state.anim_frame_index = self.anim_frame_index;
+    }
+
+    fn advance_animation_if_due(&mut self, now: Instant) -> Option<Duration> {
+        if !self.anim_playing {
+            return None;
+        }
+        let img = self.active_image.clone()?;
+        if img.frames.len() <= 1 {
+            return None;
+        }
+
+        if let Some(deadline) = self.next_anim_frame_at {
+            if now >= deadline {
+                let next_idx = self.anim_frame_index + 1;
+                if next_idx >= img.frames.len() {
+                    self.anim_loops_done += 1;
+                    if let LoopCount::Finite(max_loops) = img.loop_count
+                        && self.anim_loops_done >= max_loops
+                    {
+                        self.anim_playing = false;
+                        self.ui_state.anim_playing = false;
+                        self.next_anim_frame_at = None;
+                        return None;
+                    }
+                    self.anim_frame_index = 0;
+                } else {
+                    self.anim_frame_index = next_idx;
+                }
+
+                self.upload_current_anim_frame(&img);
+                let delay = img.frames[self.anim_frame_index].delay;
+                self.next_anim_frame_at = Some(now + delay);
+                return Some(delay);
+            }
+            return Some(deadline.saturating_duration_since(now));
+        }
+
+        None
+    }
+
+    fn handle_decode_ready(&mut self) {
+        let results = self.cache.poll_results();
+        let active_key = CacheKey {
+            source_id: self.source_id,
+            index: self.active_index,
+        };
+
+        for res in results {
+            if res.cancelled || res.key != active_key {
+                continue;
+            }
+            match res.result {
+                Ok(img) => {
+                    self.activate_decoded_image(img);
+                    self.request_redraw();
+                }
+                Err(err) => {
+                    self.ui_state.loading = false;
+                    self.ui_state.error_message = Some(err);
+                    if let Some(gpu) = &mut self.gpu {
+                        gpu.frame_renderer.viewport_mut().clear_image();
+                    }
+                    self.request_redraw();
+                }
+            }
+        }
     }
 
     fn toggle_fullscreen(&mut self) {
@@ -175,10 +522,12 @@ impl QuicklimeApp {
 
     fn open_file_dialog(&mut self) {
         let picked = rfd::FileDialog::new()
-            .set_title("Open Image or Archive")
+            .set_title("Open Image")
+            .add_filter("Supported Images", SUPPORTED_IMAGE_EXTENSIONS)
+            .add_filter("All Files", &["*"])
             .pick_file();
         if let Some(path) = picked {
-            self.set_active_path(path);
+            self.open_path(path);
         }
     }
 
@@ -186,6 +535,12 @@ impl QuicklimeApp {
         for action in actions {
             match action {
                 UiAction::OpenFileDialog => self.open_file_dialog(),
+                UiAction::PrevImage => self.step_entry(-1),
+                UiAction::NextImage => self.step_entry(1),
+                UiAction::ZoomIn => self.zoom_by(ZOOM_STEP_FACTOR, None),
+                UiAction::ZoomOut => self.zoom_by(1.0 / ZOOM_STEP_FACTOR, None),
+                UiAction::ZoomFit => self.set_zoom_mode(ZoomMode::FitToWindow),
+                UiAction::ZoomActual => self.set_zoom_mode(ZoomMode::ActualSize),
                 UiAction::ToggleFullscreen => self.toggle_fullscreen(),
                 UiAction::ToggleDrawer => {
                     self.ui_state.drawer_open = !self.ui_state.drawer_open;
@@ -195,6 +550,9 @@ impl QuicklimeApp {
                     self.ui_state.drawer_tab = tab;
                     self.request_redraw();
                 }
+                UiAction::AnimTogglePlay => self.toggle_anim_play(),
+                UiAction::AnimStepPrev => self.step_anim_frame(-1),
+                UiAction::AnimStepNext => self.step_anim_frame(1),
             }
         }
     }
@@ -208,6 +566,56 @@ impl QuicklimeApp {
         };
 
         match code {
+            KeyCode::ArrowRight | KeyCode::Space | KeyCode::PageDown => {
+                self.step_entry(1);
+                true
+            }
+            KeyCode::ArrowLeft | KeyCode::Backspace | KeyCode::PageUp => {
+                self.step_entry(-1);
+                true
+            }
+            KeyCode::Home => {
+                self.select_entry(0);
+                true
+            }
+            KeyCode::End => {
+                if let Some(source) = &self.source
+                    && !source.is_empty()
+                {
+                    self.select_entry(source.len() - 1);
+                }
+                true
+            }
+            KeyCode::Slash | KeyCode::Digit0 | KeyCode::NumpadDivide
+                if !self.modifiers.control_key() =>
+            {
+                self.set_zoom_mode(ZoomMode::FitToWindow);
+                true
+            }
+            KeyCode::Digit1 | KeyCode::NumpadMultiply if !self.modifiers.control_key() => {
+                self.set_zoom_mode(ZoomMode::ActualSize);
+                true
+            }
+            KeyCode::Equal | KeyCode::NumpadAdd => {
+                self.zoom_by(ZOOM_STEP_FACTOR, None);
+                true
+            }
+            KeyCode::Minus | KeyCode::NumpadSubtract => {
+                self.zoom_by(1.0 / ZOOM_STEP_FACTOR, None);
+                true
+            }
+            KeyCode::KeyP if !self.modifiers.control_key() => {
+                self.toggle_anim_play();
+                true
+            }
+            KeyCode::Comma => {
+                self.step_anim_frame(-1);
+                true
+            }
+            KeyCode::Period => {
+                self.step_anim_frame(1);
+                true
+            }
             KeyCode::KeyF | KeyCode::F11 if !self.modifiers.control_key() => {
                 self.toggle_fullscreen();
                 true
@@ -229,7 +637,22 @@ impl QuicklimeApp {
         }
     }
 
+    fn cursor_in_viewport(&self) -> bool {
+        let Some([x, y]) = self.last_cursor_pos else {
+            return true;
+        };
+        let r = self.last_viewport_rect;
+        x >= r.x as f32
+            && x <= (r.x + r.width) as f32
+            && y >= r.y as f32
+            && y <= (r.y + r.height) as f32
+    }
+
     fn render_frame(&mut self) {
+        let now = Instant::now();
+        let toast_remaining = self.ui_state.prune_toast(now);
+        let anim_remaining = self.advance_animation_if_due(now);
+
         let (Some(window), Some(gpu), Some(egui_state)) =
             (&self.window, &mut self.gpu, &mut self.egui_state)
         else {
@@ -239,9 +662,6 @@ impl QuicklimeApp {
         if gpu.config.width == 0 || gpu.config.height == 0 {
             return;
         }
-
-        let now = Instant::now();
-        let toast_remaining = self.ui_state.prune_toast(now);
 
         let raw_input = egui_state.take_egui_input(window);
         let mut frame_output = None;
@@ -253,6 +673,24 @@ impl QuicklimeApp {
         egui_state.handle_platform_output(window, full_output.platform_output);
 
         let pixels_per_point = full_output.pixels_per_point;
+        let viewport_rect = crate::render::frame::logical_rect_to_physical(
+            ui_output.central_rect,
+            pixels_per_point,
+            gpu.config.width,
+            gpu.config.height,
+        );
+        self.last_viewport_rect = viewport_rect;
+
+        if ui_output.canvas_drag_delta != egui::Vec2::ZERO && self.active_image.is_some() {
+            self.pan_offset[0] += ui_output.canvas_drag_delta.x * pixels_per_point;
+            self.pan_offset[1] += ui_output.canvas_drag_delta.y * pixels_per_point;
+        }
+        self.sync_camera_transform();
+
+        let (Some(window), Some(gpu)) = (&self.window, &mut self.gpu) else {
+            return;
+        };
+
         let textures_to_free = gpu.frame_renderer.apply_texture_updates(
             &gpu.device,
             &gpu.queue,
@@ -306,10 +744,13 @@ impl QuicklimeApp {
             .map(|o| o.repaint_delay)
             .unwrap_or(Duration::MAX);
 
-        let soonest_delay = match toast_remaining {
-            Some(toast_delay) => egui_delay.min(toast_delay),
-            None => egui_delay,
-        };
+        let mut soonest_delay = egui_delay;
+        if let Some(d) = toast_remaining {
+            soonest_delay = soonest_delay.min(d);
+        }
+        if let Some(d) = anim_remaining {
+            soonest_delay = soonest_delay.min(d);
+        }
 
         self.next_repaint_at = if soonest_delay.is_zero() {
             window.request_redraw();
@@ -328,7 +769,7 @@ impl QuicklimeApp {
     }
 }
 
-impl ApplicationHandler for QuicklimeApp {
+impl ApplicationHandler<AppEvent> for QuicklimeApp {
     fn resumed(&mut self, event_loop: &ActiveEventLoop) {
         if self.window.is_some() {
             return;
@@ -363,7 +804,18 @@ impl ApplicationHandler for QuicklimeApp {
         self.gpu = Some(gpu);
         self.egui_state = Some(egui_state);
         self.update_window_title();
-        self.request_redraw();
+
+        if let Some(path) = self.initial_path.take() {
+            self.open_path(path);
+        } else {
+            self.request_redraw();
+        }
+    }
+
+    fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: AppEvent) {
+        match event {
+            AppEvent::DecodeReady => self.handle_decode_ready(),
+        }
     }
 
     fn window_event(
@@ -374,6 +826,9 @@ impl ApplicationHandler for QuicklimeApp {
     ) {
         if let WindowEvent::ModifiersChanged(mods) = &event {
             self.modifiers = mods.state();
+        }
+        if let WindowEvent::CursorMoved { position, .. } = &event {
+            self.last_cursor_pos = Some([position.x as f32, position.y as f32]);
         }
 
         let mut needs_redraw = false;
@@ -400,8 +855,31 @@ impl ApplicationHandler for QuicklimeApp {
                 needs_redraw = true;
             }
             WindowEvent::DroppedFile(path) => {
-                self.set_active_path(path);
+                self.open_path(path);
                 return;
+            }
+            WindowEvent::MouseWheel { delta, .. }
+                if !consumed_by_egui && self.cursor_in_viewport() =>
+            {
+                let scroll = match delta {
+                    MouseScrollDelta::LineDelta(_, y) => y,
+                    MouseScrollDelta::PixelDelta(pos) => pos.y as f32 / 24.0,
+                };
+                if scroll.abs() > f32::EPSILON {
+                    if self.modifiers.control_key() {
+                        let factor = if scroll > 0.0 {
+                            ZOOM_STEP_FACTOR
+                        } else {
+                            1.0 / ZOOM_STEP_FACTOR
+                        };
+                        self.zoom_by(factor, self.last_cursor_pos);
+                    } else if scroll < 0.0 {
+                        self.step_entry(1);
+                    } else {
+                        self.step_entry(-1);
+                    }
+                    return;
+                }
             }
             WindowEvent::KeyboardInput { event, .. } if !consumed_by_egui => {
                 if self.handle_key_event(&event) {
@@ -421,8 +899,25 @@ impl ApplicationHandler for QuicklimeApp {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
-        match self.next_repaint_at {
-            Some(deadline) if Instant::now() >= deadline => {
+        let now = Instant::now();
+        if let Some(anim_delay) = self.advance_animation_if_due(now) {
+            self.request_redraw();
+            if anim_delay.is_zero() {
+                event_loop.set_control_flow(ControlFlow::Wait);
+                return;
+            }
+        }
+
+        let mut soonest_deadline = self.next_repaint_at;
+        if let Some(anim_at) = self.next_anim_frame_at {
+            soonest_deadline = Some(match soonest_deadline {
+                Some(d) => d.min(anim_at),
+                None => anim_at,
+            });
+        }
+
+        match soonest_deadline {
+            Some(deadline) if now >= deadline => {
                 self.next_repaint_at = None;
                 self.request_redraw();
                 event_loop.set_control_flow(ControlFlow::Wait);

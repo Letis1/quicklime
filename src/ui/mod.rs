@@ -6,6 +6,8 @@ use egui::{
     Color32, CornerRadius, FontData, FontDefinitions, FontFamily, Frame, Margin, Stroke, Vec2,
 };
 
+use crate::render::ZoomMode;
+
 /// Active section inside the collapsible right-hand inspector drawer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DrawerTab {
@@ -32,9 +34,18 @@ impl DrawerTab {
 #[derive(Debug, Clone)]
 pub enum UiAction {
     OpenFileDialog,
+    PrevImage,
+    NextImage,
+    ZoomIn,
+    ZoomOut,
+    ZoomFit,
+    ZoomActual,
     ToggleFullscreen,
     ToggleDrawer,
     SelectDrawerTab(DrawerTab),
+    AnimTogglePlay,
+    AnimStepPrev,
+    AnimStepNext,
 }
 
 /// Ephemeral notification displayed inside the canvas without blocking input.
@@ -47,10 +58,22 @@ pub struct Toast {
 /// UI-facing view state rendered by the non-occluding chrome.
 pub struct UiState {
     pub active_path: Option<PathBuf>,
+    pub display_name: Option<String>,
+    pub entry_index: usize,
+    pub entry_count: usize,
+    pub image_dimensions: Option<(u32, u32)>,
+    pub file_size: Option<u64>,
+    pub format_name: Option<&'static str>,
     pub fullscreen: bool,
     pub drawer_open: bool,
     pub drawer_tab: DrawerTab,
+    pub zoom_mode: ZoomMode,
     pub zoom_percent: f32,
+    pub loading: bool,
+    pub error_message: Option<String>,
+    pub anim_frame_index: usize,
+    pub anim_frame_count: usize,
+    pub anim_playing: bool,
     pub toast: Option<Toast>,
 }
 
@@ -58,10 +81,22 @@ impl Default for UiState {
     fn default() -> Self {
         Self {
             active_path: None,
+            display_name: None,
+            entry_index: 0,
+            entry_count: 0,
+            image_dimensions: None,
+            file_size: None,
+            format_name: None,
             fullscreen: false,
             drawer_open: false,
             drawer_tab: DrawerTab::Info,
+            zoom_mode: ZoomMode::FitToWindow,
             zoom_percent: 100.0,
+            loading: false,
+            error_message: None,
+            anim_frame_index: 0,
+            anim_frame_count: 0,
+            anim_playing: false,
             toast: None,
         }
     }
@@ -99,6 +134,8 @@ pub struct UiFrameOutput {
     pub actions: Vec<UiAction>,
     /// True when the user double-clicked directly on the image viewport.
     pub canvas_double_clicked: bool,
+    /// Logical drag delta while dragging the primary button inside the image viewport.
+    pub canvas_drag_delta: egui::Vec2,
 }
 
 /// Configures Quicklime's dark, low-glare desktop theme on `ctx`.
@@ -225,6 +262,8 @@ fn system_font_candidates() -> (Vec<PathBuf>, Vec<PathBuf>, Vec<PathBuf>) {
 pub fn build_ui(ui: &mut egui::Ui, state: &UiState) -> UiFrameOutput {
     let mut actions = Vec::new();
     let panel_stroke = Stroke::new(1.0, Color32::from_rgb(44, 48, 56));
+    let can_navigate = state.entry_count > 1;
+    let has_image = state.image_dimensions.is_some();
 
     if !state.fullscreen {
         let toolbar_frame = Frame::NONE
@@ -239,7 +278,7 @@ pub fn build_ui(ui: &mut egui::Ui, state: &UiState) -> UiFrameOutput {
                 ui.horizontal_centered(|ui| {
                     if ui
                         .button("Open")
-                        .on_hover_text("Open image or archive (Ctrl+O)")
+                        .on_hover_text("Open image or folder (Ctrl+O)")
                         .clicked()
                     {
                         actions.push(UiAction::OpenFileDialog);
@@ -247,13 +286,63 @@ pub fn build_ui(ui: &mut egui::Ui, state: &UiState) -> UiFrameOutput {
 
                     ui.separator();
 
-                    ui.add_enabled(false, egui::Button::new("Prev"));
-                    ui.add_enabled(false, egui::Button::new("Next"));
+                    if ui
+                        .add_enabled(can_navigate, egui::Button::new("Prev"))
+                        .on_hover_text("Previous image (Left / Wheel Up)")
+                        .clicked()
+                    {
+                        actions.push(UiAction::PrevImage);
+                    }
+                    if ui
+                        .add_enabled(can_navigate, egui::Button::new("Next"))
+                        .on_hover_text("Next image (Right / Wheel Down)")
+                        .clicked()
+                    {
+                        actions.push(UiAction::NextImage);
+                    }
 
                     ui.separator();
 
-                    ui.add_enabled(false, egui::Button::new("Fit"));
-                    ui.add_enabled(false, egui::Button::new("1:1"));
+                    if ui
+                        .add_enabled(
+                            has_image,
+                            egui::Button::selectable(
+                                has_image && state.zoom_mode == ZoomMode::FitToWindow,
+                                "Fit",
+                            ),
+                        )
+                        .on_hover_text("Fit to window (/)")
+                        .clicked()
+                    {
+                        actions.push(UiAction::ZoomFit);
+                    }
+                    if ui
+                        .add_enabled(
+                            has_image,
+                            egui::Button::selectable(
+                                has_image && state.zoom_mode == ZoomMode::ActualSize,
+                                "1:1",
+                            ),
+                        )
+                        .on_hover_text("Actual size 100% (* / 1)")
+                        .clicked()
+                    {
+                        actions.push(UiAction::ZoomActual);
+                    }
+                    if ui
+                        .add_enabled(has_image, egui::Button::new("-"))
+                        .on_hover_text("Zoom out (-)")
+                        .clicked()
+                    {
+                        actions.push(UiAction::ZoomOut);
+                    }
+                    if ui
+                        .add_enabled(has_image, egui::Button::new("+"))
+                        .on_hover_text("Zoom in (+)")
+                        .clicked()
+                    {
+                        actions.push(UiAction::ZoomIn);
+                    }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         if ui
@@ -286,18 +375,85 @@ pub fn build_ui(ui: &mut egui::Ui, state: &UiState) -> UiFrameOutput {
             .show(ui, |ui| {
                 ui.horizontal_centered(|ui| {
                     let file_label = state
-                        .active_path
+                        .display_name
                         .as_deref()
-                        .and_then(|p| p.file_name())
-                        .map(|n| n.to_string_lossy().into_owned())
-                        .unwrap_or_else(|| "No image open".to_owned());
+                        .or_else(|| {
+                            state
+                                .active_path
+                                .as_deref()
+                                .and_then(|p| p.file_name())
+                                .and_then(|n| n.to_str())
+                        })
+                        .unwrap_or("No image open");
 
-                    ui.label(file_label);
+                    if state.entry_count > 0 {
+                        ui.label(format!(
+                            "{file_label} ({}/{})",
+                            state.entry_index + 1,
+                            state.entry_count
+                        ));
+                    } else {
+                        ui.label(file_label);
+                    }
+
+                    if let Some((w, h)) = state.image_dimensions {
+                        ui.separator();
+                        ui.label(format!("{w} x {h}"));
+                    }
+
+                    if let Some(size) = state.file_size {
+                        ui.separator();
+                        ui.label(format_file_size(size));
+                    }
+
+                    if let Some(fmt) = state.format_name {
+                        ui.separator();
+                        ui.label(fmt);
+                    }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.label(format!("{:.0}%", state.zoom_percent));
                         ui.separator();
-                        ui.label("Ready");
+
+                        let status_text = if state.loading {
+                            "Loading..."
+                        } else if state.error_message.is_some() {
+                            "Error"
+                        } else {
+                            "Ready"
+                        };
+                        ui.label(status_text);
+
+                        if state.anim_frame_count > 1 {
+                            ui.separator();
+                            if ui
+                                .button(">")
+                                .on_hover_text("Next animation frame (.)")
+                                .clicked()
+                            {
+                                actions.push(UiAction::AnimStepNext);
+                            }
+                            let play_label = if state.anim_playing { "Pause" } else { "Play" };
+                            if ui
+                                .button(play_label)
+                                .on_hover_text("Play / Pause animation (P)")
+                                .clicked()
+                            {
+                                actions.push(UiAction::AnimTogglePlay);
+                            }
+                            if ui
+                                .button("<")
+                                .on_hover_text("Previous animation frame (,)")
+                                .clicked()
+                            {
+                                actions.push(UiAction::AnimStepPrev);
+                            }
+                            ui.label(format!(
+                                "{}/{}",
+                                state.anim_frame_index + 1,
+                                state.anim_frame_count
+                            ));
+                        }
                     });
                 });
             });
@@ -329,9 +485,36 @@ pub fn build_ui(ui: &mut egui::Ui, state: &UiState) -> UiFrameOutput {
 
                     match state.drawer_tab {
                         DrawerTab::Info => {
-                            ui.strong("File & EXIF");
+                            ui.strong("File & Image Info");
                             ui.add_space(6.0);
                             if let Some(path) = &state.active_path {
+                                egui::Grid::new("info_grid")
+                                    .num_columns(2)
+                                    .spacing([10.0, 4.0])
+                                    .show(ui, |ui| {
+                                        if let Some(fmt) = state.format_name {
+                                            ui.weak("Format");
+                                            ui.label(fmt);
+                                            ui.end_row();
+                                        }
+                                        if let Some((w, h)) = state.image_dimensions {
+                                            ui.weak("Dimensions");
+                                            ui.label(format!("{w} x {h}"));
+                                            ui.end_row();
+                                        }
+                                        if let Some(bytes) = state.file_size {
+                                            ui.weak("File size");
+                                            ui.label(format_file_size(bytes));
+                                            ui.end_row();
+                                        }
+                                        if state.anim_frame_count > 1 {
+                                            ui.weak("Frames");
+                                            ui.label(format!("{}", state.anim_frame_count));
+                                            ui.end_row();
+                                        }
+                                    });
+                                ui.add_space(6.0);
+                                ui.weak("Path");
                                 ui.label(path.display().to_string());
                             } else {
                                 ui.weak("Open an image or archive to inspect metadata.");
@@ -340,7 +523,7 @@ pub fn build_ui(ui: &mut egui::Ui, state: &UiState) -> UiFrameOutput {
                         DrawerTab::Navigator => {
                             ui.strong("Navigator");
                             ui.add_space(6.0);
-                            ui.weak("Minimap and pan overview appear when an image is loaded.");
+                            ui.weak("Minimap overview will appear here.");
                         }
                         DrawerTab::Filters => {
                             ui.strong("GPU Filters & Adjustments");
@@ -358,6 +541,7 @@ pub fn build_ui(ui: &mut egui::Ui, state: &UiState) -> UiFrameOutput {
     }
 
     let mut canvas_double_clicked = false;
+    let mut canvas_drag_delta = Vec2::ZERO;
     let central_rect = egui::CentralPanel::default()
         .frame(Frame::NONE)
         .show(ui, |ui| {
@@ -365,19 +549,45 @@ pub fn build_ui(ui: &mut egui::Ui, state: &UiState) -> UiFrameOutput {
             let response = ui.interact(
                 rect,
                 ui.scope_id().with("viewport_surface"),
-                egui::Sense::click(),
+                egui::Sense::click_and_drag(),
             );
             if response.double_clicked() {
                 canvas_double_clicked = true;
             }
+            if response.dragged_by(egui::PointerButton::Primary) {
+                canvas_drag_delta = response.drag_delta();
+            }
 
-            if state.active_path.is_none() {
+            if state.active_path.is_none()
+                && state.entry_count == 0
+                && !state.loading
+                && state.error_message.is_none()
+            {
                 ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
                     ui.vertical_centered(|ui| {
                         ui.add_space((rect.height() * 0.4).max(0.0));
                         ui.heading("Quicklime");
                         ui.add_space(6.0);
-                        ui.weak("Drop an image or archive here, or press Ctrl+O to open.");
+                        ui.weak("Drop an image or folder here, or press Ctrl+O to open.");
+                    });
+                });
+            } else if let Some(err) = &state.error_message {
+                ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
+                    ui.vertical_centered(|ui| {
+                        ui.add_space((rect.height() * 0.4).max(0.0));
+                        ui.colored_label(
+                            Color32::from_rgb(235, 110, 110),
+                            "Unable to decode image",
+                        );
+                        ui.add_space(4.0);
+                        ui.weak(err);
+                    });
+                });
+            } else if state.loading && state.image_dimensions.is_none() {
+                ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
+                    ui.vertical_centered(|ui| {
+                        ui.add_space((rect.height() * 0.45).max(0.0));
+                        ui.weak("Decoding...");
                     });
                 });
             }
@@ -408,5 +618,24 @@ pub fn build_ui(ui: &mut egui::Ui, state: &UiState) -> UiFrameOutput {
         central_rect,
         actions,
         canvas_double_clicked,
+        canvas_drag_delta,
+    }
+}
+
+/// Formats a byte count into a compact human-readable size string.
+pub fn format_file_size(bytes: u64) -> String {
+    const KIB: f64 = 1024.0;
+    const MIB: f64 = 1024.0 * 1024.0;
+    const GIB: f64 = 1024.0 * 1024.0 * 1024.0;
+
+    let b = bytes as f64;
+    if b >= GIB {
+        format!("{:.2} GB", b / GIB)
+    } else if b >= MIB {
+        format!("{:.2} MB", b / MIB)
+    } else if b >= KIB {
+        format!("{:.1} KB", b / KIB)
+    } else {
+        format!("{bytes} B")
     }
 }

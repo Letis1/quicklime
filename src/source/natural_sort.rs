@@ -1,0 +1,81 @@
+use std::cmp::Ordering;
+
+/// Compares two strings in human-friendly natural order (case-insensitive text, numeric runs by value).
+pub fn natural_cmp(a: &str, b: &str) -> Ordering {
+    let mut ia = 0;
+    let mut ib = 0;
+    let ba = a.as_bytes();
+    let bb = b.as_bytes();
+
+    while ia < ba.len() && ib < bb.len() {
+        let ca = ba[ia];
+        let cb = bb[ib];
+
+        if ca.is_ascii_digit() && cb.is_ascii_digit() {
+            let end_a = scan_digits(ba, ia);
+            let end_b = scan_digits(bb, ib);
+            let num_a = &ba[ia..end_a];
+            let num_b = &bb[ib..end_b];
+
+            let trim_a = strip_leading_zeros(num_a);
+            let trim_b = strip_leading_zeros(num_b);
+
+            let ord = trim_a
+                .len()
+                .cmp(&trim_b.len())
+                .then_with(|| trim_a.cmp(trim_b))
+                // More leading zeros sort earlier when numeric values match (e.g., "01" before "1").
+                .then_with(|| num_b.len().cmp(&num_a.len()));
+            if ord != Ordering::Equal {
+                return ord;
+            }
+
+            ia = end_a;
+            ib = end_b;
+        } else {
+            let ord = ca.to_ascii_lowercase().cmp(&cb.to_ascii_lowercase());
+            if ord != Ordering::Equal {
+                return ord;
+            }
+            ia += 1;
+            ib += 1;
+        }
+    }
+
+    ba.len().cmp(&bb.len()).then_with(|| a.cmp(b))
+}
+
+fn scan_digits(bytes: &[u8], start: usize) -> usize {
+    let mut i = start;
+    while i < bytes.len() && bytes[i].is_ascii_digit() {
+        i += 1;
+    }
+    i
+}
+
+fn strip_leading_zeros(digits: &[u8]) -> &[u8] {
+    let mut i = 0;
+    while i < digits.len() && digits[i] == b'0' {
+        i += 1;
+    }
+    &digits[i..]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::natural_cmp;
+
+    #[test]
+    fn sorts_numeric_runs_by_value() {
+        let mut names = ["img100.png", "img2.png", "img10.png", "img1.png"];
+        names.sort_by(|a, b| natural_cmp(a, b));
+        assert_eq!(names, ["img1.png", "img2.png", "img10.png", "img100.png"]);
+    }
+
+    #[test]
+    fn sorts_case_insensitively_with_leading_zero_tiebreak() {
+        let mut names = ["a2.png", "A1.png", "a01.png"];
+        names.sort_by(|a, b| natural_cmp(a, b));
+        assert_eq!(names, ["a01.png", "A1.png", "a2.png"]);
+    }
+}
