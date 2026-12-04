@@ -262,6 +262,16 @@ impl QuicklimeApp {
         let ui_output = frame_output.expect("egui UI closure always executes");
         egui_state.handle_platform_output(window, full_output.platform_output);
 
+        let mut textures_delta = full_output.textures_delta;
+        for (id, deltas) in std::mem::take(&mut textures_delta.set) {
+            for image_delta in &deltas {
+                gpu.egui_renderer
+                    .update_texture(&gpu.device, &gpu.queue, id, image_delta);
+            }
+        }
+        let textures_to_free = std::mem::take(&mut textures_delta.free);
+        textures_delta.clear();
+
         let pixels_per_point = full_output.pixels_per_point;
         let viewport_rect = logical_rect_to_physical(
             ui_output.central_rect,
@@ -274,11 +284,22 @@ impl QuicklimeApp {
             wgpu::CurrentSurfaceTexture::Success(texture)
             | wgpu::CurrentSurfaceTexture::Suboptimal(texture) => texture,
             wgpu::CurrentSurfaceTexture::Lost | wgpu::CurrentSurfaceTexture::Outdated => {
+                for id in &textures_to_free {
+                    gpu.egui_renderer.free_texture(id);
+                }
                 gpu.surface.configure(&gpu.device, &gpu.config);
                 return;
             }
-            wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => return,
+            wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
+                for id in &textures_to_free {
+                    gpu.egui_renderer.free_texture(id);
+                }
+                return;
+            }
             wgpu::CurrentSurfaceTexture::Validation => {
+                for id in &textures_to_free {
+                    gpu.egui_renderer.free_texture(id);
+                }
                 eprintln!("surface validation error");
                 return;
             }
@@ -331,13 +352,6 @@ impl QuicklimeApp {
             .egui_ctx
             .tessellate(full_output.shapes, pixels_per_point);
 
-        for (id, deltas) in &full_output.textures_delta.set {
-            for image_delta in deltas {
-                gpu.egui_renderer
-                    .update_texture(&gpu.device, &gpu.queue, *id, image_delta);
-            }
-        }
-
         gpu.egui_renderer.update_buffers(
             &gpu.device,
             &gpu.queue,
@@ -371,7 +385,7 @@ impl QuicklimeApp {
         gpu.queue.submit(std::iter::once(encoder.finish()));
         gpu.queue.present(surface_texture);
 
-        for id in &full_output.textures_delta.free {
+        for id in &textures_to_free {
             gpu.egui_renderer.free_texture(id);
         }
 

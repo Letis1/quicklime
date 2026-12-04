@@ -1,7 +1,10 @@
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use egui::{Color32, CornerRadius, Frame, Margin, Stroke, Vec2};
+use egui::{
+    Color32, CornerRadius, FontData, FontDefinitions, FontFamily, Frame, Margin, Stroke, Vec2,
+};
 
 /// Active section inside the collapsible right-hand inspector drawer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -128,6 +131,94 @@ pub fn apply_theme(ctx: &egui::Context) {
         style.spacing.item_spacing = Vec2::new(6.0, 4.0);
         style.spacing.button_padding = Vec2::new(8.0, 4.0);
     });
+    configure_fonts(ctx);
+}
+
+/// Loads native operating-system UI and monospace fonts into `ctx`.
+pub fn configure_fonts(ctx: &egui::Context) {
+    let mut fonts = FontDefinitions::empty();
+
+    let (prop_candidates, sym_candidates, mono_candidates) = system_font_candidates();
+
+    let prop_key = load_first_font(&mut fonts, "ui_proportional", &prop_candidates);
+    let sym_key = load_first_font(&mut fonts, "ui_symbols", &sym_candidates);
+    let mono_key = load_first_font(&mut fonts, "ui_monospace", &mono_candidates);
+
+    let prop_list = fonts.families.entry(FontFamily::Proportional).or_default();
+    if let Some(key) = &prop_key {
+        prop_list.push(key.clone());
+    } else if let Some(key) = &mono_key {
+        prop_list.push(key.clone());
+    }
+    if let Some(key) = &sym_key {
+        prop_list.push(key.clone());
+    }
+
+    let mono_list = fonts.families.entry(FontFamily::Monospace).or_default();
+    if let Some(key) = &mono_key {
+        mono_list.push(key.clone());
+    } else if let Some(key) = &prop_key {
+        mono_list.push(key.clone());
+    }
+    if let Some(key) = &sym_key {
+        mono_list.push(key.clone());
+    }
+
+    if fonts.font_data.is_empty() {
+        eprintln!("warning: no system UI fonts found");
+        return;
+    }
+
+    ctx.set_fonts(fonts);
+}
+
+fn load_first_font(
+    fonts: &mut FontDefinitions,
+    key: &str,
+    candidates: &[PathBuf],
+) -> Option<String> {
+    for path in candidates {
+        if let Ok(bytes) = std::fs::read(path) {
+            fonts
+                .font_data
+                .insert(key.to_owned(), Arc::new(FontData::from_owned(bytes)));
+            return Some(key.to_owned());
+        }
+    }
+    None
+}
+
+fn system_font_candidates() -> (Vec<PathBuf>, Vec<PathBuf>, Vec<PathBuf>) {
+    if cfg!(target_os = "windows") {
+        let fonts_dir = std::env::var_os("WINDIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows"))
+            .join("Fonts");
+        (
+            vec![fonts_dir.join("segoeui.ttf"), fonts_dir.join("arial.ttf")],
+            vec![fonts_dir.join("seguisym.ttf")],
+            vec![
+                fonts_dir.join("consola.ttf"),
+                fonts_dir.join("lucon.ttf"),
+                fonts_dir.join("cour.ttf"),
+            ],
+        )
+    } else {
+        (
+            vec![
+                PathBuf::from("/System/Library/Fonts/SFNS.ttf"),
+                PathBuf::from("/System/Library/Fonts/Helvetica.ttc"),
+                PathBuf::from("/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf"),
+                PathBuf::from("/usr/share/fonts/TTF/DejaVuSans.ttf"),
+            ],
+            vec![],
+            vec![
+                PathBuf::from("/System/Library/Fonts/Menlo.ttc"),
+                PathBuf::from("/usr/share/fonts/truetype/dejavu/DejaVuSansMono.ttf"),
+                PathBuf::from("/usr/share/fonts/TTF/DejaVuSansMono.ttf"),
+            ],
+        )
+    }
 }
 
 /// Builds the non-occluding chrome and returns the unobstructed central viewport rect.
@@ -282,13 +373,11 @@ pub fn build_ui(ui: &mut egui::Ui, state: &UiState) -> UiFrameOutput {
 
             if state.active_path.is_none() {
                 ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
-                    ui.centered_and_justified(|ui| {
-                        ui.vertical_centered(|ui| {
-                            ui.add_space((rect.height() * 0.4).max(0.0));
-                            ui.heading("Quicklime");
-                            ui.add_space(6.0);
-                            ui.weak("Drop an image or archive here, or press Ctrl+O to open.");
-                        });
+                    ui.vertical_centered(|ui| {
+                        ui.add_space((rect.height() * 0.4).max(0.0));
+                        ui.heading("Quicklime");
+                        ui.add_space(6.0);
+                        ui.weak("Drop an image or archive here, or press Ctrl+O to open.");
                     });
                 });
             }
