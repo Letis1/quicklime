@@ -9,25 +9,18 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow};
 use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
 use winit::window::{Fullscreen, Window, WindowId};
 
-use crate::render::{ViewportRect, ViewportRenderer, ViewportTransform};
+use crate::render::{FrameRenderer, ViewportTransform};
 use crate::ui::{self, UiAction, UiState};
 
 const INITIAL_WINDOW_SIZE: (f64, f64) = (1280.0, 800.0);
 const MIN_WINDOW_SIZE: (f64, f64) = (480.0, 320.0);
-const CLEAR_COLOR: wgpu::Color = wgpu::Color {
-    r: 0.086,
-    g: 0.090,
-    b: 0.102,
-    a: 1.0,
-};
 
 struct GpuState {
     surface: wgpu::Surface<'static>,
     device: wgpu::Device,
     queue: wgpu::Queue,
     config: wgpu::SurfaceConfiguration,
-    viewport: ViewportRenderer,
-    egui_renderer: egui_wgpu::Renderer,
+    frame_renderer: FrameRenderer,
 }
 
 impl GpuState {
@@ -77,17 +70,14 @@ impl GpuState {
         };
         surface.configure(&device, &config);
 
-        let viewport = ViewportRenderer::new(&device, &queue, format);
-        let egui_renderer =
-            egui_wgpu::Renderer::new(&device, format, egui_wgpu::RendererOptions::default());
+        let frame_renderer = FrameRenderer::new(&device, &queue, format);
 
         Self {
             surface,
             device,
             queue,
             config,
-            viewport,
-            egui_renderer,
+            frame_renderer,
         }
     }
 
@@ -262,44 +252,27 @@ impl QuicklimeApp {
         let ui_output = frame_output.expect("egui UI closure always executes");
         egui_state.handle_platform_output(window, full_output.platform_output);
 
-        let mut textures_delta = full_output.textures_delta;
-        for (id, deltas) in std::mem::take(&mut textures_delta.set) {
-            for image_delta in &deltas {
-                gpu.egui_renderer
-                    .update_texture(&gpu.device, &gpu.queue, id, image_delta);
-            }
-        }
-        let textures_to_free = std::mem::take(&mut textures_delta.free);
-        textures_delta.clear();
-
         let pixels_per_point = full_output.pixels_per_point;
-        let viewport_rect = logical_rect_to_physical(
-            ui_output.central_rect,
-            pixels_per_point,
-            gpu.config.width,
-            gpu.config.height,
+        let textures_to_free = gpu.frame_renderer.apply_texture_updates(
+            &gpu.device,
+            &gpu.queue,
+            full_output.textures_delta,
         );
 
         let surface_texture = match gpu.surface.get_current_texture() {
             wgpu::CurrentSurfaceTexture::Success(texture)
             | wgpu::CurrentSurfaceTexture::Suboptimal(texture) => texture,
             wgpu::CurrentSurfaceTexture::Lost | wgpu::CurrentSurfaceTexture::Outdated => {
-                for id in &textures_to_free {
-                    gpu.egui_renderer.free_texture(id);
-                }
+                gpu.frame_renderer.free_textures(&textures_to_free);
                 gpu.surface.configure(&gpu.device, &gpu.config);
                 return;
             }
             wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
-                for id in &textures_to_free {
-                    gpu.egui_renderer.free_texture(id);
-                }
+                gpu.frame_renderer.free_textures(&textures_to_free);
                 return;
             }
             wgpu::CurrentSurfaceTexture::Validation => {
-                for id in &textures_to_free {
-                    gpu.egui_renderer.free_texture(id);
-                }
+                gpu.frame_renderer.free_textures(&textures_to_free);
                 eprintln!("surface validation error");
                 return;
             }
@@ -309,85 +282,23 @@ impl QuicklimeApp {
             .texture
             .create_view(&wgpu::TextureViewDescriptor::default());
 
-        let mut encoder = gpu
-            .device
-            .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                label: Some("quicklime_frame_encoder"),
-            });
-
-        // Clear the entire surface once before drawing the viewport and UI chrome.
-        {
-            let _clear_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("clear_pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &target_view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Clear(CLEAR_COLOR),
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-        }
-
-        gpu.viewport.render(
-            &mut encoder,
-            &gpu.queue,
-            &target_view,
-            viewport_rect,
-            self.transform,
-        );
-
-        let screen_descriptor = egui_wgpu::ScreenDescriptor {
-            size_in_pixels: [gpu.config.width, gpu.config.height],
-            pixels_per_point,
-        };
-
         let paint_jobs = self
             .egui_ctx
             .tessellate(full_output.shapes, pixels_per_point);
 
-        gpu.egui_renderer.update_buffers(
+        let _ = gpu.frame_renderer.render_into_view(
             &gpu.device,
             &gpu.queue,
-            &mut encoder,
+            &target_view,
+            [gpu.config.width, gpu.config.height],
+            pixels_per_point,
+            ui_output.central_rect,
+            self.transform,
             &paint_jobs,
-            &screen_descriptor,
         );
 
-        {
-            let render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                label: Some("egui_render_pass"),
-                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                    view: &target_view,
-                    depth_slice: None,
-                    resolve_target: None,
-                    ops: wgpu::Operations {
-                        load: wgpu::LoadOp::Load,
-                        store: wgpu::StoreOp::Store,
-                    },
-                })],
-                depth_stencil_attachment: None,
-                timestamp_writes: None,
-                occlusion_query_set: None,
-                multiview_mask: None,
-            });
-            let mut render_pass = render_pass.forget_lifetime();
-            gpu.egui_renderer
-                .render(&mut render_pass, &paint_jobs, &screen_descriptor);
-        }
-
-        gpu.queue.submit(std::iter::once(encoder.finish()));
         gpu.queue.present(surface_texture);
-
-        for id in &textures_to_free {
-            gpu.egui_renderer.free_texture(id);
-        }
+        gpu.frame_renderer.free_textures(&textures_to_free);
 
         let egui_delay = full_output
             .viewport_output
@@ -523,56 +434,5 @@ impl ApplicationHandler for QuicklimeApp {
                 event_loop.set_control_flow(ControlFlow::Wait);
             }
         }
-    }
-}
-
-/// Converts an `egui` logical rectangle into a clamped physical-pixel viewport rectangle.
-fn logical_rect_to_physical(
-    rect: egui::Rect,
-    pixels_per_point: f32,
-    surface_width: u32,
-    surface_height: u32,
-) -> ViewportRect {
-    if surface_width == 0 || surface_height == 0 {
-        return ViewportRect::default();
-    }
-
-    let x0 = (rect.min.x * pixels_per_point).round().max(0.0) as u32;
-    let y0 = (rect.min.y * pixels_per_point).round().max(0.0) as u32;
-    let x1 = (rect.max.x * pixels_per_point).round().max(0.0) as u32;
-    let y1 = (rect.max.y * pixels_per_point).round().max(0.0) as u32;
-
-    let x = x0.min(surface_width);
-    let y = y0.min(surface_height);
-    let width = x1.min(surface_width).saturating_sub(x);
-    let height = y1.min(surface_height).saturating_sub(y);
-
-    ViewportRect {
-        x,
-        y,
-        width,
-        height,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::logical_rect_to_physical;
-
-    #[test]
-    fn logical_rect_clamps_to_surface_bounds() {
-        let rect = egui::Rect::from_min_max(egui::pos2(-5.0, 34.0), egui::pos2(800.0, 600.0));
-        let phys = logical_rect_to_physical(rect, 1.5, 1000, 800);
-        assert_eq!(phys.x, 0);
-        assert_eq!(phys.y, 51);
-        assert_eq!(phys.width, 1000);
-        assert_eq!(phys.height, 749);
-    }
-
-    #[test]
-    fn empty_surface_yields_invalid_viewport_rect() {
-        let rect = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(500.0, 400.0));
-        let phys = logical_rect_to_physical(rect, 1.0, 0, 400);
-        assert!(!phys.is_valid());
     }
 }

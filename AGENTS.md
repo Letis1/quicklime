@@ -30,6 +30,7 @@
 ### Formatting, Linting & Verification
 - Use `rustfmt` (`cargo fmt`) and `clippy` (`cargo clippy --all-targets`) consistently on every change.
 - Always verify changes compile cleanly and pass existing tests (`cargo check` / `cargo test`) before committing.
+- For UI, layout, or GPU rendering changes, verify runtime output with the headless offscreen `wgpu` tests and visually inspect rendered PNG frames (never rely on compilation alone).
 
 ### Testing Philosophy
 - Do **not** write exhaustive or boilerplate tests for every feature or UI detail — over-testing slows refactoring and increases maintenance cost.

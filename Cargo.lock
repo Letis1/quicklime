@@ -2309,6 +2309,7 @@ dependencies = [
  "egui",
  "egui-wgpu",
  "egui-winit",
+ "png",
  "pollster",
  "rfd",
  "wgpu",

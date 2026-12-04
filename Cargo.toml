@@ -12,3 +12,6 @@ pollster = "0.4"
 rfd = "0.15"
 wgpu = "30"
 winit = "0.30"
+
+[dev-dependencies]
+png = "0.18"

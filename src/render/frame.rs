@@ -1,0 +1,480 @@
+use super::{ViewportRect, ViewportRenderer, ViewportTransform};
+
+const CLEAR_COLOR: wgpu::Color = wgpu::Color {
+    r: 0.0080,
+    g: 0.0086,
+    b: 0.0103,
+    a: 1.0,
+};
+
+/// Coordinates the custom image viewport pass and the `egui` chrome overlay pass.
+pub struct FrameRenderer {
+    viewport: ViewportRenderer,
+    egui_renderer: egui_wgpu::Renderer,
+}
+
+impl FrameRenderer {
+    /// Creates both the image viewport pipeline and the `egui` renderer for `format`.
+    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, format: wgpu::TextureFormat) -> Self {
+        Self {
+            viewport: ViewportRenderer::new(device, queue, format),
+            egui_renderer: egui_wgpu::Renderer::new(
+                device,
+                format,
+                egui_wgpu::RendererOptions::default(),
+            ),
+        }
+    }
+
+    /// Returns mutable access to the underlying image viewport renderer.
+    #[allow(dead_code)]
+    pub fn viewport_mut(&mut self) -> &mut ViewportRenderer {
+        &mut self.viewport
+    }
+
+    /// Applies `egui` texture uploads and returns texture IDs to free after frame submission.
+    pub fn apply_texture_updates(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        mut textures_delta: egui::TexturesDelta,
+    ) -> Vec<egui::TextureId> {
+        // epaint panics on drop if any texture deltas remain unconsumed.
+        for (id, deltas) in std::mem::take(&mut textures_delta.set) {
+            for image_delta in &deltas {
+                self.egui_renderer
+                    .update_texture(device, queue, id, image_delta);
+            }
+        }
+        let textures_to_free: Vec<egui::TextureId> = std::mem::take(&mut textures_delta.free)
+            .into_iter()
+            .collect();
+        textures_delta.clear();
+        textures_to_free
+    }
+
+    /// Releases `egui` textures that were retired during a frame.
+    pub fn free_textures(&mut self, ids: &[egui::TextureId]) {
+        for id in ids {
+            self.egui_renderer.free_texture(id);
+        }
+    }
+
+    /// Clears `target_view`, renders the image viewport inside `central_rect`, overlays `egui`, and submits.
+    #[allow(clippy::too_many_arguments)]
+    pub fn render_into_view(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        target_view: &wgpu::TextureView,
+        surface_size: [u32; 2],
+        pixels_per_point: f32,
+        central_rect: egui::Rect,
+        transform: ViewportTransform,
+        paint_jobs: &[egui::ClippedPrimitive],
+    ) -> ViewportRect {
+        let viewport_rect = logical_rect_to_physical(
+            central_rect,
+            pixels_per_point,
+            surface_size[0],
+            surface_size[1],
+        );
+
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("quicklime_frame_encoder"),
+        });
+
+        // Clear the entire target once before drawing the viewport and UI chrome.
+        {
+            let _clear_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("clear_pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: target_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(CLEAR_COLOR),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+        }
+
+        self.viewport
+            .render(&mut encoder, queue, target_view, viewport_rect, transform);
+
+        let screen_descriptor = egui_wgpu::ScreenDescriptor {
+            size_in_pixels: surface_size,
+            pixels_per_point,
+        };
+
+        self.egui_renderer.update_buffers(
+            device,
+            queue,
+            &mut encoder,
+            paint_jobs,
+            &screen_descriptor,
+        );
+
+        {
+            let render_pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("egui_render_pass"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: target_view,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Load,
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            let mut render_pass = render_pass.forget_lifetime();
+            self.egui_renderer
+                .render(&mut render_pass, paint_jobs, &screen_descriptor);
+        }
+
+        queue.submit(std::iter::once(encoder.finish()));
+        viewport_rect
+    }
+}
+
+/// Converts an `egui` logical rectangle into a clamped physical-pixel viewport rectangle.
+pub fn logical_rect_to_physical(
+    rect: egui::Rect,
+    pixels_per_point: f32,
+    surface_width: u32,
+    surface_height: u32,
+) -> ViewportRect {
+    if surface_width == 0 || surface_height == 0 {
+        return ViewportRect::default();
+    }
+
+    let x0 = (rect.min.x * pixels_per_point).round().max(0.0) as u32;
+    let y0 = (rect.min.y * pixels_per_point).round().max(0.0) as u32;
+    let x1 = (rect.max.x * pixels_per_point).round().max(0.0) as u32;
+    let y1 = (rect.max.y * pixels_per_point).round().max(0.0) as u32;
+
+    let x = x0.min(surface_width);
+    let y = y0.min(surface_height);
+    let width = x1.min(surface_width).saturating_sub(x);
+    let height = y1.min(surface_height).saturating_sub(y);
+
+    ViewportRect {
+        x,
+        y,
+        width,
+        height,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::{FrameRenderer, logical_rect_to_physical};
+    use crate::render::ViewportTransform;
+    use crate::ui::{self, UiState};
+
+    fn create_headless_device() -> (wgpu::Device, wgpu::Queue) {
+        let instance = wgpu::Instance::default();
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            compatible_surface: None,
+            force_fallback_adapter: false,
+            apply_limit_buckets: false,
+        }))
+        .or_else(|_| {
+            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::LowPower,
+                compatible_surface: None,
+                force_fallback_adapter: true,
+                apply_limit_buckets: false,
+            }))
+        })
+        .expect("failed to acquire headless wgpu adapter");
+
+        pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("quicklime_headless_test_device"),
+            required_features: wgpu::Features::empty(),
+            required_limits: wgpu::Limits::default(),
+            experimental_features: wgpu::ExperimentalFeatures::disabled(),
+            memory_hints: wgpu::MemoryHints::Performance,
+            trace: wgpu::Trace::Off,
+        }))
+        .expect("failed to create headless wgpu device")
+    }
+
+    fn render_offscreen_frame(
+        width: u32,
+        height: u32,
+        ui_state: &UiState,
+        sample_image: Option<(u32, u32, &[u8])>,
+        transform: ViewportTransform,
+    ) -> (Vec<u8>, crate::render::ViewportRect) {
+        let (device, queue) = create_headless_device();
+        let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+
+        let target_texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("offscreen_target"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let target_view = target_texture.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let egui_ctx = egui::Context::default();
+        ui::apply_theme(&egui_ctx);
+
+        let mut renderer = FrameRenderer::new(&device, &queue, format);
+        if let Some((img_w, img_h, rgba)) = sample_image {
+            renderer
+                .viewport_mut()
+                .set_image(&device, &queue, img_w, img_h, rgba);
+        }
+
+        let mut last_rect = crate::render::ViewportRect::default();
+        for _ in 0..2 {
+            let raw_input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::Vec2::new(width as f32, height as f32),
+                )),
+                ..Default::default()
+            };
+
+            let mut frame_output = None;
+            let full_output = egui_ctx.run_ui(raw_input, |ui| {
+                frame_output = Some(ui::build_ui(ui, ui_state));
+            });
+            let ui_output = frame_output.expect("egui UI closure always executes");
+
+            let pixels_per_point = full_output.pixels_per_point;
+            let textures_to_free =
+                renderer.apply_texture_updates(&device, &queue, full_output.textures_delta);
+            let paint_jobs = egui_ctx.tessellate(full_output.shapes, pixels_per_point);
+
+            last_rect = renderer.render_into_view(
+                &device,
+                &queue,
+                &target_view,
+                [width, height],
+                pixels_per_point,
+                ui_output.central_rect,
+                transform,
+                &paint_jobs,
+            );
+            renderer.free_textures(&textures_to_free);
+        }
+
+        let bytes_per_pixel = 4u32;
+        let unpadded_row_bytes = width * bytes_per_pixel;
+        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let padded_row_bytes = unpadded_row_bytes.div_ceil(align) * align;
+
+        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("offscreen_readback"),
+            size: u64::from(padded_row_bytes) * u64::from(height),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("offscreen_copy_encoder"),
+        });
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &target_texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &readback,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded_row_bytes),
+                    rows_per_image: Some(height),
+                },
+            },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+        queue.submit(std::iter::once(encoder.finish()));
+
+        let slice = readback.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        device
+            .poll(wgpu::PollType::wait_indefinitely())
+            .expect("wgpu device poll failed");
+        rx.recv()
+            .expect("map callback dropped")
+            .expect("buffer mapping failed");
+
+        let mapped = slice
+            .get_mapped_range()
+            .expect("failed to map readback buffer");
+        let mut rgba = Vec::with_capacity((unpadded_row_bytes * height) as usize);
+        for row in 0..height as usize {
+            let start = row * padded_row_bytes as usize;
+            let end = start + unpadded_row_bytes as usize;
+            rgba.extend_from_slice(&mapped[start..end]);
+        }
+        drop(mapped);
+        readback.unmap();
+
+        (rgba, last_rect)
+    }
+
+    fn maybe_dump_png(name: &str, width: u32, height: u32, rgba: &[u8]) {
+        let Ok(dir) = std::env::var("QUICKLIME_DUMP_FRAME_DIR") else {
+            return;
+        };
+        let dir_path = PathBuf::from(dir);
+        std::fs::create_dir_all(&dir_path).expect("failed to create frame dump directory");
+        let file_path = dir_path.join(format!("{name}.png"));
+        let file = std::fs::File::create(&file_path).expect("failed to create PNG file");
+        let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), width, height);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        let mut writer = encoder.write_header().expect("failed to write PNG header");
+        writer
+            .write_image_data(rgba)
+            .expect("failed to write PNG pixel data");
+    }
+
+    #[test]
+    fn logical_rect_clamps_to_surface_bounds() {
+        let rect = egui::Rect::from_min_max(egui::pos2(-5.0, 34.0), egui::pos2(800.0, 600.0));
+        let phys = logical_rect_to_physical(rect, 1.5, 1000, 800);
+        assert_eq!(phys.x, 0);
+        assert_eq!(phys.y, 51);
+        assert_eq!(phys.width, 1000);
+        assert_eq!(phys.height, 749);
+    }
+
+    #[test]
+    fn empty_surface_yields_invalid_viewport_rect() {
+        let rect = egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(500.0, 400.0));
+        let phys = logical_rect_to_physical(rect, 1.0, 0, 400);
+        assert!(!phys.is_valid());
+    }
+
+    #[test]
+    fn headless_render_empty_state_and_inspector_drawer() {
+        let width = 1280;
+        let height = 800;
+
+        let empty_state = UiState::default();
+        let (rgba_empty, rect_empty) = render_offscreen_frame(
+            width,
+            height,
+            &empty_state,
+            None,
+            ViewportTransform::default(),
+        );
+        assert_eq!(rect_empty.x, 0);
+        assert_eq!(rect_empty.y, 34);
+        assert_eq!(rect_empty.width, width);
+        assert!(
+            rect_empty.y + rect_empty.height < height && rect_empty.height >= height - 64,
+            "expected viewport between top toolbar and bottom status bar, got {rect_empty:?}"
+        );
+
+        let toolbar_has_bright_glyphs = rgba_empty[..(width * 34 * 4) as usize]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|px| px[0] > 140 || px[1] > 140 || px[2] > 140);
+        assert!(
+            toolbar_has_bright_glyphs,
+            "expected rasterized button glyphs in top toolbar"
+        );
+        maybe_dump_png("phase0_empty", width, height, &rgba_empty);
+
+        let drawer_state = UiState {
+            drawer_open: true,
+            ..Default::default()
+        };
+        let (rgba_drawer, rect_drawer) = render_offscreen_frame(
+            width,
+            height,
+            &drawer_state,
+            None,
+            ViewportTransform::default(),
+        );
+        assert_eq!(rect_drawer.y, rect_empty.y);
+        assert_eq!(rect_drawer.height, rect_empty.height);
+        assert!(
+            rect_drawer.width < rect_empty.width,
+            "inspector drawer should reserve horizontal space outside viewport"
+        );
+        maybe_dump_png("phase0_drawer", width, height, &rgba_drawer);
+    }
+
+    #[test]
+    fn headless_render_viewport_image_sample() {
+        let width = 1280;
+        let height = 800;
+        let img_w = 256u32;
+        let img_h = 256u32;
+
+        let mut rgba_img = Vec::with_capacity((img_w * img_h * 4) as usize);
+        for y in 0..img_h {
+            for x in 0..img_w {
+                if x < 6 || y < 6 || x >= img_w - 6 || y >= img_h - 6 {
+                    rgba_img.extend_from_slice(&[230, 190, 60, 255]);
+                } else {
+                    rgba_img.extend_from_slice(&[40, 180, 220, 255]);
+                }
+            }
+        }
+
+        let state = UiState {
+            active_path: Some(PathBuf::from("sample.png")),
+            ..Default::default()
+        };
+        let (rgba_frame, rect) = render_offscreen_frame(
+            width,
+            height,
+            &state,
+            Some((img_w, img_h, &rgba_img)),
+            ViewportTransform::default(),
+        );
+        maybe_dump_png("phase0_sample_image", width, height, &rgba_frame);
+
+        let cx = rect.x + rect.width / 2;
+        let cy = rect.y + rect.height / 2;
+        let idx = ((cy * width + cx) * 4) as usize;
+        let center_px = &rgba_frame[idx..idx + 4];
+        assert!(
+            (i16::from(center_px[0]) - 40).abs() <= 2
+                && (i16::from(center_px[1]) - 180).abs() <= 2
+                && (i16::from(center_px[2]) - 220).abs() <= 2
+                && center_px[3] == 255,
+            "unexpected center viewport pixel: {center_px:?}"
+        );
+    }
+}

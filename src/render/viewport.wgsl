@@ -35,12 +35,14 @@ fn vs_main(@builtin(vertex_index) vertex_index: u32) -> VertexOutput {
 fn checkerboard(pixel_pos: vec2<f32>) -> vec3<f32> {
     let cell = vec2<i32>(floor(pixel_pos / 10.0));
     let even = ((cell.x + cell.y) & 1) == 0;
-    return select(vec3<f32>(0.14, 0.145, 0.16), vec3<f32>(0.18, 0.185, 0.20), even);
+    // Linear RGB values for #1e2025 and #26282e on an sRGB render target.
+    return select(vec3<f32>(0.013, 0.014, 0.018), vec3<f32>(0.020, 0.021, 0.027), even);
 }
 
 @fragment
 fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
-    let backdrop = vec3<f32>(0.086, 0.090, 0.102);
+    // Linear RGB for #16171a on an sRGB render target.
+    let backdrop = vec3<f32>(0.0080, 0.0086, 0.0103);
 
     if uniforms.has_image == 0u {
         return vec4<f32>(backdrop, 1.0);
