@@ -28,8 +28,9 @@
 +-----------------------------------------------------------------------+
 ```
 
-- **Windowing & Rendering Split:** `winit` owns the event loop (`ControlFlow::Wait` when idle) and `wgpu` owns the swapchain. `egui` (via `egui-wgpu`) lays out the top toolbar, bottom status bar, and optional right drawer, yielding an exact unobstructed `central_rect`.
-- **Custom Image Viewport Pass:** A dedicated `wgpu` render pass draws strictly inside `central_rect`, handling Lanczos/bicubic downscaling, crisp nearest-neighbor pixel zoom, checkerboard transparency, real-time filter shaders, magnifier glass rendering, GPU slideshow transitions, and tiled textures for oversized images (`> 8192px` per side).
+- **Windowing & Rendering Split:** `winit` owns the event loop (`ControlFlow::Wait` / `WaitUntil`) and `wgpu` owns the swapchain. `egui` (via `egui-wgpu`, styled with native OS UI fonts) lays out the top toolbar, bottom status bar, and optional right drawer, yielding an exact unobstructed `central_rect`.
+- **Shared `FrameRenderer` & Headless Verification:** `FrameRenderer` composes both the custom viewport pass and `egui` overlay through one shared code path used by both the live window and `#[cfg(test)]` headless offscreen `wgpu` tests, keeping the production binary free of screenshot/debug CLI flags.
+- **Custom Image Viewport Pass:** A dedicated `wgpu` render pass draws strictly inside `central_rect`, handling Catmull-Rom downscaling, crisp nearest-neighbor pixel zoom (`>= 2x`), checkerboard transparency, real-time filter shaders, magnifier glass rendering, GPU slideshow transitions, and texture limit clamping / tiling for oversized images.
 
 ---
 
@@ -61,16 +62,18 @@ Built targeting `x86_64-pc-windows-msvc` with a pragmatic mix of pure-Rust crate
 | Metadata & Color | EXIF, XMP, ICC | `kamadak-exif` / `little_exif`, `moxcms` |
 | Archives & Comics | `.zip`/`.cbz`, `.7z`/`.cb7`, `.rar`/`.cbr` | `zip`, `sevenz-rust2`, `unrar` |
 
+- **Resource & Safety Guards:** Static and animated decoders enforce a 256 MiB per-image decoded-byte budget before allocating full-frame buffers (truncating oversized animations gracefully), and oversized textures clamp to `max_texture_dimension_2d` using a streaming premultiplied-alpha box downscaler.
+
 ---
 
 ## 5. Phased Implementation Plan
 
-1. **Phase 0 — Window & GPU Shell:** `winit` + `wgpu` + `egui` non-occluding layout, reactive ~0% idle loop, custom dark theme, file open & drag-and-drop.
-2. **Phase 1 — Core Viewer, Modern Formats & Animation:** `ImageSource` (`FolderSource`), async prefetch cache, JXL / animated WebP / APNG / GIF / core formats / SVG / WIC fallback, MaxView input bindings, GPU resampling shader, animation playback bar.
+1. **Phase 0 — Window & GPU Shell *(Implemented)*:** `winit` + `wgpu` + `egui` non-occluding layout, reactive ~0% idle loop, native OS fonts, dark theme, file open & drag-and-drop, headless offscreen `wgpu` visual test harness.
+2. **Phase 1 — Core Viewer, Modern Formats & Animation *(Implemented)*:** `ImageSource` (`FolderSource`), async prefetch cache, JXL / animated WebP / APNG / GIF / core formats / SVG (`resvg 0.50`) / PCX / WIC fallback, MaxView input bindings, Catmull-Rom & nearest-neighbor GPU resampling, animation playback bar.
 3. **Phase 2 — First-Class Archives & Comics:** `ZipSource`, `SevenZSource`, `RarSource`, password prompt & session cache, archive entry drawer, archive prefetching.
-4. **Phase 3 — Undoable Delete, Inspection & File Workflow:** Immediate Recycle Bin delete + Shell `Ctrl+Z` restore & re-select, Magnifier glass, Navigator minimap, EXIF + Histogram drawer, Clipboard, Rename (`F2`), Favorite-folder Move/Copy, External Editor (`E`) + auto-reload.
+4. **Phase 3 — Undoable Delete, Inspection & File Workflow:** Immediate Recycle Bin delete + Shell `Ctrl+Z` restore & re-select, Magnifier glass, Navigator minimap, EXIF + Histogram drawer, Clipboard, Rename (`F2`), Favorite-folder Move/Copy, External Editor (`E`) + auto-reload, in-app sort modes & Explorer sort-order matching.
 5. **Phase 4 — GPU Filters, Quick Editing & Lossless JPEG:** Real-time GPU filters (Negative, Monochrome, Sepia, Blur, Sharpen, Brightness/Contrast/Gamma/Saturation/Levels), Crop, Resize, Lossless JPEG rotate/flip/crop, Save As modern formats, Edit Undo/Redo.
-6. **Phase 5 — Windows Extras & Extended Parity:** Wallpaper, Printing, Color Management (`moxcms`), Slideshow (GPU transitions + audio), Draw Board annotations, Touch/Trackpad gestures, Preferences & Keybinding editor.
+6. **Phase 5 — Windows Extras & Extended Parity:** Per-user Windows file associations (`HKCU\Software\Classes` + `RegisteredApplications`) with embedded per-format `.ico` resources, Wallpaper, Printing, Color Management (`moxcms`), Slideshow (GPU transitions + audio), Draw Board annotations, Touch/Trackpad gestures, Preferences & Keybinding editor.
 
 ---
 
@@ -80,3 +83,5 @@ Built targeting `x86_64-pc-windows-msvc` with a pragmatic mix of pure-Rust crate
 - **`Delete` inside an archive:** Single-entry deletion inside archives is disabled and reports a non-intrusive toast (preventing slow/risky repacking). Deleting the archive file itself is only available through an explicit action.
 - **Window sizing:** Fixed / remembered window size only — no automatic window resizing when stepping through images. Images scale to fit inside the viewport.
 - **Multiple images from Explorer:** Opening another image spawns a new window by default (making side-by-side comparison easy), with an optional single-instance mode planned later.
+- **Folder sort order:** Stepping order should match the user's active folder ordering rather than silently using an unrelated order. Currently uses natural filename sorting (`natural_cmp`); planned enhancements add in-app sort modes (Name, Date Modified, Size, Type, Ascending/Descending) and querying the active Windows Explorer window's sort column/direction via COM (`IShellWindows` / `IFolderView2`).
+- **Windows file associations & per-format icons:** Quicklime will support self-registration for supported image and archive formats under per-user `HKCU\Software\Classes` and `RegisteredApplications` (no UAC/admin needed), assigning distinct per-format ProgIDs (`Quicklime.png`, `Quicklime.jxl`, `Quicklime.webp`, `Quicklime.cbz`, etc.) backed by multi-size `.ico` resources embedded into `quicklime.exe`.
