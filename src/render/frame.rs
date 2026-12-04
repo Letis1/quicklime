@@ -246,7 +246,8 @@ mod tests {
         if let Some((img_w, img_h, rgba)) = sample_image {
             renderer
                 .viewport_mut()
-                .set_image(&device, &queue, img_w, img_h, rgba);
+                .set_image(&device, &queue, img_w, img_h, rgba)
+                .expect("offscreen sample image upload failed");
         }
 
         let mut last_rect = crate::render::ViewportRect::default();

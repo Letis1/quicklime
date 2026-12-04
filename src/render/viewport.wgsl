@@ -52,13 +52,15 @@ fn cubic_weight(x: f32) -> vec4<f32> {
     return vec4<f32>(w0, w1, w2, w3);
 }
 
-fn sample_catmull_rom(uv: vec2<f32>, tex_size: vec2<f32>) -> vec4<f32> {
+fn sample_catmull_rom(uv: vec2<f32>) -> vec4<f32> {
+    let tex_dims = vec2<i32>(textureDimensions(image_texture));
+    let tex_size = vec2<f32>(tex_dims);
     let coord = uv * tex_size - 0.5;
     let base = floor(coord);
     let f = coord - base;
     let wx = cubic_weight(f.x);
     let wy = cubic_weight(f.y);
-    let max_coord = vec2<i32>(tex_size) - vec2<i32>(1, 1);
+    let max_coord = tex_dims - vec2<i32>(1, 1);
 
     var accum = vec4<f32>(0.0);
     for (var j: i32 = -1; j <= 2; j = j + 1) {
@@ -96,7 +98,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     if uniforms.zoom >= 2.0 {
         sample = textureSampleLevel(image_texture, nearest_sampler, img_uv, 0.0);
     } else if uniforms.zoom < 1.0 {
-        sample = sample_catmull_rom(img_uv, uniforms.image_size);
+        sample = sample_catmull_rom(img_uv);
     } else {
         sample = textureSampleLevel(image_texture, linear_sampler, img_uv, 0.0);
     }

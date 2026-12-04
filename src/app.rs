@@ -28,6 +28,129 @@ pub enum AppEvent {
     DecodeReady,
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+struct AnimPlayback {
+    frame_index: usize,
+    playing: bool,
+    loops_done: u32,
+    completed: bool,
+    next_frame_at: Option<Instant>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct AnimTick {
+    frame_changed: bool,
+    playback_changed: bool,
+    next_deadline: Option<Instant>,
+}
+
+impl AnimPlayback {
+    fn reset_for_image(frame_count: usize, first_delay: Duration, now: Instant) -> Self {
+        if frame_count > 1 {
+            Self {
+                frame_index: 0,
+                playing: true,
+                loops_done: 0,
+                completed: false,
+                next_frame_at: Some(now + first_delay),
+            }
+        } else {
+            Self::default()
+        }
+    }
+
+    fn tick(&mut self, now: Instant, frame_delays: &[Duration], loop_count: LoopCount) -> AnimTick {
+        if !self.playing || frame_delays.len() <= 1 {
+            return AnimTick {
+                frame_changed: false,
+                playback_changed: false,
+                next_deadline: None,
+            };
+        }
+
+        let Some(deadline) = self.next_frame_at else {
+            return AnimTick {
+                frame_changed: false,
+                playback_changed: false,
+                next_deadline: None,
+            };
+        };
+
+        if now < deadline {
+            return AnimTick {
+                frame_changed: false,
+                playback_changed: false,
+                next_deadline: Some(deadline),
+            };
+        }
+
+        let next_idx = self.frame_index + 1;
+        if next_idx >= frame_delays.len() {
+            self.loops_done += 1;
+            if let LoopCount::Finite(max_loops) = loop_count
+                && self.loops_done >= max_loops
+            {
+                self.playing = false;
+                self.completed = true;
+                self.next_frame_at = None;
+                return AnimTick {
+                    frame_changed: false,
+                    playback_changed: true,
+                    next_deadline: None,
+                };
+            }
+            self.frame_index = 0;
+        } else {
+            self.frame_index = next_idx;
+        }
+
+        let next_deadline = now + frame_delays[self.frame_index];
+        self.next_frame_at = Some(next_deadline);
+        AnimTick {
+            frame_changed: true,
+            playback_changed: false,
+            next_deadline: Some(next_deadline),
+        }
+    }
+
+    /// Toggles playback, restarting from frame 0 if a finite animation already completed.
+    /// Returns true if `frame_index` jumped back to 0.
+    fn toggle_play(&mut self, now: Instant, frame_delays: &[Duration]) -> bool {
+        if frame_delays.len() <= 1 {
+            return false;
+        }
+        if self.playing {
+            self.playing = false;
+            self.next_frame_at = None;
+            return false;
+        }
+
+        let restarted = if self.completed {
+            self.frame_index = 0;
+            self.loops_done = 0;
+            self.completed = false;
+            true
+        } else {
+            false
+        };
+
+        self.playing = true;
+        self.next_frame_at = Some(now + frame_delays[self.frame_index]);
+        restarted
+    }
+
+    fn step(&mut self, delta: isize, frame_count: usize) {
+        if frame_count <= 1 {
+            return;
+        }
+        self.playing = false;
+        self.completed = false;
+        self.next_frame_at = None;
+        self.frame_index =
+            (self.frame_index as isize + delta).rem_euclid(frame_count as isize) as usize;
+    }
+}
+
 struct GpuState {
     surface: wgpu::Surface<'static>,
     device: wgpu::Device,
@@ -117,10 +240,7 @@ pub struct QuicklimeApp {
     source_id: SourceId,
     active_index: usize,
     active_image: Option<Arc<DecodedImage>>,
-    anim_frame_index: usize,
-    anim_playing: bool,
-    anim_loops_done: u32,
-    next_anim_frame_at: Option<Instant>,
+    anim: AnimPlayback,
     zoom_mode: ZoomMode,
     pan_offset: [f32; 2],
     transform: ViewportTransform,
@@ -152,10 +272,7 @@ impl QuicklimeApp {
             source_id: SourceId(0),
             active_index: 0,
             active_image: None,
-            anim_frame_index: 0,
-            anim_playing: false,
-            anim_loops_done: 0,
-            next_anim_frame_at: None,
+            anim: AnimPlayback::default(),
             zoom_mode: ZoomMode::FitToWindow,
             pan_offset: [0.0, 0.0],
             transform: ViewportTransform::default(),
@@ -203,6 +320,7 @@ impl QuicklimeApp {
 
                 if self.source.as_ref().is_some_and(|s| s.is_empty()) {
                     self.active_image = None;
+                    self.anim = AnimPlayback::default();
                     self.ui_state.active_path = Some(path);
                     self.ui_state.display_name = None;
                     self.ui_state.entry_index = 0;
@@ -211,6 +329,7 @@ impl QuicklimeApp {
                     self.ui_state.file_size = None;
                     self.ui_state.format_name = None;
                     self.ui_state.anim_frame_count = 0;
+                    self.ui_state.anim_playing = false;
                     self.ui_state.loading = false;
                     self.ui_state.error_message =
                         Some("No supported images found in folder.".to_owned());
@@ -224,8 +343,19 @@ impl QuicklimeApp {
                 }
             }
             Err(err) => {
+                self.active_image = None;
+                self.anim = AnimPlayback::default();
+                self.ui_state.loading = false;
+                self.ui_state.image_dimensions = None;
+                self.ui_state.format_name = None;
+                self.ui_state.anim_frame_count = 0;
+                self.ui_state.anim_playing = false;
                 self.ui_state.error_message = Some(err.clone());
                 self.ui_state.show_toast(err, Duration::from_secs(3));
+                if let Some(gpu) = &mut self.gpu {
+                    gpu.frame_renderer.viewport_mut().clear_image();
+                }
+                self.update_window_title();
                 self.request_redraw();
             }
         }
@@ -241,10 +371,7 @@ impl QuicklimeApp {
         let index = index.min(source.len() - 1);
         self.active_index = index;
         self.active_image = None;
-        self.anim_frame_index = 0;
-        self.anim_playing = false;
-        self.anim_loops_done = 0;
-        self.next_anim_frame_at = None;
+        self.anim = AnimPlayback::default();
         self.zoom_mode = ZoomMode::FitToWindow;
         self.pan_offset = [0.0, 0.0];
 
@@ -289,25 +416,26 @@ impl QuicklimeApp {
         let Some(frame) = img.frames.first() else {
             return;
         };
+        let mut downscaled_notice = None;
         if let Some(gpu) = &mut self.gpu {
-            gpu.frame_renderer.viewport_mut().set_image(
+            match gpu.frame_renderer.viewport_mut().set_image(
                 &gpu.device,
                 &gpu.queue,
                 frame.width,
                 frame.height,
                 &frame.rgba,
-            );
+            ) {
+                Ok(scaled) => downscaled_notice = scaled,
+                Err(err) => {
+                    self.ui_state.loading = false;
+                    self.ui_state.error_message = Some(err);
+                    return;
+                }
+            }
         }
 
-        let is_anim = img.is_animated();
-        self.anim_frame_index = 0;
-        self.anim_loops_done = 0;
-        self.anim_playing = is_anim;
-        self.next_anim_frame_at = if is_anim {
-            Some(Instant::now() + frame.delay)
-        } else {
-            None
-        };
+        let now = Instant::now();
+        self.anim = AnimPlayback::reset_for_image(img.frames.len(), frame.delay, now);
 
         self.ui_state.loading = false;
         self.ui_state.error_message = None;
@@ -315,7 +443,22 @@ impl QuicklimeApp {
         self.ui_state.format_name = Some(img.format_name);
         self.ui_state.anim_frame_index = 0;
         self.ui_state.anim_frame_count = img.frames.len();
-        self.ui_state.anim_playing = is_anim;
+        self.ui_state.anim_playing = self.anim.playing;
+
+        if let Some((tw, th)) = downscaled_notice {
+            self.ui_state.show_toast(
+                format!("Scaled to {tw}x{th} to fit GPU texture limit"),
+                Duration::from_secs(3),
+            );
+        } else if img.truncated_frames {
+            self.ui_state.show_toast(
+                format!(
+                    "Animation truncated at {} frames to fit memory limit",
+                    img.frames.len()
+                ),
+                Duration::from_secs(3),
+            );
+        }
 
         self.active_image = Some(img);
         self.sync_camera_transform();
@@ -391,20 +534,15 @@ impl QuicklimeApp {
     }
 
     fn toggle_anim_play(&mut self) {
-        let Some(img) = &self.active_image else {
+        let Some(img) = self.active_image.clone() else {
             return;
         };
-        if !img.is_animated() {
-            return;
+        let delays: Vec<Duration> = img.frames.iter().map(|f| f.delay).collect();
+        let restarted = self.anim.toggle_play(Instant::now(), &delays);
+        self.ui_state.anim_playing = self.anim.playing;
+        if restarted {
+            self.upload_current_anim_frame(&img);
         }
-        self.anim_playing = !self.anim_playing;
-        self.ui_state.anim_playing = self.anim_playing;
-        self.next_anim_frame_at = if self.anim_playing {
-            let delay = img.frames[self.anim_frame_index].delay;
-            Some(Instant::now() + delay)
-        } else {
-            None
-        };
         self.request_redraw();
     }
 
@@ -412,71 +550,47 @@ impl QuicklimeApp {
         let Some(img) = self.active_image.clone() else {
             return;
         };
-        let count = img.frames.len();
-        if count <= 1 {
-            return;
-        }
-        self.anim_playing = false;
+        self.anim.step(delta, img.frames.len());
         self.ui_state.anim_playing = false;
-        self.next_anim_frame_at = None;
-        self.anim_frame_index =
-            (self.anim_frame_index as isize + delta).rem_euclid(count as isize) as usize;
         self.upload_current_anim_frame(&img);
         self.request_redraw();
     }
 
     fn upload_current_anim_frame(&mut self, img: &DecodedImage) {
-        let Some(frame) = img.frames.get(self.anim_frame_index) else {
+        let Some(frame) = img.frames.get(self.anim.frame_index) else {
             return;
         };
-        if let Some(gpu) = &mut self.gpu {
-            gpu.frame_renderer.viewport_mut().update_image_pixels(
+        if let Some(gpu) = &mut self.gpu
+            && let Err(err) = gpu.frame_renderer.viewport_mut().update_image_pixels(
                 &gpu.device,
                 &gpu.queue,
                 frame.width,
                 frame.height,
                 &frame.rgba,
-            );
+            )
+        {
+            self.ui_state.error_message = Some(err);
         }
-        self.ui_state.anim_frame_index = self.anim_frame_index;
+        self.ui_state.anim_frame_index = self.anim.frame_index;
     }
 
-    fn advance_animation_if_due(&mut self, now: Instant) -> Option<Duration> {
-        if !self.anim_playing {
-            return None;
+    fn advance_animation_if_due(&mut self, now: Instant) -> AnimTick {
+        let Some(img) = self.active_image.clone() else {
+            return AnimTick {
+                frame_changed: false,
+                playback_changed: false,
+                next_deadline: None,
+            };
+        };
+        let delays: Vec<Duration> = img.frames.iter().map(|f| f.delay).collect();
+        let tick = self.anim.tick(now, &delays, img.loop_count);
+        if tick.frame_changed {
+            self.upload_current_anim_frame(&img);
         }
-        let img = self.active_image.clone()?;
-        if img.frames.len() <= 1 {
-            return None;
+        if tick.playback_changed {
+            self.ui_state.anim_playing = self.anim.playing;
         }
-
-        if let Some(deadline) = self.next_anim_frame_at {
-            if now >= deadline {
-                let next_idx = self.anim_frame_index + 1;
-                if next_idx >= img.frames.len() {
-                    self.anim_loops_done += 1;
-                    if let LoopCount::Finite(max_loops) = img.loop_count
-                        && self.anim_loops_done >= max_loops
-                    {
-                        self.anim_playing = false;
-                        self.ui_state.anim_playing = false;
-                        self.next_anim_frame_at = None;
-                        return None;
-                    }
-                    self.anim_frame_index = 0;
-                } else {
-                    self.anim_frame_index = next_idx;
-                }
-
-                self.upload_current_anim_frame(&img);
-                let delay = img.frames[self.anim_frame_index].delay;
-                self.next_anim_frame_at = Some(now + delay);
-                return Some(delay);
-            }
-            return Some(deadline.saturating_duration_since(now));
-        }
-
-        None
+        tick
     }
 
     fn handle_decode_ready(&mut self) {
@@ -487,7 +601,16 @@ impl QuicklimeApp {
         };
 
         for res in results {
-            if res.cancelled || res.key != active_key {
+            if res.key != active_key {
+                continue;
+            }
+            if res.cancelled {
+                if self.active_image.is_none()
+                    && let Some(source) = &self.source
+                {
+                    self.cache
+                        .request_and_prefetch(source, self.source_id, self.active_index);
+                }
                 continue;
             }
             match res.result {
@@ -637,21 +760,10 @@ impl QuicklimeApp {
         }
     }
 
-    fn cursor_in_viewport(&self) -> bool {
-        let Some([x, y]) = self.last_cursor_pos else {
-            return true;
-        };
-        let r = self.last_viewport_rect;
-        x >= r.x as f32
-            && x <= (r.x + r.width) as f32
-            && y >= r.y as f32
-            && y <= (r.y + r.height) as f32
-    }
-
     fn render_frame(&mut self) {
         let now = Instant::now();
         let toast_remaining = self.ui_state.prune_toast(now);
-        let anim_remaining = self.advance_animation_if_due(now);
+        let anim_tick = self.advance_animation_if_due(now);
 
         let (Some(window), Some(gpu), Some(egui_state)) =
             (&self.window, &mut self.gpu, &mut self.egui_state)
@@ -748,8 +860,8 @@ impl QuicklimeApp {
         if let Some(d) = toast_remaining {
             soonest_delay = soonest_delay.min(d);
         }
-        if let Some(d) = anim_remaining {
-            soonest_delay = soonest_delay.min(d);
+        if let Some(deadline) = anim_tick.next_deadline {
+            soonest_delay = soonest_delay.min(deadline.saturating_duration_since(now));
         }
 
         self.next_repaint_at = if soonest_delay.is_zero() {
@@ -831,6 +943,31 @@ impl ApplicationHandler<AppEvent> for QuicklimeApp {
             self.last_cursor_pos = Some([position.x as f32, position.y as f32]);
         }
 
+        // Route viewport wheel gestures before egui sees them because CentralPanel claims pointer input.
+        if let WindowEvent::MouseWheel { delta, .. } = &event
+            && should_route_wheel_to_viewport(self.last_cursor_pos, self.last_viewport_rect, false)
+        {
+            let scroll = match delta {
+                MouseScrollDelta::LineDelta(_, y) => *y,
+                MouseScrollDelta::PixelDelta(pos) => pos.y as f32 / 24.0,
+            };
+            if scroll.abs() > f32::EPSILON {
+                if self.modifiers.control_key() {
+                    let factor = if scroll > 0.0 {
+                        ZOOM_STEP_FACTOR
+                    } else {
+                        1.0 / ZOOM_STEP_FACTOR
+                    };
+                    self.zoom_by(factor, self.last_cursor_pos);
+                } else if scroll < 0.0 {
+                    self.step_entry(1);
+                } else {
+                    self.step_entry(-1);
+                }
+                return;
+            }
+        }
+
         let mut needs_redraw = false;
         let mut consumed_by_egui = false;
 
@@ -858,29 +995,6 @@ impl ApplicationHandler<AppEvent> for QuicklimeApp {
                 self.open_path(path);
                 return;
             }
-            WindowEvent::MouseWheel { delta, .. }
-                if !consumed_by_egui && self.cursor_in_viewport() =>
-            {
-                let scroll = match delta {
-                    MouseScrollDelta::LineDelta(_, y) => y,
-                    MouseScrollDelta::PixelDelta(pos) => pos.y as f32 / 24.0,
-                };
-                if scroll.abs() > f32::EPSILON {
-                    if self.modifiers.control_key() {
-                        let factor = if scroll > 0.0 {
-                            ZOOM_STEP_FACTOR
-                        } else {
-                            1.0 / ZOOM_STEP_FACTOR
-                        };
-                        self.zoom_by(factor, self.last_cursor_pos);
-                    } else if scroll < 0.0 {
-                        self.step_entry(1);
-                    } else {
-                        self.step_entry(-1);
-                    }
-                    return;
-                }
-            }
             WindowEvent::KeyboardInput { event, .. } if !consumed_by_egui => {
                 if self.handle_key_event(&event) {
                     needs_redraw = true;
@@ -900,16 +1014,13 @@ impl ApplicationHandler<AppEvent> for QuicklimeApp {
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         let now = Instant::now();
-        if let Some(anim_delay) = self.advance_animation_if_due(now) {
+        let tick = self.advance_animation_if_due(now);
+        if tick.frame_changed || tick.playback_changed {
             self.request_redraw();
-            if anim_delay.is_zero() {
-                event_loop.set_control_flow(ControlFlow::Wait);
-                return;
-            }
         }
 
         let mut soonest_deadline = self.next_repaint_at;
-        if let Some(anim_at) = self.next_anim_frame_at {
+        if let Some(anim_at) = tick.next_deadline {
             soonest_deadline = Some(match soonest_deadline {
                 Some(d) => d.min(anim_at),
                 None => anim_at,
@@ -929,5 +1040,111 @@ impl ApplicationHandler<AppEvent> for QuicklimeApp {
                 event_loop.set_control_flow(ControlFlow::Wait);
             }
         }
+    }
+}
+
+fn should_route_wheel_to_viewport(
+    cursor_pos: Option<[f32; 2]>,
+    viewport_rect: ViewportRect,
+    has_modal: bool,
+) -> bool {
+    if has_modal || !viewport_rect.is_valid() {
+        return false;
+    }
+    let Some([x, y]) = cursor_pos else {
+        return true;
+    };
+    x >= viewport_rect.x as f32
+        && x < (viewport_rect.x + viewport_rect.width) as f32
+        && y >= viewport_rect.y as f32
+        && y < (viewport_rect.y + viewport_rect.height) as f32
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use super::{AnimPlayback, should_route_wheel_to_viewport};
+    use crate::codec::LoopCount;
+    use crate::render::ViewportRect;
+
+    #[test]
+    fn wheel_routing_is_scoped_to_viewport_rect() {
+        let vp = ViewportRect {
+            x: 0,
+            y: 34,
+            width: 1020,
+            height: 740,
+        };
+        assert!(should_route_wheel_to_viewport(
+            Some([500.0, 400.0]),
+            vp,
+            false
+        ));
+        assert!(!should_route_wheel_to_viewport(
+            Some([1100.0, 400.0]),
+            vp,
+            false
+        ));
+        assert!(!should_route_wheel_to_viewport(
+            Some([500.0, 15.0]),
+            vp,
+            false
+        ));
+        assert!(!should_route_wheel_to_viewport(
+            Some([500.0, 400.0]),
+            vp,
+            true
+        ));
+    }
+
+    #[test]
+    fn animation_tick_waits_between_frames_and_restarts_after_finite_completion() {
+        let t0 = Instant::now();
+        let delays = [Duration::from_millis(100), Duration::from_millis(100)];
+        let mut anim = AnimPlayback::reset_for_image(delays.len(), delays[0], t0);
+
+        // Before deadline: must not trigger a frame or playback redraw.
+        let early = anim.tick(
+            t0 + Duration::from_millis(40),
+            &delays,
+            LoopCount::Finite(1),
+        );
+        assert!(!early.frame_changed);
+        assert!(!early.playback_changed);
+        assert!(early.next_deadline.is_some());
+
+        // Advance to frame 1.
+        let f1 = anim.tick(
+            t0 + Duration::from_millis(100),
+            &delays,
+            LoopCount::Finite(1),
+        );
+        assert!(f1.frame_changed);
+        assert_eq!(anim.frame_index, 1);
+
+        // Pause mid-animation and resume: keeps frame index 1.
+        assert!(!anim.toggle_play(t0 + Duration::from_millis(120), &delays));
+        assert!(!anim.playing);
+        assert!(!anim.toggle_play(t0 + Duration::from_millis(130), &delays));
+        assert!(anim.playing);
+        assert_eq!(anim.frame_index, 1);
+
+        // Complete finite loop: stops at frame 1 with completed = true.
+        let done = anim.tick(
+            t0 + Duration::from_millis(240),
+            &delays,
+            LoopCount::Finite(1),
+        );
+        assert!(!done.frame_changed);
+        assert!(done.playback_changed);
+        assert!(!anim.playing);
+        assert!(anim.completed);
+
+        // Pressing Play after finite completion restarts at frame 0.
+        assert!(anim.toggle_play(t0 + Duration::from_millis(300), &delays));
+        assert!(anim.playing);
+        assert!(!anim.completed);
+        assert_eq!(anim.frame_index, 0);
     }
 }

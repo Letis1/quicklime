@@ -28,7 +28,10 @@ impl FolderSource {
                 .unwrap_or_else(|_| path.to_path_buf())
         };
 
-        let (dir, target_file) = if abs_path.is_dir() {
+        let meta = std::fs::metadata(&abs_path)
+            .map_err(|err| format!("failed to open {}: {err}", abs_path.display()))?;
+
+        let (dir, target_file) = if meta.is_dir() {
             (abs_path, None)
         } else {
             let parent = abs_path
@@ -98,10 +101,13 @@ impl FolderSource {
 
         entries.sort_by(|a, b| natural_cmp(&a.name, &b.name));
 
-        let active_index = target_file
-            .as_deref()
-            .and_then(|t| entries.iter().position(|e| paths_match(&e.path, t)))
-            .unwrap_or(0);
+        let active_index = match target_file.as_deref() {
+            Some(target) => entries
+                .iter()
+                .position(|e| paths_match(&e.path, target))
+                .ok_or_else(|| format!("file not found: {}", target.display()))?,
+            None => 0,
+        };
 
         Ok((
             Self {
@@ -152,5 +158,33 @@ fn paths_match(a: &Path, b: &Path) -> bool {
             .eq_ignore_ascii_case(&b.to_string_lossy())
     } else {
         a == b
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::FolderSource;
+
+    #[test]
+    fn opening_missing_file_returns_error_instead_of_sibling() {
+        let unique = format!(
+            "quicklime_folder_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        let dir = std::env::temp_dir().join(unique);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        std::fs::write(dir.join("existing.png"), b"not-empty").expect("create sibling file");
+
+        let res = FolderSource::open(&dir.join("missing.png"));
+        let _ = std::fs::remove_dir_all(&dir);
+
+        assert!(
+            res.is_err(),
+            "missing explicit file should return Err instead of falling back to existing.png"
+        );
     }
 }

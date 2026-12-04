@@ -42,6 +42,7 @@ struct DecodeJob {
 
 struct QueueState {
     jobs: VecDeque<DecodeJob>,
+    active_key: Option<CacheKey>,
     shutdown: bool,
 }
 
@@ -67,9 +68,21 @@ pub struct ImageCache {
 impl ImageCache {
     /// Creates an image cache with `max_bytes` RAM budget and spawns background decode workers.
     pub fn new(max_bytes: usize, on_ready: impl Fn() + Send + Sync + 'static) -> Self {
+        let worker_count = std::thread::available_parallelism()
+            .map(|n| n.get().clamp(2, 4))
+            .unwrap_or(2);
+        Self::with_workers(max_bytes, worker_count, on_ready)
+    }
+
+    fn with_workers(
+        max_bytes: usize,
+        worker_count: usize,
+        on_ready: impl Fn() + Send + Sync + 'static,
+    ) -> Self {
         let shared = Arc::new(SharedState {
             queue: Mutex::new(QueueState {
                 jobs: VecDeque::new(),
+                active_key: None,
                 shutdown: false,
             }),
             cv: Condvar::new(),
@@ -78,10 +91,6 @@ impl ImageCache {
         });
 
         let notify: Arc<dyn Fn() + Send + Sync> = Arc::new(on_ready);
-        let worker_count = std::thread::available_parallelism()
-            .map(|n| n.get().clamp(2, 4))
-            .unwrap_or(2);
-
         let mut workers = Vec::with_capacity(worker_count);
         for worker_idx in 0..worker_count {
             let shared_ref = Arc::clone(&shared);
@@ -128,32 +137,54 @@ impl ImageCache {
             return;
         }
 
-        let generation = self
-            .shared
-            .current_generation
-            .fetch_add(1, Ordering::SeqCst)
-            + 1;
         let active_key = CacheKey {
             source_id,
             index: active_index,
         };
         self.latest_key = Some(active_key);
 
-        let mut new_jobs = Vec::new();
-        if !self.entries.contains_key(&active_key) && self.in_flight.insert(active_key) {
-            new_jobs.push((
-                true,
-                DecodeJob {
-                    key: active_key,
-                    generation,
-                    is_prefetch: false,
-                    source: Arc::clone(source),
-                },
-            ));
+        let generation = self
+            .shared
+            .current_generation
+            .fetch_add(1, Ordering::SeqCst)
+            + 1;
+        let mut queue = self
+            .shared
+            .queue
+            .lock()
+            .expect("decode queue lock poisoned");
+        queue.active_key = Some(active_key);
+
+        // Promote a queued prefetch job if its entry just became active, and drop stale prefetches.
+        let mut promoted: Option<DecodeJob> = None;
+        let old_jobs = std::mem::take(&mut queue.jobs);
+        for mut job in old_jobs {
+            if job.key == active_key && promoted.is_none() {
+                job.is_prefetch = false;
+                job.generation = generation;
+                promoted = Some(job);
+            } else if job.is_prefetch && job.generation != generation {
+                self.in_flight.remove(&job.key);
+            } else {
+                queue.jobs.push_back(job);
+            }
         }
 
-        let prefetch_offsets: [isize; 3] = [1, 2, -1];
-        for offset in prefetch_offsets {
+        let mut added = false;
+        if let Some(job) = promoted {
+            queue.jobs.push_front(job);
+            added = true;
+        } else if !self.entries.contains_key(&active_key) && self.in_flight.insert(active_key) {
+            queue.jobs.push_front(DecodeJob {
+                key: active_key,
+                generation,
+                is_prefetch: false,
+                source: Arc::clone(source),
+            });
+            added = true;
+        }
+
+        for offset in [1isize, 2, -1] {
             let Some(idx) = wrapped_index(active_index, offset, len) else {
                 continue;
             };
@@ -162,39 +193,19 @@ impl ImageCache {
                 index: idx,
             };
             if !self.entries.contains_key(&key) && self.in_flight.insert(key) {
-                new_jobs.push((
-                    false,
-                    DecodeJob {
-                        key,
-                        generation,
-                        is_prefetch: true,
-                        source: Arc::clone(source),
-                    },
-                ));
+                queue.jobs.push_back(DecodeJob {
+                    key,
+                    generation,
+                    is_prefetch: true,
+                    source: Arc::clone(source),
+                });
+                added = true;
             }
         }
 
-        if new_jobs.is_empty() {
-            return;
+        if added {
+            self.shared.cv.notify_all();
         }
-
-        let mut queue = self
-            .shared
-            .queue
-            .lock()
-            .expect("decode queue lock poisoned");
-        // Drop queued stale prefetch jobs immediately so rapid scrolling stays responsive.
-        queue
-            .jobs
-            .retain(|job| !job.is_prefetch || job.generation == generation);
-        for (priority, job) in new_jobs {
-            if priority {
-                queue.jobs.push_front(job);
-            } else {
-                queue.jobs.push_back(job);
-            }
-        }
-        self.shared.cv.notify_all();
     }
 
     /// Drains completed background decodes, updates the LRU cache, and returns the results.
@@ -283,7 +294,7 @@ impl Drop for ImageCache {
 
 fn worker_loop(shared: Arc<SharedState>, notify: Arc<dyn Fn() + Send + Sync>) {
     loop {
-        let job = {
+        let (job, skip_as_stale) = {
             let mut queue = shared.queue.lock().expect("decode queue lock poisoned");
             while queue.jobs.is_empty() && !queue.shutdown {
                 queue = shared
@@ -294,21 +305,25 @@ fn worker_loop(shared: Arc<SharedState>, notify: Arc<dyn Fn() + Send + Sync>) {
             if queue.shutdown {
                 return;
             }
-            queue.jobs.pop_front()
+            let Some(job) = queue.jobs.pop_front() else {
+                continue;
+            };
+            let active_gen = shared.current_generation.load(Ordering::Acquire);
+            let stale = job.is_prefetch
+                && job.generation != active_gen
+                && queue.active_key != Some(job.key);
+            (job, stale)
         };
 
-        let Some(job) = job else {
-            continue;
-        };
-
-        let active_gen = shared.current_generation.load(Ordering::Acquire);
-        if job.is_prefetch && job.generation != active_gen {
+        if skip_as_stale {
             let mut results = shared.results.lock().expect("decode results lock poisoned");
             results.push(DecodeResult {
                 key: job.key,
                 cancelled: true,
                 result: Err(String::new()),
             });
+            drop(results);
+            notify();
             continue;
         }
 
@@ -343,11 +358,14 @@ fn wrapped_index(current: usize, offset: isize, len: usize) -> Option<usize> {
 
 #[cfg(test)]
 mod tests {
-    use std::sync::Arc;
+    use std::path::PathBuf;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Condvar, Mutex, mpsc};
     use std::time::Duration;
 
     use super::{CacheKey, ImageCache, SourceId};
     use crate::codec::{DecodedFrame, DecodedImage, LoopCount};
+    use crate::source::{EntryMeta, ImageSource};
 
     fn dummy_image(byte_len: usize) -> Arc<DecodedImage> {
         Arc::new(DecodedImage {
@@ -359,12 +377,54 @@ mod tests {
             }],
             format_name: "PNG",
             loop_count: LoopCount::Infinite,
+            truncated_frames: false,
         })
+    }
+
+    struct GatedSource {
+        png_bytes: Vec<u8>,
+        gate_index_zero: Arc<(Mutex<bool>, Condvar)>,
+        index_zero_entered: Arc<AtomicBool>,
+    }
+
+    impl ImageSource for GatedSource {
+        fn source_label(&self) -> &str {
+            "gated"
+        }
+
+        fn len(&self) -> usize {
+            4
+        }
+
+        fn entry_meta(&self, index: usize) -> Option<EntryMeta> {
+            (index < 4).then(|| EntryMeta {
+                display_name: format!("img_{index}.png"),
+                full_label: format!("img_{index}.png"),
+                byte_size: Some(self.png_bytes.len() as u64),
+                extension: Some("png".to_owned()),
+            })
+        }
+
+        fn read_bytes(&self, index: usize) -> Result<Vec<u8>, String> {
+            if index == 0 {
+                self.index_zero_entered.store(true, Ordering::SeqCst);
+                let (lock, cv) = &*self.gate_index_zero;
+                let mut released = lock.lock().expect("gate lock");
+                while !*released {
+                    released = cv.wait(released).expect("gate wait");
+                }
+            }
+            Ok(self.png_bytes.clone())
+        }
+
+        fn entry_path(&self, _index: usize) -> Option<PathBuf> {
+            None
+        }
     }
 
     #[test]
     fn lru_eviction_respects_budget_and_keeps_recent() {
-        let mut cache = ImageCache::new(250, || {});
+        let mut cache = ImageCache::with_workers(250, 1, || {});
         let k1 = CacheKey {
             source_id: SourceId(1),
             index: 0,
@@ -386,5 +446,59 @@ mod tests {
         assert!(cache.get(k1).is_some());
         assert!(cache.get(k2).is_none());
         assert!(cache.get(k3).is_some());
+    }
+
+    #[test]
+    fn promoting_queued_prefetch_never_strands_in_flight() {
+        let mut png_bytes = Vec::new();
+        let img = image::RgbaImage::from_pixel(2, 2, image::Rgba([10, 20, 30, 255]));
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(
+                &mut std::io::Cursor::new(&mut png_bytes),
+                image::ImageFormat::Png,
+            )
+            .expect("encode test png");
+
+        let gate = Arc::new((Mutex::new(false), Condvar::new()));
+        let entered = Arc::new(AtomicBool::new(false));
+        let source: Arc<dyn ImageSource> = Arc::new(GatedSource {
+            png_bytes,
+            gate_index_zero: Arc::clone(&gate),
+            index_zero_entered: Arc::clone(&entered),
+        });
+
+        let (tx, rx) = mpsc::channel();
+        // Single worker ensures index 0 blocks while prefetches sit queued, then index 1 is promoted.
+        let mut cache = ImageCache::with_workers(1024 * 1024, 1, move || {
+            let _ = tx.send(());
+        });
+
+        cache.request_and_prefetch(&source, SourceId(1), 0);
+        while !entered.load(Ordering::SeqCst) {
+            std::thread::yield_now();
+        }
+
+        // Rapidly step to index 1 while worker is busy on 0, then step to index 2 and back to 1.
+        cache.request_and_prefetch(&source, SourceId(1), 1);
+        cache.request_and_prefetch(&source, SourceId(1), 2);
+        cache.request_and_prefetch(&source, SourceId(1), 1);
+
+        {
+            let (lock, cv) = &*gate;
+            *lock.lock().expect("gate lock") = true;
+            cv.notify_all();
+        }
+
+        let key1 = CacheKey {
+            source_id: SourceId(1),
+            index: 1,
+        };
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while cache.get(key1).is_none() {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            assert!(!remaining.is_zero(), "promoted entry 1 remained stranded");
+            let _ = rx.recv_timeout(remaining);
+            let _ = cache.poll_results();
+        }
     }
 }

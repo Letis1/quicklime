@@ -45,7 +45,11 @@ impl Drop for ComGuard {
 }
 
 /// Decodes an image buffer via Windows Imaging Component (HEIC, AVIF, WMF, EMF, RAW, etc.).
-pub fn decode_with_wic(bytes: &[u8], ext_hint: Option<&str>) -> Result<DecodedImage, String> {
+pub fn decode_with_wic(
+    bytes: &[u8],
+    ext_hint: Option<&str>,
+    max_bytes: usize,
+) -> Result<DecodedImage, String> {
     let _com = ComGuard::acquire()?;
 
     // SAFETY: All COM pointers and buffers remain valid and scoped within this block.
@@ -71,7 +75,10 @@ pub fn decode_with_wic(bytes: &[u8], ext_hint: Option<&str>) -> Result<DecodedIm
             .map_err(|err| format!("WIC frame count query failed: {err}"))?
             .max(1);
 
-        let mut frames = Vec::with_capacity(frame_count as usize);
+        let mut frames = Vec::with_capacity((frame_count as usize).min(64));
+        let mut decoded_bytes = 0usize;
+        let mut truncated_frames = false;
+
         for index in 0..frame_count {
             let frame = decoder
                 .GetFrame(index)
@@ -105,15 +112,24 @@ pub fn decode_with_wic(bytes: &[u8], ext_hint: Option<&str>) -> Result<DecodedIm
             let stride = width
                 .checked_mul(4)
                 .ok_or_else(|| "image width overflow".to_owned())?;
-            let total_bytes = (stride as usize)
+            let frame_bytes = (stride as usize)
                 .checked_mul(height as usize)
                 .ok_or_else(|| "image buffer size overflow".to_owned())?;
-            let mut rgba = vec![0u8; total_bytes];
 
+            if decoded_bytes.saturating_add(frame_bytes) > max_bytes {
+                if frames.is_empty() {
+                    return Err("image exceeds decoded memory limit".to_owned());
+                }
+                truncated_frames = true;
+                break;
+            }
+
+            let mut rgba = vec![0u8; frame_bytes];
             converter
                 .CopyPixels(std::ptr::null(), stride, &mut rgba)
                 .map_err(|err| format!("WIC CopyPixels failed: {err}"))?;
 
+            decoded_bytes += frame_bytes;
             frames.push(DecodedFrame {
                 width,
                 height,
@@ -130,6 +146,7 @@ pub fn decode_with_wic(bytes: &[u8], ext_hint: Option<&str>) -> Result<DecodedIm
             frames,
             format_name: wic_format_label(ext_hint),
             loop_count: LoopCount::Infinite,
+            truncated_frames,
         })
     }
 }

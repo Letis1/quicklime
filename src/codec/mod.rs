@@ -2,10 +2,15 @@
 mod wic;
 
 use std::io::Cursor;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use image::metadata::LoopCount as ImageLoopCount;
-use image::{AnimationDecoder, DynamicImage, ImageFormat, ImageReader};
+use image::{AnimationDecoder, DynamicImage, ImageFormat, ImageReader, Limits};
+use jxl_oxide::image::ExtraChannelType;
+
+/// Maximum decoded RGBA bytes allowed per image/animation decode (256 MiB).
+pub const MAX_DECODED_IMAGE_BYTES: usize = 256 * 1024 * 1024;
 
 /// Repetition policy for animated images.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -29,10 +34,12 @@ pub struct DecodedImage {
     pub frames: Vec<DecodedFrame>,
     pub format_name: &'static str,
     pub loop_count: LoopCount,
+    pub truncated_frames: bool,
 }
 
 impl DecodedImage {
     /// Returns true if the image contains more than one frame.
+    #[allow(dead_code)]
     pub fn is_animated(&self) -> bool {
         self.frames.len() > 1
     }
@@ -51,41 +58,50 @@ impl DecodedImage {
     }
 }
 
-/// Decodes raw image bytes into RGBA8 frames, choosing specialized decoders before fallbacks.
+/// Decodes raw image bytes into RGBA8 frames using the default memory budget.
 pub fn decode_bytes(bytes: &[u8], ext_hint: Option<&str>) -> Result<DecodedImage, String> {
+    decode_bytes_with_limit(bytes, ext_hint, MAX_DECODED_IMAGE_BYTES)
+}
+
+/// Decodes raw image bytes into RGBA8 frames while enforcing `max_bytes` across all frames.
+pub fn decode_bytes_with_limit(
+    bytes: &[u8],
+    ext_hint: Option<&str>,
+    max_bytes: usize,
+) -> Result<DecodedImage, String> {
     let ext_lower = ext_hint.map(str::to_ascii_lowercase);
     let ext = ext_lower.as_deref();
 
     if is_jxl(bytes, ext) {
-        return decode_jxl(bytes);
+        return decode_jxl(bytes, max_bytes);
     }
 
     if is_svg(bytes, ext) {
-        return decode_svg(bytes);
+        return decode_svg(bytes, max_bytes);
     }
 
     if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
-        return decode_gif(bytes);
+        return decode_gif(bytes, max_bytes);
     }
 
     if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
-        return decode_webp(bytes);
+        return decode_webp(bytes, max_bytes);
     }
 
     if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
-        return decode_png_or_apng(bytes);
+        return decode_png_or_apng(bytes, max_bytes);
     }
 
     if ext == Some("pcx") {
-        return decode_pcx(bytes);
+        return decode_pcx(bytes, max_bytes);
     }
 
-    match decode_via_image_crate(bytes, ext) {
+    match decode_via_image_crate(bytes, ext, max_bytes) {
         Ok(decoded) => Ok(decoded),
         Err(image_err) => {
             #[cfg(windows)]
             {
-                wic::decode_with_wic(bytes, ext)
+                wic::decode_with_wic(bytes, ext, max_bytes)
                     .map(|img| apply_exif_if_static(img, bytes))
                     .map_err(|wic_err| format!("{image_err} (WIC fallback: {wic_err})"))
             }
@@ -113,7 +129,7 @@ fn is_svg(bytes: &[u8], ext: Option<&str>) -> bool {
     prefix.starts_with("<svg") || (prefix.starts_with("<?xml") && prefix.contains("<svg"))
 }
 
-fn decode_jxl(bytes: &[u8]) -> Result<DecodedImage, String> {
+fn decode_jxl(bytes: &[u8], max_bytes: usize) -> Result<DecodedImage, String> {
     let mut image = jxl_oxide::JxlImage::builder()
         .read(Cursor::new(bytes))
         .map_err(|err| format!("JXL decode failed: {err}"))?;
@@ -123,6 +139,28 @@ fn decode_jxl(bytes: &[u8]) -> Result<DecodedImage, String> {
     ));
 
     let header = image.image_header();
+    let header_w = header.size.width;
+    let header_h = header.size.height;
+    let est_frame_bytes = (header_w as usize)
+        .checked_mul(header_h as usize)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| "JXL image dimensions overflow RGBA byte count".to_owned())?;
+    if est_frame_bytes > max_bytes {
+        return Err("JXL frame exceeds decoded memory limit".to_owned());
+    }
+
+    let ec_alpha: Option<(usize, bool)> =
+        header
+            .metadata
+            .ec_info
+            .iter()
+            .enumerate()
+            .find_map(|(idx, ec)| match ec.ty {
+                ExtraChannelType::Alpha { alpha_associated } => Some((idx, alpha_associated)),
+                _ => None,
+            });
+    let ec_count = header.metadata.ec_info.len();
+
     let (tps_num, tps_den, loop_count) = match &header.metadata.animation {
         Some(anim) => {
             let lc = if anim.num_loops == 0 {
@@ -136,9 +174,16 @@ fn decode_jxl(bytes: &[u8]) -> Result<DecodedImage, String> {
     };
 
     let keyframe_count = image.num_loaded_keyframes();
-    let mut frames = Vec::with_capacity(keyframe_count.max(1));
+    let mut frames = Vec::with_capacity(keyframe_count.clamp(1, 64));
+    let mut decoded_bytes = 0usize;
+    let mut truncated_frames = false;
 
     for idx in 0..keyframe_count {
+        if idx > 0 && decoded_bytes.saturating_add(est_frame_bytes) > max_bytes {
+            truncated_frames = true;
+            break;
+        }
+
         let render = image
             .render_frame(idx)
             .map_err(|err| format!("JXL frame {idx} render failed: {err}"))?;
@@ -148,7 +193,23 @@ fn decode_jxl(bytes: &[u8]) -> Result<DecodedImage, String> {
         let channels = fb.channels();
         let buf = fb.buf();
 
-        let rgba = jxl_planar_to_rgba8(buf, width, height, channels);
+        let frame_bytes = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|px| px.checked_mul(4))
+            .ok_or_else(|| "JXL frame dimensions overflow RGBA byte count".to_owned())?;
+        if decoded_bytes.saturating_add(frame_bytes) > max_bytes {
+            if frames.is_empty() {
+                return Err("JXL frame exceeds decoded memory limit".to_owned());
+            }
+            truncated_frames = true;
+            break;
+        }
+
+        let color_channels = channels.saturating_sub(ec_count);
+        let alpha_channel = ec_alpha.map(|(ec_idx, assoc)| (color_channels + ec_idx, assoc));
+        let rgba =
+            jxl_channels_to_rgba8(buf, width, height, channels, color_channels, alpha_channel);
+
         let ticks = render.duration();
         let ms = if keyframe_count > 1 {
             let raw_ms = (f64::from(ticks) * f64::from(tps_den) / f64::from(tps_num) * 1000.0)
@@ -158,6 +219,7 @@ fn decode_jxl(bytes: &[u8]) -> Result<DecodedImage, String> {
             100
         };
 
+        decoded_bytes += rgba.len();
         frames.push(DecodedFrame {
             width,
             height,
@@ -174,58 +236,82 @@ fn decode_jxl(bytes: &[u8]) -> Result<DecodedImage, String> {
         frames,
         format_name: "JXL",
         loop_count,
+        truncated_frames,
     })
 }
 
-fn jxl_planar_to_rgba8(buf: &[f32], width: u32, height: u32, channels: usize) -> Vec<u8> {
+fn jxl_channels_to_rgba8(
+    buf: &[f32],
+    width: u32,
+    height: u32,
+    total_channels: usize,
+    color_channels: usize,
+    alpha_channel: Option<(usize, bool)>,
+) -> Vec<u8> {
     let pixel_count = (width as usize) * (height as usize);
     let mut rgba = vec![0u8; pixel_count * 4];
     let to_u8 = |v: f32| -> u8 { (v * 255.0 + 0.5).clamp(0.0, 255.0) as u8 };
 
-    match channels {
-        0 => {}
-        1 => {
-            for (i, dst) in rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-                let g = to_u8(buf[i]);
-                *dst = [g, g, g, 255];
+    if total_channels == 0 {
+        return rgba;
+    }
+
+    for (i, dst) in rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+        let base = i * total_channels;
+        let (mut r, mut g, mut b) = if color_channels >= 3 && total_channels >= 3 {
+            (buf[base], buf[base + 1], buf[base + 2])
+        } else {
+            let gray = buf[base];
+            (gray, gray, gray)
+        };
+
+        let a = match alpha_channel {
+            Some((alpha_idx, associated)) if alpha_idx < total_channels => {
+                let alpha = buf[base + alpha_idx].clamp(0.0, 1.0);
+                if associated && alpha > 1e-6 {
+                    r /= alpha;
+                    g /= alpha;
+                    b /= alpha;
+                }
+                alpha
             }
-        }
-        2 => {
-            for (i, dst) in rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-                let g = to_u8(buf[i * 2]);
-                let a = to_u8(buf[i * 2 + 1]);
-                *dst = [g, g, g, a];
-            }
-        }
-        3 => {
-            for (i, dst) in rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-                let base = i * 3;
-                *dst = [
-                    to_u8(buf[base]),
-                    to_u8(buf[base + 1]),
-                    to_u8(buf[base + 2]),
-                    255,
-                ];
-            }
-        }
-        _ => {
-            for (i, dst) in rgba.as_chunks_mut::<4>().0.iter_mut().enumerate() {
-                let base = i * channels;
-                *dst = [
-                    to_u8(buf[base]),
-                    to_u8(buf[base + 1]),
-                    to_u8(buf[base + 2]),
-                    to_u8(buf[base + 3]),
-                ];
-            }
-        }
+            _ => 1.0,
+        };
+
+        *dst = [to_u8(r), to_u8(g), to_u8(b), to_u8(a)];
     }
 
     rgba
 }
 
-fn decode_svg(bytes: &[u8]) -> Result<DecodedImage, String> {
-    let opt = resvg::usvg::Options::default();
+fn svg_font_db() -> &'static Arc<resvg::usvg::fontdb::Database> {
+    static DB: OnceLock<Arc<resvg::usvg::fontdb::Database>> = OnceLock::new();
+    DB.get_or_init(|| {
+        let mut db = resvg::usvg::fontdb::Database::new();
+        db.load_system_fonts();
+        if cfg!(target_os = "windows") {
+            db.set_sans_serif_family("Segoe UI");
+            db.set_serif_family("Times New Roman");
+            db.set_monospace_family("Consolas");
+        } else {
+            db.set_sans_serif_family("DejaVu Sans");
+            db.set_serif_family("DejaVu Serif");
+            db.set_monospace_family("DejaVu Sans Mono");
+        }
+        Arc::new(db)
+    })
+}
+
+fn decode_svg(bytes: &[u8], max_bytes: usize) -> Result<DecodedImage, String> {
+    let opt = resvg::usvg::Options {
+        fontdb: Arc::clone(svg_font_db()),
+        font_family: if cfg!(target_os = "windows") {
+            "Segoe UI".to_owned()
+        } else {
+            "DejaVu Sans".to_owned()
+        },
+        ..Default::default()
+    };
     let tree = resvg::usvg::Tree::from_data(bytes, &opt)
         .map_err(|err| format!("SVG parse failed: {err}"))?;
 
@@ -233,10 +319,19 @@ fn decode_svg(bytes: &[u8]) -> Result<DecodedImage, String> {
     let src_w = size.width().max(1.0);
     let src_h = size.height().max(1.0);
     let max_side = 4096.0f32;
-    let scale = (max_side / src_w).min(max_side / src_h).min(1.0);
+    let mut scale = (max_side / src_w).min(max_side / src_h).min(1.0);
 
-    let width = (src_w * scale).round().max(1.0) as u32;
-    let height = (src_h * scale).round().max(1.0) as u32;
+    let mut width = (src_w * scale).round().max(1.0) as u32;
+    let mut height = (src_h * scale).round().max(1.0) as u32;
+    let needed = (width as usize)
+        .saturating_mul(height as usize)
+        .saturating_mul(4);
+    if needed > max_bytes && needed > 0 {
+        let shrink = (max_bytes as f32 / needed as f32).sqrt();
+        scale *= shrink;
+        width = (src_w * scale).round().max(1.0) as u32;
+        height = (src_h * scale).round().max(1.0) as u32;
+    }
 
     let mut pixmap = resvg::tiny_skia::Pixmap::new(width, height)
         .ok_or_else(|| "failed to allocate SVG raster pixmap".to_owned())?;
@@ -268,55 +363,63 @@ fn decode_svg(bytes: &[u8]) -> Result<DecodedImage, String> {
         }],
         format_name: "SVG",
         loop_count: LoopCount::Infinite,
+        truncated_frames: false,
     })
 }
 
-fn decode_gif(bytes: &[u8]) -> Result<DecodedImage, String> {
+fn decode_gif(bytes: &[u8], max_bytes: usize) -> Result<DecodedImage, String> {
     let decoder = image::codecs::gif::GifDecoder::new(Cursor::new(bytes))
         .map_err(|err| format!("GIF decode failed: {err}"))?;
     let loop_count = map_image_loop_count(decoder.loop_count());
-    let frames = collect_image_frames(decoder.into_frames())?;
+    let (frames, truncated_frames) = collect_image_frames(decoder.into_frames(), max_bytes)?;
     Ok(DecodedImage {
         frames,
         format_name: "GIF",
         loop_count,
+        truncated_frames,
     })
 }
 
-fn decode_webp(bytes: &[u8]) -> Result<DecodedImage, String> {
+fn decode_webp(bytes: &[u8], max_bytes: usize) -> Result<DecodedImage, String> {
     let decoder = image::codecs::webp::WebPDecoder::new(Cursor::new(bytes))
         .map_err(|err| format!("WebP decode failed: {err}"))?;
 
     if decoder.has_animation() {
         let loop_count = map_image_loop_count(decoder.loop_count());
-        let frames = collect_image_frames(decoder.into_frames())?;
+        let (frames, truncated_frames) = collect_image_frames(decoder.into_frames(), max_bytes)?;
         Ok(DecodedImage {
             frames,
             format_name: "WebP",
             loop_count,
+            truncated_frames,
         })
     } else {
         let rgba_img = DynamicImage::from_decoder(decoder)
             .map_err(|err| format!("WebP decode failed: {err}"))?
             .into_rgba8();
         let (width, height) = rgba_img.dimensions();
+        let raw = rgba_img.into_raw();
+        if raw.len() > max_bytes {
+            return Err("WebP image exceeds decoded memory limit".to_owned());
+        }
         Ok(apply_exif_if_static(
             DecodedImage {
                 frames: vec![DecodedFrame {
                     width,
                     height,
-                    rgba: rgba_img.into_raw(),
+                    rgba: raw,
                     delay: Duration::from_millis(100),
                 }],
                 format_name: "WebP",
                 loop_count: LoopCount::Infinite,
+                truncated_frames: false,
             },
             bytes,
         ))
     }
 }
 
-fn decode_png_or_apng(bytes: &[u8]) -> Result<DecodedImage, String> {
+fn decode_png_or_apng(bytes: &[u8], max_bytes: usize) -> Result<DecodedImage, String> {
     let decoder = image::codecs::png::PngDecoder::new(Cursor::new(bytes))
         .map_err(|err| format!("PNG decode failed: {err}"))?;
 
@@ -329,34 +432,40 @@ fn decode_png_or_apng(bytes: &[u8]) -> Result<DecodedImage, String> {
             .apng()
             .map_err(|err| format!("APNG decode failed: {err}"))?;
         let loop_count = map_image_loop_count(apng.loop_count());
-        let frames = collect_image_frames(apng.into_frames())?;
+        let (frames, truncated_frames) = collect_image_frames(apng.into_frames(), max_bytes)?;
         Ok(DecodedImage {
             frames,
             format_name: "APNG",
             loop_count,
+            truncated_frames,
         })
     } else {
         let rgba_img = DynamicImage::from_decoder(decoder)
             .map_err(|err| format!("PNG decode failed: {err}"))?
             .into_rgba8();
         let (width, height) = rgba_img.dimensions();
+        let raw = rgba_img.into_raw();
+        if raw.len() > max_bytes {
+            return Err("PNG image exceeds decoded memory limit".to_owned());
+        }
         Ok(apply_exif_if_static(
             DecodedImage {
                 frames: vec![DecodedFrame {
                     width,
                     height,
-                    rgba: rgba_img.into_raw(),
+                    rgba: raw,
                     delay: Duration::from_millis(100),
                 }],
                 format_name: "PNG",
                 loop_count: LoopCount::Infinite,
+                truncated_frames: false,
             },
             bytes,
         ))
     }
 }
 
-fn decode_pcx(bytes: &[u8]) -> Result<DecodedImage, String> {
+fn decode_pcx(bytes: &[u8], max_bytes: usize) -> Result<DecodedImage, String> {
     let mut reader =
         pcx::Reader::new(Cursor::new(bytes)).map_err(|err| format!("PCX decode failed: {err}"))?;
     let width = u32::from(reader.width());
@@ -365,7 +474,15 @@ fn decode_pcx(bytes: &[u8]) -> Result<DecodedImage, String> {
         return Err("PCX image has zero dimensions".to_owned());
     }
 
-    let mut rgba = vec![0u8; (width as usize) * (height as usize) * 4];
+    let total_bytes = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| "PCX dimensions overflow RGBA byte count".to_owned())?;
+    if total_bytes > max_bytes {
+        return Err("PCX image exceeds decoded memory limit".to_owned());
+    }
+
+    let mut rgba = vec![0u8; total_bytes];
     if reader.is_paletted() {
         let mut indices = vec![0u8; width as usize];
         let mut rows = Vec::with_capacity(height as usize);
@@ -418,10 +535,15 @@ fn decode_pcx(bytes: &[u8]) -> Result<DecodedImage, String> {
         }],
         format_name: "PCX",
         loop_count: LoopCount::Infinite,
+        truncated_frames: false,
     })
 }
 
-fn decode_via_image_crate(bytes: &[u8], ext: Option<&str>) -> Result<DecodedImage, String> {
+fn decode_via_image_crate(
+    bytes: &[u8],
+    ext: Option<&str>,
+    max_bytes: usize,
+) -> Result<DecodedImage, String> {
     let mut reader = ImageReader::new(Cursor::new(bytes))
         .with_guessed_format()
         .map_err(|err| format!("format detection failed: {err}"))?;
@@ -433,23 +555,32 @@ fn decode_via_image_crate(bytes: &[u8], ext: Option<&str>) -> Result<DecodedImag
         reader.set_format(fmt);
     }
 
+    let mut limits = Limits::default();
+    limits.max_alloc = Some(max_bytes as u64);
+    reader.limits(limits);
+
     let fmt = reader.format();
     let decoded = reader
         .decode()
         .map_err(|err| format!("image decode failed: {err}"))?
         .into_rgba8();
     let (width, height) = decoded.dimensions();
+    let raw = decoded.into_raw();
+    if raw.len() > max_bytes {
+        return Err("image exceeds decoded memory limit".to_owned());
+    }
 
     Ok(apply_exif_if_static(
         DecodedImage {
             frames: vec![DecodedFrame {
                 width,
                 height,
-                rgba: decoded.into_raw(),
+                rgba: raw,
                 delay: Duration::from_millis(100),
             }],
             format_name: image_format_label(fmt, ext),
             loop_count: LoopCount::Infinite,
+            truncated_frames: false,
         },
         bytes,
     ))
@@ -488,39 +619,57 @@ fn map_image_loop_count(lc: ImageLoopCount) -> LoopCount {
     }
 }
 
-fn collect_image_frames<'a>(frames: image::Frames<'a>) -> Result<Vec<DecodedFrame>, String> {
-    let raw_frames = frames
-        .collect_frames()
-        .map_err(|err| format!("animation frame decode failed: {err}"))?;
-    if raw_frames.is_empty() {
+fn collect_image_frames<'a>(
+    frames: image::Frames<'a>,
+    max_bytes: usize,
+) -> Result<(Vec<DecodedFrame>, bool), String> {
+    let mut out = Vec::new();
+    let mut total_bytes = 0usize;
+    let mut truncated = false;
+
+    for frame_res in frames {
+        let frame = frame_res.map_err(|err| format!("animation frame decode failed: {err}"))?;
+        let (num, den) = frame.delay().numer_denom_ms();
+        let ms = if den == 0 {
+            100
+        } else {
+            u64::from(num) / u64::from(den)
+        };
+        let buf = frame.into_buffer();
+        let (width, height) = buf.dimensions();
+        let raw = buf.into_raw();
+
+        if total_bytes.saturating_add(raw.len()) > max_bytes {
+            if out.is_empty() {
+                return Err("image frame exceeds decoded memory limit".to_owned());
+            }
+            truncated = true;
+            break;
+        }
+
+        total_bytes += raw.len();
+        out.push(DecodedFrame {
+            width,
+            height,
+            rgba: raw,
+            delay: Duration::from_millis(ms),
+        });
+    }
+
+    if out.is_empty() {
         return Err("image contains zero frames".to_owned());
     }
-    let multi = raw_frames.len() > 1;
-    let out = raw_frames
-        .into_iter()
-        .map(|frame| {
-            let (num, den) = frame.delay().numer_denom_ms();
-            let ms = if den == 0 {
-                100
-            } else {
-                u64::from(num) / u64::from(den)
-            };
-            let delay = if multi && ms < 10 {
-                Duration::from_millis(100)
-            } else {
-                Duration::from_millis(ms.max(10))
-            };
-            let buf = frame.into_buffer();
-            let (width, height) = buf.dimensions();
-            DecodedFrame {
-                width,
-                height,
-                rgba: buf.into_raw(),
-                delay,
+
+    // Apply default 100ms delay for multi-frame animations that report < 10ms delays.
+    if out.len() > 1 {
+        for frame in &mut out {
+            if frame.delay < Duration::from_millis(10) {
+                frame.delay = Duration::from_millis(100);
             }
-        })
-        .collect();
-    Ok(out)
+        }
+    }
+
+    Ok((out, truncated))
 }
 
 fn apply_exif_if_static(mut img: DecodedImage, bytes: &[u8]) -> DecodedImage {
@@ -587,7 +736,11 @@ pub fn apply_exif_orientation(
 
 #[cfg(test)]
 mod tests {
-    use super::{apply_exif_orientation, decode_bytes};
+    use std::time::Duration;
+
+    use super::{
+        apply_exif_orientation, decode_bytes, decode_bytes_with_limit, jxl_channels_to_rgba8,
+    };
 
     #[test]
     fn exif_orientation_rotates_90_cw_and_flips() {
@@ -616,6 +769,24 @@ mod tests {
     }
 
     #[test]
+    fn decode_svg_renders_text_visibly() {
+        let svg = br#"<svg xmlns="http://www.w3.org/2000/svg" width="120" height="40">
+            <text x="8" y="30" font-family="Arial, sans-serif" font-size="24" fill="rgb(255,255,255)">Hi</text>
+        </svg>"#;
+        let img = decode_bytes(svg, Some("svg")).expect("SVG text decode should succeed");
+        let has_visible_text = img.frames[0]
+            .rgba
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|px| px[3] > 200 && px[0] > 200);
+        assert!(
+            has_visible_text,
+            "expected SVG text to render visible glyphs"
+        );
+    }
+
+    #[test]
     fn decode_png_roundtrip() {
         let mut png_bytes = Vec::new();
         let img_buf = image::RgbaImage::from_pixel(4, 3, image::Rgba([10, 20, 30, 255]));
@@ -631,5 +802,45 @@ mod tests {
         assert_eq!(decoded.dimensions(), (4, 3));
         assert!(!decoded.is_animated());
         assert_eq!(&decoded.frames[0].rgba[0..4], &[10, 20, 30, 255]);
+    }
+
+    #[test]
+    fn animation_decode_truncates_when_memory_limit_reached() {
+        let mut gif_bytes = Vec::new();
+        {
+            let mut encoder = image::codecs::gif::GifEncoder::new(&mut gif_bytes);
+            for i in 0..4u8 {
+                let frame_img =
+                    image::RgbaImage::from_pixel(10, 10, image::Rgba([i * 50, 100, 150, 255]));
+                let frame = image::Frame::from_parts(
+                    frame_img,
+                    0,
+                    0,
+                    image::Delay::from_numer_denom_ms(100, 1),
+                );
+                encoder.encode_frame(frame).expect("encode gif frame");
+            }
+        }
+
+        // Each 10x10 RGBA frame is 400 bytes; allow at most 900 bytes (2 frames).
+        let decoded = decode_bytes_with_limit(&gif_bytes, Some("gif"), 900)
+            .expect("GIF decode should succeed");
+        assert_eq!(decoded.frames.len(), 2);
+        assert!(decoded.truncated_frames);
+        assert_eq!(decoded.frames[0].delay, Duration::from_millis(100));
+    }
+
+    #[test]
+    fn jxl_auxiliary_channel_is_not_treated_as_alpha() {
+        // 3 color channels + 1 non-alpha depth channel (value 0.1).
+        let buf = vec![0.8, 0.4, 0.2, 0.1];
+        let rgba = jxl_channels_to_rgba8(&buf, 1, 1, 4, 3, None);
+        assert_eq!(rgba[3], 255, "depth channel must not affect alpha");
+
+        // Associated alpha (0.5) with premultiplied RGB (0.4, 0.2, 0.1) un-premultiplies cleanly.
+        let buf_assoc = vec![0.4, 0.2, 0.1, 0.5];
+        let rgba_assoc = jxl_channels_to_rgba8(&buf_assoc, 1, 1, 4, 3, Some((3, true)));
+        assert!((i16::from(rgba_assoc[0]) - 204).abs() <= 2);
+        assert!((i16::from(rgba_assoc[3]) - 128).abs() <= 2);
     }
 }

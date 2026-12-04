@@ -1,4 +1,8 @@
+use std::borrow::Cow;
+
 use bytemuck::{Pod, Zeroable};
+use image::RgbaImage;
+use image::imageops::FilterType;
 
 pub const MIN_ZOOM: f32 = 0.02;
 pub const MAX_ZOOM: f32 = 64.0;
@@ -112,6 +116,53 @@ pub fn zoom_around_cursor(
     ]
 }
 
+/// Fits `(width, height)` within `max_dim` while preserving aspect ratio.
+pub fn fit_texture_dimensions(width: u32, height: u32, max_dim: u32) -> (u32, u32) {
+    if max_dim == 0 {
+        return (1, 1);
+    }
+    if width <= max_dim && height <= max_dim {
+        return (width.max(1), height.max(1));
+    }
+    let scale = (f64::from(max_dim) / f64::from(width.max(1)))
+        .min(f64::from(max_dim) / f64::from(height.max(1)));
+    let out_w = (f64::from(width) * scale)
+        .floor()
+        .clamp(1.0, f64::from(max_dim)) as u32;
+    let out_h = (f64::from(height) * scale)
+        .floor()
+        .clamp(1.0, f64::from(max_dim)) as u32;
+    (out_w, out_h)
+}
+
+fn prepare_texture_pixels<'a>(
+    width: u32,
+    height: u32,
+    rgba: &'a [u8],
+    max_dim: u32,
+) -> Result<(u32, u32, Cow<'a, [u8]>), String> {
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| "image dimensions overflow RGBA byte count".to_owned())?;
+    if rgba.len() != expected {
+        return Err(format!(
+            "RGBA buffer length mismatch: expected {expected} bytes for {width}x{height}, got {}",
+            rgba.len()
+        ));
+    }
+
+    let (tex_w, tex_h) = fit_texture_dimensions(width, height, max_dim);
+    if (tex_w, tex_h) == (width, height) {
+        return Ok((tex_w, tex_h, Cow::Borrowed(rgba)));
+    }
+
+    let src = RgbaImage::from_raw(width, height, rgba.to_vec())
+        .ok_or_else(|| "failed to wrap RGBA image for GPU downscaling".to_owned())?;
+    let resized = image::imageops::resize(&src, tex_w, tex_h, FilterType::Triangle);
+    Ok((tex_w, tex_h, Cow::Owned(resized.into_raw())))
+}
+
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
 struct ViewportUniforms {
@@ -131,6 +182,7 @@ pub struct ViewportRenderer {
     nearest_sampler: wgpu::Sampler,
     bind_group: wgpu::BindGroup,
     active_texture: Option<wgpu::Texture>,
+    texture_size: [u32; 2],
     image_size: [u32; 2],
     has_image: bool,
 }
@@ -258,12 +310,14 @@ impl ViewportRenderer {
             nearest_sampler,
             bind_group,
             active_texture: None,
+            texture_size: [1, 1],
             image_size: [1, 1],
             has_image: false,
         }
     }
 
-    /// Uploads a new RGBA8 image texture to the GPU for display in the viewport.
+    /// Uploads a new RGBA8 image texture to the GPU, downscaling if larger than the device texture limit.
+    /// Returns `Some((tex_w, tex_h))` if the GPU texture had to be downscaled.
     pub fn set_image(
         &mut self,
         device: &wgpu::Device,
@@ -271,15 +325,18 @@ impl ViewportRenderer {
         width: u32,
         height: u32,
         rgba: &[u8],
-    ) {
+    ) -> Result<Option<(u32, u32)>, String> {
         if width == 0 || height == 0 {
             self.clear_image();
-            return;
+            return Ok(None);
         }
 
+        let max_dim = device.limits().max_texture_dimension_2d;
+        let (tex_w, tex_h, pixels) = prepare_texture_pixels(width, height, rgba, max_dim)?;
+
         let size = wgpu::Extent3d {
-            width,
-            height,
+            width: tex_w,
+            height: tex_h,
             depth_or_array_layers: 1,
         };
         let texture = device.create_texture(&wgpu::TextureDescriptor {
@@ -293,7 +350,7 @@ impl ViewportRenderer {
             view_formats: &[],
         });
 
-        Self::write_rgba(queue, &texture, width, height, rgba);
+        Self::write_rgba(queue, &texture, tex_w, tex_h, &pixels);
 
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
         self.bind_group = Self::create_bind_group(
@@ -305,8 +362,11 @@ impl ViewportRenderer {
             &self.nearest_sampler,
         );
         self.active_texture = Some(texture);
+        self.texture_size = [tex_w, tex_h];
         self.image_size = [width, height];
         self.has_image = true;
+
+        Ok(((tex_w, tex_h) != (width, height)).then_some((tex_w, tex_h)))
     }
 
     /// Reuses the existing GPU texture when dimensions match, or allocates a new one otherwise.
@@ -317,15 +377,20 @@ impl ViewportRenderer {
         width: u32,
         height: u32,
         rgba: &[u8],
-    ) {
+    ) -> Result<Option<(u32, u32)>, String> {
+        let max_dim = device.limits().max_texture_dimension_2d;
+        let (tex_w, tex_h, pixels) = prepare_texture_pixels(width, height, rgba, max_dim)?;
+
         if self.has_image
-            && self.image_size == [width, height]
+            && self.texture_size == [tex_w, tex_h]
             && let Some(texture) = &self.active_texture
         {
-            Self::write_rgba(queue, texture, width, height, rgba);
-        } else {
-            self.set_image(device, queue, width, height, rgba);
+            Self::write_rgba(queue, texture, tex_w, tex_h, &pixels);
+            self.image_size = [width, height];
+            return Ok(((tex_w, tex_h) != (width, height)).then_some((tex_w, tex_h)));
         }
+
+        self.set_image(device, queue, width, height, rgba)
     }
 
     /// Marks the viewport as empty so only the backdrop is rendered.
@@ -484,7 +549,10 @@ impl ViewportRenderer {
 
 #[cfg(test)]
 mod tests {
-    use super::{ZoomMode, compute_effective_zoom, zoom_around_cursor};
+    use super::{
+        ZoomMode, compute_effective_zoom, fit_texture_dimensions, prepare_texture_pixels,
+        zoom_around_cursor,
+    };
 
     #[test]
     fn fit_to_window_shrinks_large_and_preserves_small_images() {
@@ -514,5 +582,17 @@ mod tests {
         ];
         assert!((old_img_pt[0] - new_img_pt[0]).abs() < 1e-4);
         assert!((old_img_pt[1] - new_img_pt[1]).abs() < 1e-4);
+    }
+
+    #[test]
+    fn oversized_texture_dimensions_are_downscaled_within_limit() {
+        assert_eq!(fit_texture_dimensions(16_384, 8_192, 8_192), (8_192, 4_096));
+        assert_eq!(fit_texture_dimensions(100, 40_000, 8_192), (20, 8_192));
+
+        let rgba = vec![128u8; 64 * 16 * 4];
+        let (tw, th, scaled) =
+            prepare_texture_pixels(64, 16, &rgba, 32).expect("downscale should succeed");
+        assert_eq!((tw, th), (32, 8));
+        assert_eq!(scaled.len(), 32 * 8 * 4);
     }
 }
