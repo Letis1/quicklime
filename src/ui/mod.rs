@@ -7,6 +7,7 @@ use egui::{
 };
 
 use crate::render::ZoomMode;
+use crate::source::ArchiveEntrySummary;
 
 /// Active section inside the collapsible right-hand inspector drawer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -36,6 +37,7 @@ pub enum UiAction {
     OpenFileDialog,
     PrevImage,
     NextImage,
+    SelectEntry(usize),
     ZoomIn,
     ZoomOut,
     ZoomFit,
@@ -46,6 +48,12 @@ pub enum UiAction {
     AnimTogglePlay,
     AnimStepPrev,
     AnimStepNext,
+    SubmitArchivePassword {
+        path: PathBuf,
+        password: String,
+        resume_entry_index: Option<usize>,
+    },
+    CancelArchivePassword,
 }
 
 /// Ephemeral notification displayed inside the canvas without blocking input.
@@ -55,10 +63,26 @@ pub struct Toast {
     pub expires_at: Instant,
 }
 
+/// Modal prompt state for unlocking an encrypted archive.
+#[derive(Debug, Clone)]
+pub struct PasswordPromptState {
+    pub archive_path: PathBuf,
+    pub archive_name: String,
+    pub password: String,
+    pub error_message: Option<String>,
+    pub request_focus: bool,
+    pub resume_entry_index: Option<usize>,
+}
+
 /// UI-facing view state rendered by the non-occluding chrome.
 pub struct UiState {
     pub active_path: Option<PathBuf>,
+    pub source_label: Option<String>,
+    pub active_full_label: Option<String>,
     pub display_name: Option<String>,
+    pub archive_format: Option<&'static str>,
+    pub archive_entries: Vec<ArchiveEntrySummary>,
+    pub archive_filter: String,
     pub entry_index: usize,
     pub entry_count: usize,
     pub image_dimensions: Option<(u32, u32)>,
@@ -75,13 +99,19 @@ pub struct UiState {
     pub anim_frame_count: usize,
     pub anim_playing: bool,
     pub toast: Option<Toast>,
+    pub password_prompt: Option<PasswordPromptState>,
 }
 
 impl Default for UiState {
     fn default() -> Self {
         Self {
             active_path: None,
+            source_label: None,
+            active_full_label: None,
             display_name: None,
+            archive_format: None,
+            archive_entries: Vec::new(),
+            archive_filter: String::new(),
             entry_index: 0,
             entry_count: 0,
             image_dimensions: None,
@@ -98,11 +128,16 @@ impl Default for UiState {
             anim_frame_count: 0,
             anim_playing: false,
             toast: None,
+            password_prompt: None,
         }
     }
 }
 
 impl UiState {
+    /// Returns true when a modal overlay is currently open.
+    pub fn has_modal(&self) -> bool {
+        self.password_prompt.is_some()
+    }
     /// Displays a transient toast notification for `duration`.
     pub fn show_toast(&mut self, message: impl Into<String>, duration: Duration) {
         self.toast = Some(Toast {
@@ -259,10 +294,11 @@ fn system_font_candidates() -> (Vec<PathBuf>, Vec<PathBuf>, Vec<PathBuf>) {
 }
 
 /// Builds the non-occluding chrome and returns the unobstructed central viewport rect.
-pub fn build_ui(ui: &mut egui::Ui, state: &UiState) -> UiFrameOutput {
+pub fn build_ui(ui: &mut egui::Ui, state: &mut UiState) -> UiFrameOutput {
     let mut actions = Vec::new();
     let can_navigate = state.entry_count > 1;
     let has_image = state.image_dimensions.is_some();
+    let has_modal = state.has_modal();
 
     if !state.fullscreen {
         let toolbar_frame = Frame::NONE
@@ -393,6 +429,10 @@ pub fn build_ui(ui: &mut egui::Ui, state: &UiState) -> UiFrameOutput {
                         ui.label(file_label);
                     }
 
+                    if let Some(arch_fmt) = state.archive_format {
+                        ui.weak(format!("[{arch_fmt}]"));
+                    }
+
                     if let Some((w, h)) = state.image_dimensions {
                         ui.separator();
                         ui.label(format!("{w} x {h}"));
@@ -484,11 +524,19 @@ pub fn build_ui(ui: &mut egui::Ui, state: &UiState) -> UiFrameOutput {
                         DrawerTab::Info => {
                             ui.strong("File & Image Info");
                             ui.add_space(6.0);
-                            if let Some(path) = &state.active_path {
+                            if state.active_path.is_some()
+                                || state.active_full_label.is_some()
+                                || state.source_label.is_some()
+                            {
                                 egui::Grid::new("info_grid")
                                     .num_columns(2)
                                     .spacing([10.0, 4.0])
                                     .show(ui, |ui| {
+                                        if let Some(arch_fmt) = state.archive_format {
+                                            ui.weak("Container");
+                                            ui.label(arch_fmt);
+                                            ui.end_row();
+                                        }
                                         if let Some(fmt) = state.format_name {
                                             ui.weak("Format");
                                             ui.label(fmt);
@@ -511,8 +559,20 @@ pub fn build_ui(ui: &mut egui::Ui, state: &UiState) -> UiFrameOutput {
                                         }
                                     });
                                 ui.add_space(6.0);
-                                ui.weak("Path");
-                                ui.label(path.display().to_string());
+                                if state.archive_format.is_some() {
+                                    if let Some(src) = &state.source_label {
+                                        ui.weak("Archive");
+                                        ui.label(src);
+                                        ui.add_space(4.0);
+                                    }
+                                    if let Some(full) = &state.active_full_label {
+                                        ui.weak("Entry");
+                                        ui.label(full);
+                                    }
+                                } else if let Some(path) = &state.active_path {
+                                    ui.weak("Path");
+                                    ui.label(path.display().to_string());
+                                }
                             } else {
                                 ui.weak("Open an image or archive to inspect metadata.");
                             }
@@ -528,9 +588,7 @@ pub fn build_ui(ui: &mut egui::Ui, state: &UiState) -> UiFrameOutput {
                             ui.weak("Real-time filter controls will attach here.");
                         }
                         DrawerTab::Archive => {
-                            ui.strong("Archive Contents");
-                            ui.add_space(6.0);
-                            ui.weak("Open a ZIP, 7z, or RAR archive to browse its entries.");
+                            build_archive_drawer_tab(ui, state, &mut actions);
                         }
                     }
                 });
@@ -548,14 +606,17 @@ pub fn build_ui(ui: &mut egui::Ui, state: &UiState) -> UiFrameOutput {
                 ui.scope_id().with("viewport_surface"),
                 egui::Sense::click_and_drag(),
             );
-            if response.double_clicked() {
-                canvas_double_clicked = true;
-            }
-            if response.dragged_by(egui::PointerButton::Primary) {
-                canvas_drag_delta = response.drag_delta();
+            if !has_modal {
+                if response.double_clicked() {
+                    canvas_double_clicked = true;
+                }
+                if response.dragged_by(egui::PointerButton::Primary) {
+                    canvas_drag_delta = response.drag_delta();
+                }
             }
 
             if state.active_path.is_none()
+                && state.source_label.is_none()
                 && state.entry_count == 0
                 && !state.loading
                 && state.error_message.is_none()
@@ -565,7 +626,7 @@ pub fn build_ui(ui: &mut egui::Ui, state: &UiState) -> UiFrameOutput {
                         ui.add_space((rect.height() * 0.4).max(0.0));
                         ui.heading("Quicklime");
                         ui.add_space(6.0);
-                        ui.weak("Drop an image or folder here, or press Ctrl+O to open.");
+                        ui.weak("Drop an image, archive, or folder here, or press Ctrl+O to open.");
                     });
                 });
             } else if let Some(err) = &state.error_message {
@@ -611,11 +672,216 @@ pub fn build_ui(ui: &mut egui::Ui, state: &UiState) -> UiFrameOutput {
         })
         .inner;
 
+    build_password_modal(ui, state, &mut actions);
+
     UiFrameOutput {
         central_rect,
         actions,
         canvas_double_clicked,
         canvas_drag_delta,
+    }
+}
+
+fn build_archive_drawer_tab(ui: &mut egui::Ui, state: &mut UiState, actions: &mut Vec<UiAction>) {
+    let Some(arch_fmt) = state.archive_format else {
+        ui.strong("Archive Contents");
+        ui.add_space(6.0);
+        ui.weak("Open a ZIP/CBZ, 7z/CB7, or RAR/CBR archive to browse its entries.");
+        return;
+    };
+
+    let needle = state.archive_filter.trim().to_ascii_lowercase();
+    let filtered: Vec<usize> = state
+        .archive_entries
+        .iter()
+        .enumerate()
+        .filter(|(_, entry)| {
+            needle.is_empty() || entry.display_path.to_ascii_lowercase().contains(&needle)
+        })
+        .map(|(i, _)| i)
+        .collect();
+
+    ui.horizontal(|ui| {
+        ui.strong("Archive Contents");
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            let count_text = if needle.is_empty() {
+                format!("{arch_fmt} · {}", state.archive_entries.len())
+            } else {
+                format!(
+                    "{arch_fmt} · {}/{}",
+                    filtered.len(),
+                    state.archive_entries.len()
+                )
+            };
+            ui.weak(count_text);
+        });
+    });
+    ui.add_space(4.0);
+
+    ui.horizontal(|ui| {
+        let has_filter = !state.archive_filter.is_empty();
+        let edit_width = if has_filter {
+            (ui.available_width() - 48.0).max(80.0)
+        } else {
+            ui.available_width()
+        };
+        ui.add_sized(
+            [edit_width, 22.0],
+            egui::TextEdit::singleline(&mut state.archive_filter).hint_text("Filter entries..."),
+        );
+        if has_filter && ui.button("Clear").clicked() {
+            state.archive_filter.clear();
+        }
+    });
+    ui.add_space(6.0);
+
+    if filtered.is_empty() {
+        ui.weak(if state.archive_entries.is_empty() {
+            "No supported images in archive."
+        } else {
+            "No matching entries."
+        });
+        return;
+    }
+
+    egui::ScrollArea::vertical()
+        .id_salt("archive_entry_scroll")
+        .auto_shrink([false, false])
+        .show_rows(ui, 22.0, filtered.len(), |ui, row_range| {
+            ui.spacing_mut().item_spacing.y = 2.0;
+            let row_width = ui.available_width();
+            for row in row_range {
+                let orig_idx = filtered[row];
+                let entry = &state.archive_entries[orig_idx];
+                let selected = orig_idx == state.entry_index;
+                let row_label = format!("{}. {}", orig_idx + 1, entry.display_path);
+
+                let (rect, resp) =
+                    ui.allocate_exact_size(Vec2::new(row_width, 20.0), egui::Sense::click());
+                if selected {
+                    ui.painter()
+                        .rect_filled(rect, 4.0, ui.visuals().selection.bg_fill);
+                } else if resp.hovered() {
+                    ui.painter()
+                        .rect_filled(rect, 4.0, ui.visuals().widgets.hovered.bg_fill);
+                }
+
+                let text_rect = rect.shrink2(Vec2::new(6.0, 0.0));
+                let text_color = if selected {
+                    Color32::WHITE
+                } else {
+                    ui.visuals().text_color()
+                };
+                ui.scope_builder(egui::UiBuilder::new().max_rect(text_rect), |ui| {
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        ui.add(
+                            egui::Label::new(egui::RichText::new(row_label).color(text_color))
+                                .truncate()
+                                .selectable(false),
+                        );
+                    });
+                });
+
+                let resp = resp.on_hover_ui(|ui| {
+                    ui.label(&entry.display_path);
+                    if let Some(size) = entry.byte_size {
+                        ui.weak(format_file_size(size));
+                    }
+                });
+                if resp.clicked() {
+                    actions.push(UiAction::SelectEntry(orig_idx));
+                }
+            }
+        });
+}
+
+fn build_password_modal(ui: &egui::Ui, state: &mut UiState, actions: &mut Vec<UiAction>) {
+    let Some(prompt) = &mut state.password_prompt else {
+        return;
+    };
+
+    let screen_rect = ui.ctx().content_rect();
+    egui::Area::new(ui.scope_id().with("archive_password_backdrop"))
+        .order(egui::Order::Middle)
+        .fade_in(false)
+        .fixed_pos(screen_rect.min)
+        .interactable(true)
+        .show(ui.ctx(), |ui| {
+            let (rect, _) = ui.allocate_exact_size(screen_rect.size(), egui::Sense::click());
+            ui.painter()
+                .rect_filled(rect, 0.0, Color32::from_rgba_unmultiplied(0, 0, 0, 150));
+        });
+
+    let mut submit_now = false;
+    let mut cancel_now = false;
+    let archive_path = prompt.archive_path.clone();
+    let resume_entry_index = prompt.resume_entry_index;
+
+    egui::Area::new(ui.scope_id().with("archive_password_modal"))
+        .order(egui::Order::Foreground)
+        .fade_in(false)
+        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+        .show(ui.ctx(), |ui| {
+            Frame::window(ui.style())
+                .inner_margin(Margin::same(16))
+                .show(ui, |ui| {
+                    ui.set_width(340.0);
+                    ui.strong("Archive Password");
+                    ui.separator();
+                    ui.add_space(4.0);
+                    ui.label(format!("Enter password for {}:", prompt.archive_name));
+                    ui.add_space(6.0);
+
+                    let input_resp = ui.add(
+                        egui::TextEdit::singleline(&mut prompt.password)
+                            .password(true)
+                            .desired_width(f32::INFINITY)
+                            .hint_text("Password"),
+                    );
+                    if prompt.request_focus {
+                        input_resp.request_focus();
+                        prompt.request_focus = false;
+                    }
+
+                    if ui.input(|i| i.key_pressed(egui::Key::Enter)) && !prompt.password.is_empty()
+                    {
+                        submit_now = true;
+                    }
+                    if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                        cancel_now = true;
+                    }
+
+                    if let Some(err) = &prompt.error_message {
+                        ui.add_space(6.0);
+                        ui.colored_label(Color32::from_rgb(235, 110, 110), err);
+                    }
+
+                    ui.add_space(10.0);
+                    ui.horizontal(|ui| {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let can_submit = !prompt.password.is_empty();
+                            if ui
+                                .add_enabled(can_submit, egui::Button::new("Unlock"))
+                                .clicked()
+                            {
+                                submit_now = true;
+                            }
+                            if ui.button("Cancel").clicked() {
+                                cancel_now = true;
+                            }
+                        });
+                    });
+                });
+        });
+
+    if cancel_now {
+        actions.push(UiAction::CancelArchivePassword);
+    } else if submit_now {
+        actions.push(UiAction::SubmitArchivePassword {
+            path: archive_path,
+            password: prompt.password.clone(),
+            resume_entry_index,
+        });
     }
 }
 

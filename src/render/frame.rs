@@ -216,7 +216,7 @@ mod tests {
     fn render_offscreen_frame(
         width: u32,
         height: u32,
-        ui_state: &UiState,
+        ui_state: &mut UiState,
         sample_image: Option<(u32, u32, &[u8])>,
         transform: ViewportTransform,
     ) -> (Vec<u8>, crate::render::ViewportRect) {
@@ -388,11 +388,11 @@ mod tests {
         let width = 1280;
         let height = 800;
 
-        let empty_state = UiState::default();
+        let mut empty_state = UiState::default();
         let (rgba_empty, rect_empty) = render_offscreen_frame(
             width,
             height,
-            &empty_state,
+            &mut empty_state,
             None,
             ViewportTransform::default(),
         );
@@ -415,14 +415,14 @@ mod tests {
         );
         maybe_dump_png("phase0_empty", width, height, &rgba_empty);
 
-        let drawer_state = UiState {
+        let mut drawer_state = UiState {
             drawer_open: true,
             ..Default::default()
         };
         let (rgba_drawer, rect_drawer) = render_offscreen_frame(
             width,
             height,
-            &drawer_state,
+            &mut drawer_state,
             None,
             ViewportTransform::default(),
         );
@@ -453,14 +453,14 @@ mod tests {
             }
         }
 
-        let state = UiState {
+        let mut state = UiState {
             active_path: Some(PathBuf::from("sample.png")),
             ..Default::default()
         };
         let (rgba_frame, rect) = render_offscreen_frame(
             width,
             height,
-            &state,
+            &mut state,
             Some((img_w, img_h, &rgba_img)),
             ViewportTransform::default(),
         );
@@ -488,7 +488,7 @@ mod tests {
         let decoded = crate::codec::decode_bytes(svg, Some("svg")).expect("SVG decode failed");
         let frame = &decoded.frames[0];
 
-        let state = UiState {
+        let mut state = UiState {
             active_path: Some(PathBuf::from(r"C:\Pictures\demo_vector.svg")),
             display_name: Some("demo_vector.svg".to_owned()),
             entry_index: 4,
@@ -510,7 +510,7 @@ mod tests {
         let (rgba, rect) = render_offscreen_frame(
             width,
             height,
-            &state,
+            &mut state,
             Some((frame.width, frame.height, &frame.rgba)),
             ViewportTransform::default(),
         );
@@ -526,5 +526,81 @@ mod tests {
                 && (i16::from(center_px[2]) - 140).abs() <= 3,
             "unexpected decoded SVG center pixel: {center_px:?}"
         );
+    }
+
+    #[test]
+    fn headless_render_phase2_archive_drawer_and_password_modal() {
+        let img_w = 240u32;
+        let img_h = 180u32;
+        let rgba_img = [70, 140, 210, 255].repeat((img_w * img_h) as usize);
+
+        let mut drawer_state = UiState {
+            source_label: Some(r"C:\Comics\Vol_01.cbz".to_owned()),
+            active_full_label: Some(r"C:\Comics\Vol_01.cbz :: ch1/002.png".to_owned()),
+            display_name: Some("002.png".to_owned()),
+            archive_format: Some("ZIP"),
+            archive_entries: vec![
+                crate::source::ArchiveEntrySummary {
+                    display_path: "cover.jpg".to_owned(),
+                    byte_size: Some(120_000),
+                },
+                crate::source::ArchiveEntrySummary {
+                    display_path: "ch1/001.png".to_owned(),
+                    byte_size: Some(245_000),
+                },
+                crate::source::ArchiveEntrySummary {
+                    display_path: "ch1/002.png".to_owned(),
+                    byte_size: Some(238_400),
+                },
+                crate::source::ArchiveEntrySummary {
+                    display_path: "ch2/001_very_long_chapter_title_for_truncation_check.png"
+                        .to_owned(),
+                    byte_size: Some(312_000),
+                },
+            ],
+            entry_index: 2,
+            entry_count: 4,
+            image_dimensions: Some((img_w, img_h)),
+            file_size: Some(238_400),
+            format_name: Some("PNG"),
+            drawer_open: true,
+            drawer_tab: ui::DrawerTab::Archive,
+            ..Default::default()
+        };
+
+        let width = 1280;
+        let height = 800;
+        let (rgba_drawer, rect_drawer) = render_offscreen_frame(
+            width,
+            height,
+            &mut drawer_state,
+            Some((img_w, img_h, &rgba_img)),
+            ViewportTransform::default(),
+        );
+        assert!(rect_drawer.width < width);
+        maybe_dump_png("phase2_archive_drawer", width, height, &rgba_drawer);
+
+        drawer_state.password_prompt = Some(ui::PasswordPromptState {
+            archive_path: PathBuf::from(r"C:\Comics\Locked.7z"),
+            archive_name: "Locked.7z".to_owned(),
+            password: "secret".to_owned(),
+            error_message: Some("Incorrect password. Please try again.".to_owned()),
+            request_focus: false,
+            resume_entry_index: Some(0),
+        });
+        let (rgba_modal, _) = render_offscreen_frame(
+            width,
+            height,
+            &mut drawer_state,
+            Some((img_w, img_h, &rgba_img)),
+            ViewportTransform::default(),
+        );
+        let center_idx = (((height / 2) * width + (width / 2)) * 4) as usize;
+        let modal_center_px = &rgba_modal[center_idx..center_idx + 4];
+        assert!(
+            modal_center_px[0] < 80 && modal_center_px[1] < 80 && modal_center_px[2] < 80,
+            "expected opaque password modal over screen center, got {modal_center_px:?}"
+        );
+        maybe_dump_png("phase2_password_modal", width, height, &rgba_modal);
     }
 }

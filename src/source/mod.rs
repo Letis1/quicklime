@@ -1,7 +1,9 @@
+pub mod archive;
 pub mod folder;
 pub mod natural_sort;
 
-use std::path::PathBuf;
+use std::fmt;
+use std::path::{Path, PathBuf};
 
 pub use folder::FolderSource;
 
@@ -9,16 +11,41 @@ pub use folder::FolderSource;
 #[derive(Debug, Clone)]
 pub struct EntryMeta {
     pub display_name: String,
-    #[allow(dead_code)]
     pub full_label: String,
     pub byte_size: Option<u64>,
     pub extension: Option<String>,
 }
 
+/// Summary row for listing archive contents in the inspector drawer.
+#[derive(Debug, Clone)]
+pub struct ArchiveEntrySummary {
+    pub display_path: String,
+    pub byte_size: Option<u64>,
+}
+
+/// Errors produced when reading an entry from an `ImageSource`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SourceError {
+    PasswordRequired,
+    WrongPassword,
+    Other(String),
+}
+
+impl fmt::Display for SourceError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::PasswordRequired => write!(f, "archive password required"),
+            Self::WrongPassword => write!(f, "incorrect archive password"),
+            Self::Other(msg) => f.write_str(msg),
+        }
+    }
+}
+
+impl std::error::Error for SourceError {}
+
 /// Virtual container of ordered, readable image entries (filesystem directory or archive).
 pub trait ImageSource: Send + Sync {
     /// Human-readable label for the container (e.g., folder or archive path).
-    #[allow(dead_code)]
     fn source_label(&self) -> &str;
 
     /// Total number of entries in this source.
@@ -33,11 +60,20 @@ pub trait ImageSource: Send + Sync {
     fn entry_meta(&self, index: usize) -> Option<EntryMeta>;
 
     /// Reads the raw encoded bytes of the entry at `index`.
-    fn read_bytes(&self, index: usize) -> Result<Vec<u8>, String>;
+    fn read_bytes(&self, index: usize) -> Result<Vec<u8>, SourceError>;
 
     /// Returns the filesystem path for disk-backed entries, or `None` for virtual entries.
-    #[allow(dead_code)]
     fn entry_path(&self, index: usize) -> Option<PathBuf>;
+
+    /// Returns the archive container format label (e.g. `"ZIP"`, `"7Z"`, `"RAR"`), or `None` for folders.
+    fn archive_format(&self) -> Option<&'static str> {
+        None
+    }
+
+    /// Returns lightweight entry summaries for archive drawers; empty for filesystem folders.
+    fn archive_entry_summaries(&self) -> Vec<ArchiveEntrySummary> {
+        Vec::new()
+    }
 }
 
 /// Supported image file extensions (lowercase, without leading dot) for directory scanning.
@@ -48,9 +84,26 @@ pub const SUPPORTED_IMAGE_EXTENSIONS: &[&str] = &[
     "nef", "arw", "orf", "raf", "rw2",
 ];
 
+/// Supported archive and comic book container extensions (lowercase, without leading dot).
+pub const SUPPORTED_ARCHIVE_EXTENSIONS: &[&str] = &["zip", "cbz", "7z", "cb7", "rar", "cbr"];
+
 /// Returns true if `ext` (case-insensitive, without leading dot) is a recognized image extension.
 pub fn is_supported_image_extension(ext: &str) -> bool {
     SUPPORTED_IMAGE_EXTENSIONS
         .iter()
         .any(|&candidate| candidate.eq_ignore_ascii_case(ext))
+}
+
+/// Returns true if `ext` (case-insensitive, without leading dot) is a supported archive extension.
+pub fn is_supported_archive_extension(ext: &str) -> bool {
+    SUPPORTED_ARCHIVE_EXTENSIONS
+        .iter()
+        .any(|&candidate| candidate.eq_ignore_ascii_case(ext))
+}
+
+/// Returns true if `path` has a supported archive extension.
+pub fn is_archive_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(is_supported_archive_extension)
 }

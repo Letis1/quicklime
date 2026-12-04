@@ -2,7 +2,7 @@ use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 
 use super::natural_sort::natural_cmp;
-use super::{EntryMeta, ImageSource, is_supported_image_extension};
+use super::{EntryMeta, ImageSource, SourceError, is_supported_image_extension};
 
 #[derive(Debug, Clone)]
 struct FolderEntry {
@@ -137,13 +137,14 @@ impl ImageSource for FolderSource {
         })
     }
 
-    fn read_bytes(&self, index: usize) -> Result<Vec<u8>, String> {
+    fn read_bytes(&self, index: usize) -> Result<Vec<u8>, SourceError> {
         let entry = self
             .entries
             .get(index)
-            .ok_or_else(|| format!("entry index {index} out of bounds"))?;
-        std::fs::read(&entry.path)
-            .map_err(|err| format!("failed to read {}: {err}", entry.path.display()))
+            .ok_or_else(|| SourceError::Other(format!("entry index {index} out of bounds")))?;
+        std::fs::read(&entry.path).map_err(|err| {
+            SourceError::Other(format!("failed to read {}: {err}", entry.path.display()))
+        })
     }
 
     fn entry_path(&self, index: usize) -> Option<PathBuf> {

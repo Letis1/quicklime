@@ -45,6 +45,32 @@ pub fn natural_cmp(a: &str, b: &str) -> Ordering {
     ba.len().cmp(&bb.len()).then_with(|| a.cmp(b))
 }
 
+/// Compares archive/filesystem paths segment-by-segment in natural order so directories stay grouped.
+pub fn natural_path_cmp(a: &str, b: &str) -> Ordering {
+    let (dirs_a, file_a) = split_path_segments(a);
+    let (dirs_b, file_b) = split_path_segments(b);
+
+    let common = dirs_a.len().min(dirs_b.len());
+    for i in 0..common {
+        let ord = natural_cmp(dirs_a[i], dirs_b[i]);
+        if ord != Ordering::Equal {
+            return ord;
+        }
+    }
+
+    dirs_a
+        .len()
+        .cmp(&dirs_b.len())
+        .then_with(|| natural_cmp(file_a, file_b))
+        .then_with(|| a.cmp(b))
+}
+
+fn split_path_segments(path: &str) -> (Vec<&str>, &str) {
+    let mut parts: Vec<&str> = path.split(['/', '\\']).filter(|s| !s.is_empty()).collect();
+    let file = parts.pop().unwrap_or("");
+    (parts, file)
+}
+
 fn scan_digits(bytes: &[u8], start: usize) -> usize {
     let mut i = start;
     while i < bytes.len() && bytes[i].is_ascii_digit() {
@@ -63,7 +89,7 @@ fn strip_leading_zeros(digits: &[u8]) -> &[u8] {
 
 #[cfg(test)]
 mod tests {
-    use super::natural_cmp;
+    use super::{natural_cmp, natural_path_cmp};
 
     #[test]
     fn sorts_numeric_runs_by_value() {
@@ -77,5 +103,35 @@ mod tests {
         let mut names = ["a2.png", "A1.png", "a01.png"];
         names.sort_by(|a, b| natural_cmp(a, b));
         assert_eq!(names, ["a01.png", "A1.png", "a2.png"]);
+    }
+
+    #[test]
+    fn groups_archive_subfolders_and_sorts_segments_naturally() {
+        let mut paths = [
+            "ch10/01.jpg",
+            "ch1-extra/01.jpg",
+            "ch2\\01.jpg",
+            "ch1/10.jpg",
+            "ch1/2.jpg",
+            "cover.jpg",
+            "a/sub/1.jpg",
+            "a/2.jpg",
+            "a/1.jpg",
+        ];
+        paths.sort_by(|a, b| natural_path_cmp(a, b));
+        assert_eq!(
+            paths,
+            [
+                "cover.jpg",
+                "a/1.jpg",
+                "a/2.jpg",
+                "a/sub/1.jpg",
+                "ch1/2.jpg",
+                "ch1/10.jpg",
+                "ch1-extra/01.jpg",
+                "ch2\\01.jpg",
+                "ch10/01.jpg",
+            ]
+        );
     }
 }

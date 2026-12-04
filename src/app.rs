@@ -1,4 +1,5 @@
-use std::path::PathBuf;
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -9,14 +10,18 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoopProxy};
 use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
 use winit::window::{Fullscreen, Window, WindowId};
 
-use crate::cache::{CacheKey, DEFAULT_CACHE_BUDGET_BYTES, ImageCache, SourceId};
+use crate::cache::{CacheKey, DEFAULT_CACHE_BUDGET_BYTES, DecodeError, ImageCache, SourceId};
 use crate::codec::{DecodedFrame, DecodedImage, LoopCount};
 use crate::render::{
     FrameRenderer, MAX_ZOOM, MIN_ZOOM, ViewportRect, ViewportTransform, ZoomMode, clamp_pan,
     compute_effective_zoom, zoom_around_cursor,
 };
-use crate::source::{FolderSource, ImageSource, SUPPORTED_IMAGE_EXTENSIONS};
-use crate::ui::{self, UiAction, UiState};
+use crate::source::archive::{self, ArchiveOpenError};
+use crate::source::{
+    FolderSource, ImageSource, SUPPORTED_ARCHIVE_EXTENSIONS, SUPPORTED_IMAGE_EXTENSIONS,
+    SourceError, is_archive_path,
+};
+use crate::ui::{self, PasswordPromptState, UiAction, UiState};
 
 const INITIAL_WINDOW_SIZE: (f64, f64) = (1280.0, 800.0);
 const MIN_WINDOW_SIZE: (f64, f64) = (480.0, 320.0);
@@ -240,6 +245,8 @@ pub struct QuicklimeApp {
     cache: ImageCache,
     source: Option<Arc<dyn ImageSource>>,
     source_id: SourceId,
+    active_archive_path: Option<PathBuf>,
+    archive_passwords: HashMap<PathBuf, String>,
     active_index: usize,
     active_image: Option<Arc<DecodedImage>>,
     anim: AnimPlayback,
@@ -274,6 +281,8 @@ impl QuicklimeApp {
             cache,
             source: None,
             source_id: SourceId(0),
+            active_archive_path: None,
+            archive_passwords: HashMap::new(),
             active_index: 0,
             active_image: None,
             anim: AnimPlayback::default(),
@@ -297,7 +306,7 @@ impl QuicklimeApp {
         let Some(window) = &self.window else {
             return;
         };
-        let title = match self.ui_state.display_name.as_deref().or_else(|| {
+        let prefix = match self.ui_state.display_name.as_deref().or_else(|| {
             self.ui_state
                 .active_path
                 .as_deref()
@@ -305,21 +314,48 @@ impl QuicklimeApp {
                 .and_then(|n| n.to_str())
         }) {
             Some(name) if self.ui_state.entry_count > 0 => format!(
-                "{name} ({}/{}) — Quicklime",
+                "{name} ({}/{})",
                 self.ui_state.entry_index + 1,
                 self.ui_state.entry_count
             ),
-            Some(name) => format!("{name} — Quicklime"),
-            None => "Quicklime".to_owned(),
+            Some(name) => name.to_owned(),
+            None => {
+                window.set_title("Quicklime");
+                return;
+            }
+        };
+        let title = if self.ui_state.archive_format.is_some()
+            && let Some(arch_name) = self
+                .active_archive_path
+                .as_deref()
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str())
+        {
+            format!("{prefix} [{arch_name}] — Quicklime")
+        } else {
+            format!("{prefix} — Quicklime")
         };
         window.set_title(&title);
     }
 
     fn open_path(&mut self, path: PathBuf) {
+        if is_archive_path(&path) && !path.is_dir() {
+            self.open_archive_path(path, None, None);
+            return;
+        }
+
         match FolderSource::open(&path) {
             Ok((folder, start_index)) => {
+                let source_label = folder.source_label().to_owned();
                 let source: Arc<dyn ImageSource> = Arc::new(folder);
                 self.source_id = SourceId(self.source_id.0 + 1);
+                self.active_archive_path = None;
+                self.ui_state.source_label = Some(source_label);
+                self.ui_state.active_full_label = None;
+                self.ui_state.archive_format = None;
+                self.ui_state.archive_entries.clear();
+                self.ui_state.archive_filter.clear();
+                self.ui_state.password_prompt = None;
                 self.source = Some(source);
 
                 if self.source.as_ref().is_some_and(|s| s.is_empty()) {
@@ -350,11 +386,18 @@ impl QuicklimeApp {
                 // Invalidate any in-flight decode from the previous source so it cannot overwrite the error.
                 self.source_id = SourceId(self.source_id.0 + 1);
                 self.source = None;
+                self.active_archive_path = None;
                 self.active_index = 0;
                 self.active_image = None;
                 self.anim = AnimPlayback::default();
                 self.ui_state.active_path = Some(path);
+                self.ui_state.source_label = None;
+                self.ui_state.active_full_label = None;
                 self.ui_state.display_name = None;
+                self.ui_state.archive_format = None;
+                self.ui_state.archive_entries.clear();
+                self.ui_state.archive_filter.clear();
+                self.ui_state.password_prompt = None;
                 self.ui_state.entry_index = 0;
                 self.ui_state.entry_count = 0;
                 self.ui_state.file_size = None;
@@ -374,6 +417,129 @@ impl QuicklimeApp {
         }
     }
 
+    fn open_archive_path(
+        &mut self,
+        path: PathBuf,
+        explicit_password: Option<String>,
+        resume_entry_index: Option<usize>,
+    ) {
+        let abs_path = absolutize_path(&path);
+        let pw_key = archive_password_key(&abs_path);
+        let cached_pw = if explicit_password.is_none() {
+            self.archive_passwords.get(&pw_key).cloned()
+        } else {
+            None
+        };
+        let effective_pw = explicit_password.as_deref().or(cached_pw.as_deref());
+
+        match archive::open_archive(&abs_path, effective_pw) {
+            Ok(source) => {
+                if let Some(pw) = explicit_password {
+                    self.archive_passwords.insert(pw_key, pw);
+                }
+                self.ui_state.password_prompt = None;
+                self.source_id = SourceId(self.source_id.0 + 1);
+                self.active_archive_path = Some(abs_path.clone());
+                self.ui_state.source_label = Some(source.source_label().to_owned());
+                self.ui_state.active_full_label = None;
+                self.ui_state.archive_format = source.archive_format();
+                self.ui_state.archive_entries = source.archive_entry_summaries();
+                self.ui_state.archive_filter.clear();
+                let is_empty = source.is_empty();
+                self.source = Some(source);
+
+                if is_empty {
+                    self.active_image = None;
+                    self.anim = AnimPlayback::default();
+                    self.ui_state.active_path = None;
+                    self.ui_state.display_name = None;
+                    self.ui_state.entry_index = 0;
+                    self.ui_state.entry_count = 0;
+                    self.ui_state.image_dimensions = None;
+                    self.ui_state.file_size = None;
+                    self.ui_state.format_name = None;
+                    self.ui_state.anim_frame_count = 0;
+                    self.ui_state.anim_playing = false;
+                    self.ui_state.loading = false;
+                    self.ui_state.error_message =
+                        Some("No supported images found in archive.".to_owned());
+                    if let Some(gpu) = &mut self.gpu {
+                        gpu.frame_renderer.viewport_mut().clear_image();
+                    }
+                    self.update_window_title();
+                    self.request_redraw();
+                } else {
+                    self.select_entry(resume_entry_index.unwrap_or(0));
+                }
+            }
+            Err(ArchiveOpenError::PasswordRequired) => {
+                self.open_password_prompt(abs_path, None, resume_entry_index);
+                self.request_redraw();
+            }
+            Err(ArchiveOpenError::WrongPassword) => {
+                self.archive_passwords.remove(&pw_key);
+                self.open_password_prompt(
+                    abs_path,
+                    Some("Incorrect password. Please try again.".to_owned()),
+                    resume_entry_index,
+                );
+                self.request_redraw();
+            }
+            Err(ArchiveOpenError::Other(err)) => {
+                self.source_id = SourceId(self.source_id.0 + 1);
+                self.source = None;
+                self.active_archive_path = None;
+                self.active_index = 0;
+                self.active_image = None;
+                self.anim = AnimPlayback::default();
+                self.ui_state.password_prompt = None;
+                self.ui_state.active_path = Some(abs_path);
+                self.ui_state.source_label = None;
+                self.ui_state.active_full_label = None;
+                self.ui_state.display_name = None;
+                self.ui_state.archive_format = None;
+                self.ui_state.archive_entries.clear();
+                self.ui_state.archive_filter.clear();
+                self.ui_state.entry_index = 0;
+                self.ui_state.entry_count = 0;
+                self.ui_state.file_size = None;
+                self.ui_state.loading = false;
+                self.ui_state.image_dimensions = None;
+                self.ui_state.format_name = None;
+                self.ui_state.anim_frame_count = 0;
+                self.ui_state.anim_playing = false;
+                self.ui_state.error_message = Some(err.clone());
+                self.ui_state.show_toast(err, Duration::from_secs(3));
+                if let Some(gpu) = &mut self.gpu {
+                    gpu.frame_renderer.viewport_mut().clear_image();
+                }
+                self.update_window_title();
+                self.request_redraw();
+            }
+        }
+    }
+
+    fn open_password_prompt(
+        &mut self,
+        archive_path: PathBuf,
+        error_message: Option<String>,
+        resume_entry_index: Option<usize>,
+    ) {
+        let archive_name = archive_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .map(str::to_owned)
+            .unwrap_or_else(|| archive_path.display().to_string());
+        self.ui_state.password_prompt = Some(PasswordPromptState {
+            archive_path,
+            archive_name,
+            password: String::new(),
+            error_message,
+            request_focus: true,
+            resume_entry_index,
+        });
+    }
+
     fn select_entry(&mut self, index: usize) {
         let Some(source) = self.source.clone() else {
             return;
@@ -390,10 +556,12 @@ impl QuicklimeApp {
 
         if let Some(meta) = source.entry_meta(index) {
             self.ui_state.active_path = source.entry_path(index);
+            self.ui_state.active_full_label = Some(meta.full_label);
             self.ui_state.display_name = Some(meta.display_name);
             self.ui_state.file_size = meta.byte_size;
         } else {
             self.ui_state.active_path = None;
+            self.ui_state.active_full_label = None;
             self.ui_state.display_name = None;
             self.ui_state.file_size = None;
         }
@@ -636,9 +804,34 @@ impl QuicklimeApp {
                     self.activate_decoded_image(img);
                     self.request_redraw();
                 }
+                Err(DecodeError::Source(SourceError::PasswordRequired)) => {
+                    self.ui_state.loading = false;
+                    if let Some(archive_path) = self.active_archive_path.clone() {
+                        self.open_password_prompt(archive_path, None, Some(self.active_index));
+                    } else {
+                        self.ui_state.error_message =
+                            Some(SourceError::PasswordRequired.to_string());
+                    }
+                    self.request_redraw();
+                }
+                Err(DecodeError::Source(SourceError::WrongPassword)) => {
+                    self.ui_state.loading = false;
+                    if let Some(archive_path) = self.active_archive_path.clone() {
+                        self.archive_passwords
+                            .remove(&archive_password_key(&archive_path));
+                        self.open_password_prompt(
+                            archive_path,
+                            Some("Incorrect password. Please try again.".to_owned()),
+                            Some(self.active_index),
+                        );
+                    } else {
+                        self.ui_state.error_message = Some(SourceError::WrongPassword.to_string());
+                    }
+                    self.request_redraw();
+                }
                 Err(err) => {
                     self.ui_state.loading = false;
-                    self.ui_state.error_message = Some(err);
+                    self.ui_state.error_message = Some(err.to_string());
                     if let Some(gpu) = &mut self.gpu {
                         gpu.frame_renderer.viewport_mut().clear_image();
                     }
@@ -666,9 +859,16 @@ impl QuicklimeApp {
     }
 
     fn open_file_dialog(&mut self) {
+        let all_supported: Vec<&str> = SUPPORTED_IMAGE_EXTENSIONS
+            .iter()
+            .chain(SUPPORTED_ARCHIVE_EXTENSIONS.iter())
+            .copied()
+            .collect();
         let mut dialog = rfd::FileDialog::new()
-            .set_title("Open Image")
+            .set_title("Open Image or Archive")
+            .add_filter("Images & Archives", &all_supported)
             .add_filter("Supported Images", SUPPORTED_IMAGE_EXTENSIONS)
+            .add_filter("Archives (ZIP, 7z, RAR)", SUPPORTED_ARCHIVE_EXTENSIONS)
             .add_filter("All Files", &["*"]);
         if let Some(window) = &self.window {
             dialog = dialog.set_parent(window.as_ref());
@@ -684,6 +884,7 @@ impl QuicklimeApp {
                 UiAction::OpenFileDialog => self.request_open_file_dialog(),
                 UiAction::PrevImage => self.step_entry(-1),
                 UiAction::NextImage => self.step_entry(1),
+                UiAction::SelectEntry(idx) => self.select_entry(idx),
                 UiAction::ZoomIn => self.zoom_by(ZOOM_STEP_FACTOR, None),
                 UiAction::ZoomOut => self.zoom_by(1.0 / ZOOM_STEP_FACTOR, None),
                 UiAction::ZoomFit => self.set_zoom_mode(ZoomMode::FitToWindow),
@@ -700,6 +901,15 @@ impl QuicklimeApp {
                 UiAction::AnimTogglePlay => self.toggle_anim_play(),
                 UiAction::AnimStepPrev => self.step_anim_frame(-1),
                 UiAction::AnimStepNext => self.step_anim_frame(1),
+                UiAction::SubmitArchivePassword {
+                    path,
+                    password,
+                    resume_entry_index,
+                } => self.open_archive_path(path, Some(password), resume_entry_index),
+                UiAction::CancelArchivePassword => {
+                    self.ui_state.password_prompt = None;
+                    self.request_redraw();
+                }
             }
         }
     }
@@ -802,7 +1012,7 @@ impl QuicklimeApp {
         let raw_input = egui_state.take_egui_input(window);
         let mut frame_output = None;
         let full_output = self.egui_ctx.run_ui(raw_input, |ui| {
-            frame_output = Some(ui::build_ui(ui, &self.ui_state));
+            frame_output = Some(ui::build_ui(ui, &mut self.ui_state));
         });
 
         let ui_output = frame_output.expect("egui UI closure always executes");
@@ -970,7 +1180,11 @@ impl ApplicationHandler<AppEvent> for QuicklimeApp {
 
         // Route viewport wheel gestures before egui sees them because CentralPanel claims pointer input.
         if let WindowEvent::MouseWheel { delta, .. } = &event
-            && should_route_wheel_to_viewport(self.last_cursor_pos, self.last_viewport_rect, false)
+            && should_route_wheel_to_viewport(
+                self.last_cursor_pos,
+                self.last_viewport_rect,
+                self.ui_state.has_modal(),
+            )
         {
             let scroll = match delta {
                 MouseScrollDelta::LineDelta(_, y) => *y,
@@ -1020,7 +1234,11 @@ impl ApplicationHandler<AppEvent> for QuicklimeApp {
                 self.open_path(path);
                 return;
             }
-            WindowEvent::KeyboardInput { event, .. } if !consumed_by_egui => {
+            WindowEvent::KeyboardInput { event, .. }
+                if !consumed_by_egui
+                    && !self.egui_ctx.egui_wants_keyboard_input()
+                    && !self.ui_state.has_modal() =>
+            {
                 if self.handle_key_event(&event) {
                     needs_redraw = true;
                 }
@@ -1065,6 +1283,24 @@ impl ApplicationHandler<AppEvent> for QuicklimeApp {
                 event_loop.set_control_flow(ControlFlow::Wait);
             }
         }
+    }
+}
+
+fn absolutize_path(path: &Path) -> PathBuf {
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    }
+}
+
+fn archive_password_key(path: &Path) -> PathBuf {
+    if cfg!(windows) {
+        PathBuf::from(path.to_string_lossy().to_ascii_lowercase())
+    } else {
+        path.to_path_buf()
     }
 }
 

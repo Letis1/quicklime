@@ -1,10 +1,11 @@
 use std::collections::{HashMap, HashSet, VecDeque};
+use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 
 use crate::codec::{self, DecodedImage};
-use crate::source::ImageSource;
+use crate::source::{ImageSource, SourceError};
 
 /// Default RAM budget for cached decoded images (512 MiB).
 pub const DEFAULT_CACHE_BUDGET_BYTES: usize = 512 * 1024 * 1024;
@@ -20,11 +21,27 @@ pub struct CacheKey {
     pub index: usize,
 }
 
+/// Error produced when loading or decoding an image entry fails.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum DecodeError {
+    Source(SourceError),
+    Codec(String),
+}
+
+impl fmt::Display for DecodeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Source(err) => err.fmt(f),
+            Self::Codec(msg) => f.write_str(msg),
+        }
+    }
+}
+
 /// Completed decode job returned from the worker pool.
 pub struct DecodeResult {
     pub key: CacheKey,
     pub cancelled: bool,
-    pub result: Result<Arc<DecodedImage>, String>,
+    pub result: Result<Arc<DecodedImage>, DecodeError>,
 }
 
 struct CachedEntry {
@@ -320,7 +337,7 @@ fn worker_loop(shared: Arc<SharedState>, notify: Arc<dyn Fn() + Send + Sync>) {
             results.push(DecodeResult {
                 key: job.key,
                 cancelled: true,
-                result: Err(String::new()),
+                result: Err(DecodeError::Codec(String::new())),
             });
             drop(results);
             notify();
@@ -340,12 +357,12 @@ fn worker_loop(shared: Arc<SharedState>, notify: Arc<dyn Fn() + Send + Sync>) {
     }
 }
 
-fn decode_from_source(source: &dyn ImageSource, index: usize) -> Result<DecodedImage, String> {
+fn decode_from_source(source: &dyn ImageSource, index: usize) -> Result<DecodedImage, DecodeError> {
     let meta = source
         .entry_meta(index)
-        .ok_or_else(|| format!("missing entry metadata at index {index}"))?;
-    let bytes = source.read_bytes(index)?;
-    codec::decode_bytes(&bytes, meta.extension.as_deref())
+        .ok_or_else(|| DecodeError::Codec(format!("missing entry metadata at index {index}")))?;
+    let bytes = source.read_bytes(index).map_err(DecodeError::Source)?;
+    codec::decode_bytes(&bytes, meta.extension.as_deref()).map_err(DecodeError::Codec)
 }
 
 fn wrapped_index(current: usize, offset: isize, len: usize) -> Option<usize> {
@@ -365,7 +382,7 @@ mod tests {
 
     use super::{CacheKey, ImageCache, SourceId};
     use crate::codec::{DecodedFrame, DecodedImage, LoopCount};
-    use crate::source::{EntryMeta, ImageSource};
+    use crate::source::{EntryMeta, ImageSource, SourceError};
 
     fn dummy_image(byte_len: usize) -> Arc<DecodedImage> {
         Arc::new(DecodedImage {
@@ -405,7 +422,7 @@ mod tests {
             })
         }
 
-        fn read_bytes(&self, index: usize) -> Result<Vec<u8>, String> {
+        fn read_bytes(&self, index: usize) -> Result<Vec<u8>, SourceError> {
             if index == 0 {
                 self.index_zero_entered.store(true, Ordering::SeqCst);
                 let (lock, cv) = &*self.gate_index_zero;
