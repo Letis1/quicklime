@@ -269,6 +269,7 @@ pub struct QuicklimeApp {
     active_archive_path: Option<PathBuf>,
     drag_temp_dir: Option<PathBuf>,
     drag_temp_seq: u64,
+    last_drag_out: Option<(PathBuf, Instant)>,
     archive_passwords: HashMap<PathBuf, String>,
     active_index: usize,
     active_image: Option<Arc<DecodedImage>>,
@@ -312,6 +313,7 @@ impl QuicklimeApp {
             active_archive_path: None,
             drag_temp_dir: None,
             drag_temp_seq: 0,
+            last_drag_out: None,
             archive_passwords: HashMap::new(),
             active_index: 0,
             active_image: None,
@@ -1161,16 +1163,41 @@ impl QuicklimeApp {
         Ok(staged)
     }
 
-    fn run_drag_out(&mut self) {
-        match self
-            .prepare_drag_out_file()
-            .and_then(|path| platform::start_file_drag_out(&path))
+    fn cleanup_cancelled_drag_stage(&self, staged_path: &Path) {
+        let Some(root) = &self.drag_temp_dir else {
+            return;
+        };
+        if let Some(parent) = staged_path.parent()
+            && parent != root.as_path()
+            && archive_password_key(&absolutize_path(parent))
+                .starts_with(archive_password_key(&absolutize_path(root)))
         {
-            Ok(DragOutOutcome::Copied) => {
-                self.ui_state
-                    .show_toast("Dropped image copy", Duration::from_secs(2));
+            let _ = std::fs::remove_dir_all(parent);
+        }
+    }
+
+    fn run_drag_out(&mut self) {
+        match self.prepare_drag_out_file() {
+            Ok(path) => {
+                self.last_drag_out = Some((path.clone(), Instant::now()));
+                match platform::start_file_drag_out(&path) {
+                    Ok(DragOutOutcome::Copied) => {
+                        self.last_drag_out = Some((path, Instant::now()));
+                        self.ui_state
+                            .show_toast("Dropped image copy", Duration::from_secs(2));
+                    }
+                    Ok(DragOutOutcome::Cancelled) => {
+                        self.last_drag_out = None;
+                        self.cleanup_cancelled_drag_stage(&path);
+                    }
+                    Err(err) => {
+                        self.last_drag_out = None;
+                        self.cleanup_cancelled_drag_stage(&path);
+                        self.ui_state
+                            .show_toast(format!("Drag out failed: {err}"), Duration::from_secs(3));
+                    }
+                }
             }
-            Ok(DragOutOutcome::Cancelled) => {}
             Err(err) => {
                 self.ui_state
                     .show_toast(format!("Drag out failed: {err}"), Duration::from_secs(3));
@@ -1632,6 +1659,17 @@ impl ApplicationHandler<AppEvent> for QuicklimeApp {
                 needs_redraw = true;
             }
             WindowEvent::DroppedFile(path) => {
+                if should_ignore_self_drop(
+                    &path,
+                    self.last_drag_out.as_ref(),
+                    self.drag_temp_dir.as_deref(),
+                    Instant::now(),
+                ) {
+                    self.last_drag_out = None;
+                    self.ui_state.toast = None;
+                    self.request_redraw();
+                    return;
+                }
                 self.open_path(path);
                 return;
             }
@@ -1705,6 +1743,34 @@ fn archive_password_key(path: &Path) -> PathBuf {
     }
 }
 
+fn paths_match(a: &Path, b: &Path) -> bool {
+    archive_password_key(&absolutize_path(a)) == archive_password_key(&absolutize_path(b))
+}
+
+fn should_ignore_self_drop(
+    dropped: &Path,
+    last_drag_out: Option<&(PathBuf, Instant)>,
+    drag_temp_dir: Option<&Path>,
+    now: Instant,
+) -> bool {
+    if let Some(root) = drag_temp_dir {
+        let norm_dropped = archive_password_key(&absolutize_path(dropped));
+        let norm_root = archive_password_key(&absolutize_path(root));
+        if norm_dropped.starts_with(norm_root) {
+            return true;
+        }
+    }
+
+    if let Some((dragged, at)) = last_drag_out
+        && now.saturating_duration_since(*at) < Duration::from_millis(500)
+        && paths_match(dropped, dragged)
+    {
+        return true;
+    }
+
+    false
+}
+
 fn accumulate_wheel_steps(accum: &mut f32, delta: f32) -> isize {
     if !delta.is_finite() || delta == 0.0 {
         return 0;
@@ -1737,9 +1803,13 @@ fn should_route_wheel_to_viewport(
 
 #[cfg(test)]
 mod tests {
+    use std::path::PathBuf;
     use std::time::{Duration, Instant};
 
-    use super::{AnimPlayback, accumulate_wheel_steps, should_route_wheel_to_viewport};
+    use super::{
+        AnimPlayback, accumulate_wheel_steps, should_ignore_self_drop,
+        should_route_wheel_to_viewport,
+    };
     use crate::codec::{DecodedFrame, LoopCount};
     use crate::render::ViewportRect;
 
@@ -1849,5 +1919,39 @@ mod tests {
         assert!((accum - 0.5).abs() < 1e-5);
         assert_eq!(accumulate_wheel_steps(&mut accum, 2.0), 2);
         assert!((accum - 0.5).abs() < 1e-5);
+    }
+
+    #[test]
+    fn self_drop_guard_suppresses_immediate_matching_and_staged_drops() {
+        let now = Instant::now();
+        let dragged = PathBuf::from(r"C:\Pictures\Page01.png");
+        let recent = (dragged.clone(), now);
+
+        assert!(should_ignore_self_drop(
+            &PathBuf::from(r"c:\pictures\page01.png"),
+            Some(&recent),
+            None,
+            now + Duration::from_millis(100),
+        ));
+        assert!(!should_ignore_self_drop(
+            &dragged,
+            Some(&recent),
+            None,
+            now + Duration::from_millis(600),
+        ));
+        assert!(!should_ignore_self_drop(
+            &PathBuf::from(r"C:\Pictures\Other.png"),
+            Some(&recent),
+            None,
+            now + Duration::from_millis(50),
+        ));
+
+        let stage_root = PathBuf::from(r"C:\Temp\quicklime_drag_123");
+        assert!(should_ignore_self_drop(
+            &PathBuf::from(r"c:\temp\quicklime_drag_123\1\page.png"),
+            None,
+            Some(&stage_root),
+            now + Duration::from_secs(10),
+        ));
     }
 }
