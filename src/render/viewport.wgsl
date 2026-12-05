@@ -3,7 +3,7 @@ struct ViewportUniforms {
     image_size: vec2<f32>,
     pan_offset: vec2<f32>,
     zoom: f32,
-    has_image: u32,
+    flags: u32,
 }
 
 @group(0) @binding(0)
@@ -111,8 +111,10 @@ fn sample_catmull_rom(uv: vec2<f32>) -> vec4<f32> {
 fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     // Linear RGB for #16171a on an sRGB render target.
     let backdrop = vec3<f32>(0.0080, 0.0086, 0.0103);
+    let has_image = (uniforms.flags & 1u) != 0u;
+    let smooth_enabled = (uniforms.flags & 2u) != 0u;
 
-    if uniforms.has_image == 0u {
+    if !has_image {
         return vec4<f32>(backdrop, 1.0);
     }
 
@@ -121,9 +123,8 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     let scaled_size = uniforms.image_size * uniforms.zoom;
     let is_one_to_one = abs(uniforms.zoom - 1.0) < 0.0001;
     let raw_top_left = center - scaled_size * 0.5;
-    // Snap image origin to whole physical pixels at 1:1 and pixel-grid zoom so opposite
-    // image/viewport parities never shift texel centers onto half-pixel boundaries.
-    let top_left = select(raw_top_left, floor(raw_top_left + 0.5), is_one_to_one || uniforms.zoom >= 2.0);
+    // Snap image origin to physical pixels at 1:1 and when nearest-neighbor pixel grid is active.
+    let top_left = select(raw_top_left, floor(raw_top_left + 0.5), is_one_to_one || !smooth_enabled);
     let img_uv = (pixel_pos - top_left) / scaled_size;
 
     if img_uv.x < 0.0 || img_uv.x > 1.0 || img_uv.y < 0.0 || img_uv.y > 1.0 {
@@ -137,10 +138,12 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         if tex_dims.x == i32(uniforms.image_size.x) && tex_dims.y == i32(uniforms.image_size.y) {
             let texel_coord = vec2<i32>(floor(pixel_pos - top_left));
             sample = load_premul(texel_coord, max_coord);
-        } else {
+        } else if smooth_enabled {
             sample = sample_bilinear_premul(img_uv);
+        } else {
+            sample = sample_nearest_premul(img_uv);
         }
-    } else if uniforms.zoom >= 2.0 {
+    } else if !smooth_enabled {
         sample = sample_nearest_premul(img_uv);
     } else if uniforms.zoom < 1.0 {
         sample = sample_catmull_rom(img_uv);

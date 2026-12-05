@@ -273,7 +273,9 @@ pub struct QuicklimeApp {
     active_index: usize,
     active_image: Option<Arc<DecodedImage>>,
     anim: AnimPlayback,
+    base_zoom_mode: ZoomMode,
     zoom_mode: ZoomMode,
+    smooth_scaling: bool,
     pan_offset: [f32; 2],
     transform: ViewportTransform,
     last_viewport_rect: ViewportRect,
@@ -314,7 +316,9 @@ impl QuicklimeApp {
             active_index: 0,
             active_image: None,
             anim: AnimPlayback::default(),
-            zoom_mode: ZoomMode::FitToWindow,
+            base_zoom_mode: ZoomMode::ShrinkToFit,
+            zoom_mode: ZoomMode::ShrinkToFit,
+            smooth_scaling: true,
             pan_offset: [0.0, 0.0],
             transform: ViewportTransform::default(),
             last_viewport_rect: ViewportRect::default(),
@@ -645,7 +649,7 @@ impl QuicklimeApp {
         self.active_index = index;
         self.active_image = None;
         self.anim = AnimPlayback::default();
-        self.zoom_mode = ZoomMode::FitToWindow;
+        self.zoom_mode = self.base_zoom_mode;
         self.pan_offset = [0.0, 0.0];
 
         if let Some(meta) = source.entry_meta(index) {
@@ -744,8 +748,13 @@ impl QuicklimeApp {
     }
 
     fn sync_camera_transform(&mut self) {
+        self.ui_state.smooth_scaling = self.smooth_scaling;
         let Some(img) = &self.active_image else {
-            self.transform = ViewportTransform::default();
+            self.transform = ViewportTransform {
+                zoom: 1.0,
+                pan_offset: [0.0, 0.0],
+                smooth: self.smooth_scaling,
+            };
             self.ui_state.zoom_mode = self.zoom_mode;
             self.ui_state.zoom_percent = 100.0;
             return;
@@ -761,6 +770,7 @@ impl QuicklimeApp {
         self.transform = ViewportTransform {
             zoom,
             pan_offset: self.pan_offset,
+            smooth: self.smooth_scaling,
         };
         self.ui_state.zoom_mode = self.zoom_mode;
         self.ui_state.zoom_percent = zoom * 100.0;
@@ -779,11 +789,28 @@ impl QuicklimeApp {
     }
 
     fn set_zoom_mode(&mut self, mode: ZoomMode) {
+        if !matches!(mode, ZoomMode::Manual(_)) {
+            self.base_zoom_mode = mode;
+        }
         self.zoom_mode = mode;
-        if mode == ZoomMode::FitToWindow {
+        if matches!(mode, ZoomMode::ShrinkToFit | ZoomMode::FitToWindow) {
             self.pan_offset = [0.0, 0.0];
         }
         self.sync_camera_transform();
+        self.request_redraw();
+    }
+
+    fn toggle_smooth(&mut self) {
+        self.smooth_scaling = !self.smooth_scaling;
+        self.sync_camera_transform();
+        self.ui_state.show_toast(
+            if self.smooth_scaling {
+                "Smooth scaling enabled"
+            } else {
+                "Crisp pixel scaling (nearest)"
+            },
+            Duration::from_secs(2),
+        );
         self.request_redraw();
     }
 
@@ -1202,8 +1229,10 @@ impl QuicklimeApp {
                 UiAction::SelectEntry(idx) => self.select_entry(idx),
                 UiAction::ZoomIn => self.zoom_by(ZOOM_STEP_FACTOR, None),
                 UiAction::ZoomOut => self.zoom_by(1.0 / ZOOM_STEP_FACTOR, None),
-                UiAction::ZoomFit => self.set_zoom_mode(ZoomMode::FitToWindow),
+                UiAction::ZoomShrinkToFit => self.set_zoom_mode(ZoomMode::ShrinkToFit),
+                UiAction::ZoomFitWindow => self.set_zoom_mode(ZoomMode::FitToWindow),
                 UiAction::ZoomActual => self.set_zoom_mode(ZoomMode::ActualSize),
+                UiAction::ToggleSmooth => self.toggle_smooth(),
                 UiAction::CopyImage => self.copy_active_image_to_clipboard(),
                 UiAction::StartDragOut => self.request_drag_out(),
                 UiAction::ToggleFullscreen => self.toggle_fullscreen(),
@@ -1263,11 +1292,23 @@ impl QuicklimeApp {
             KeyCode::Slash | KeyCode::Digit0 | KeyCode::NumpadDivide
                 if !self.modifiers.control_key() =>
             {
-                self.set_zoom_mode(ZoomMode::FitToWindow);
+                if self.modifiers.shift_key() {
+                    self.set_zoom_mode(ZoomMode::FitToWindow);
+                } else {
+                    self.set_zoom_mode(ZoomMode::ShrinkToFit);
+                }
                 true
             }
             KeyCode::Digit1 | KeyCode::NumpadMultiply if !self.modifiers.control_key() => {
                 self.set_zoom_mode(ZoomMode::ActualSize);
+                true
+            }
+            KeyCode::KeyS
+                if !key_event.repeat
+                    && !self.modifiers.control_key()
+                    && !self.modifiers.alt_key() =>
+            {
+                self.toggle_smooth();
                 true
             }
             KeyCode::Equal | KeyCode::NumpadAdd => {

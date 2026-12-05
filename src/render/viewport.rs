@@ -24,17 +24,21 @@ impl ViewportRect {
 /// Active zoom policy for the image viewport.
 #[derive(Debug, Clone, Copy, PartialEq, Default)]
 pub enum ZoomMode {
+    /// Shrinks images larger than the viewport, keeping smaller ones at 1:1.
     #[default]
+    ShrinkToFit,
+    /// Scales images both down and up to fit the viewport.
     FitToWindow,
     ActualSize,
     Manual(f32),
 }
 
-/// Camera state describing how the active image is positioned inside the viewport.
+/// Camera state describing how the active image is positioned and sampled inside the viewport.
 #[derive(Debug, Clone, Copy)]
 pub struct ViewportTransform {
     pub zoom: f32,
     pub pan_offset: [f32; 2],
+    pub smooth: bool,
 }
 
 impl Default for ViewportTransform {
@@ -42,6 +46,7 @@ impl Default for ViewportTransform {
         Self {
             zoom: 1.0,
             pan_offset: [0.0, 0.0],
+            smooth: true,
         }
     }
 }
@@ -55,7 +60,7 @@ pub fn compute_effective_zoom(
     match mode {
         ZoomMode::ActualSize => 1.0,
         ZoomMode::Manual(z) => z.clamp(MIN_ZOOM, MAX_ZOOM),
-        ZoomMode::FitToWindow => {
+        ZoomMode::ShrinkToFit | ZoomMode::FitToWindow => {
             if image_size[0] == 0
                 || image_size[1] == 0
                 || viewport_size[0] == 0
@@ -65,8 +70,13 @@ pub fn compute_effective_zoom(
             }
             let sx = viewport_size[0] as f32 / image_size[0] as f32;
             let sy = viewport_size[1] as f32 / image_size[1] as f32;
-            // Allow ultra-wide/tall images to shrink past MIN_ZOOM so Fit never crops.
-            sx.min(sy).clamp(f32::MIN_POSITIVE, 1.0)
+            let ratio = sx.min(sy);
+            // Allow ultra-wide/tall images to shrink past MIN_ZOOM so fitting never crops.
+            if matches!(mode, ZoomMode::ShrinkToFit) {
+                ratio.clamp(f32::MIN_POSITIVE, 1.0)
+            } else {
+                ratio.clamp(f32::MIN_POSITIVE, MAX_ZOOM)
+            }
         }
     }
 }
@@ -227,7 +237,8 @@ struct ViewportUniforms {
     image_size: [f32; 2],
     pan_offset: [f32; 2],
     zoom: f32,
-    has_image: u32,
+    /// Bit 0 = has_image, Bit 1 = smooth scaling enabled.
+    flags: u32,
 }
 
 /// Renders the active image inside the unobstructed central viewport rectangle.
@@ -502,7 +513,7 @@ impl ViewportRenderer {
             image_size: [self.image_size[0] as f32, self.image_size[1] as f32],
             pan_offset: transform.pan_offset,
             zoom: transform.zoom,
-            has_image: u32::from(self.has_image),
+            flags: u32::from(self.has_image) | (u32::from(transform.smooth) << 1),
         };
         queue.write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
 
@@ -612,18 +623,29 @@ mod tests {
     };
 
     #[test]
-    fn fit_to_window_shrinks_large_and_preserves_small_images() {
-        let shrunk = compute_effective_zoom(ZoomMode::FitToWindow, [4000, 2000], [1000, 800]);
+    fn fit_modes_distinguish_shrink_only_and_bidirectional_fit() {
+        let shrunk = compute_effective_zoom(ZoomMode::ShrinkToFit, [4000, 2000], [1000, 800]);
         assert!((shrunk - 0.25).abs() < 1e-6);
 
-        let small = compute_effective_zoom(ZoomMode::FitToWindow, [256, 256], [1000, 800]);
-        assert!((small - 1.0).abs() < 1e-6);
+        let small_shrink = compute_effective_zoom(ZoomMode::ShrinkToFit, [256, 256], [1000, 800]);
+        assert!((small_shrink - 1.0).abs() < 1e-6);
+
+        let small_fit = compute_effective_zoom(ZoomMode::FitToWindow, [256, 256], [1000, 800]);
+        assert!((small_fit - 3.125).abs() < 1e-6);
     }
 
     #[test]
     fn fit_to_window_allows_panoramas_below_manual_min_zoom() {
-        let zoom = compute_effective_zoom(ZoomMode::FitToWindow, [40_000, 400], [600, 600]);
-        assert!((zoom - 0.015).abs() < 1e-5, "expected 0.015, got {zoom}");
+        let zoom_shrink = compute_effective_zoom(ZoomMode::ShrinkToFit, [40_000, 400], [600, 600]);
+        let zoom_fit = compute_effective_zoom(ZoomMode::FitToWindow, [40_000, 400], [600, 600]);
+        assert!(
+            (zoom_shrink - 0.015).abs() < 1e-5,
+            "expected 0.015, got {zoom_shrink}"
+        );
+        assert!(
+            (zoom_fit - 0.015).abs() < 1e-5,
+            "expected 0.015, got {zoom_fit}"
+        );
     }
 
     #[test]

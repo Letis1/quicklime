@@ -9,8 +9,10 @@ pub enum Icon {
     ChevronRight,
     ZoomOut,
     ZoomIn,
-    ZoomFit,
+    ZoomShrinkToFit,
+    ZoomFitWindow,
     ZoomActual,
+    Smooth,
     Info,
     Fullscreen,
     Play,
@@ -188,8 +190,8 @@ pub fn draw_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color32
             painter.line_segment([p(0.31, 0.43), p(0.55, 0.43)], stroke);
             painter.line_segment([p(0.43, 0.31), p(0.43, 0.55)], stroke);
         }
-        Icon::ZoomFit => {
-            // Four corner brackets framing a centered aspect square.
+        Icon::ZoomShrinkToFit => {
+            // Four corner brackets framing a centered aspect square (shrink large images into frame).
             painter.add(Shape::line(
                 vec![p(0.14, 0.34), p(0.14, 0.14), p(0.34, 0.14)],
                 stroke,
@@ -213,6 +215,29 @@ pub fn draw_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color32
                 egui::StrokeKind::Middle,
             );
         }
+        Icon::ZoomFitWindow => {
+            // Diagonal expand arrows into the four viewport corners (scale up & down to fill window).
+            painter.add(Shape::line(
+                vec![p(0.16, 0.36), p(0.16, 0.16), p(0.36, 0.16)],
+                stroke,
+            ));
+            painter.line_segment([p(0.16, 0.16), p(0.40, 0.40)], stroke);
+            painter.add(Shape::line(
+                vec![p(0.64, 0.16), p(0.84, 0.16), p(0.84, 0.36)],
+                stroke,
+            ));
+            painter.line_segment([p(0.84, 0.16), p(0.60, 0.40)], stroke);
+            painter.add(Shape::line(
+                vec![p(0.84, 0.64), p(0.84, 0.84), p(0.64, 0.84)],
+                stroke,
+            ));
+            painter.line_segment([p(0.84, 0.84), p(0.60, 0.60)], stroke);
+            painter.add(Shape::line(
+                vec![p(0.36, 0.84), p(0.16, 0.84), p(0.16, 0.64)],
+                stroke,
+            ));
+            painter.line_segment([p(0.16, 0.84), p(0.40, 0.60)], stroke);
+        }
         Icon::ZoomActual => {
             // Crisp "1:1" vector strokes.
             painter.line_segment([p(0.24, 0.24), p(0.24, 0.76)], stroke);
@@ -224,6 +249,23 @@ pub fn draw_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color32
 
             painter.line_segment([p(0.76, 0.24), p(0.76, 0.76)], stroke);
             painter.line_segment([p(0.66, 0.33), p(0.76, 0.24)], stroke);
+        }
+        Icon::Smooth => {
+            // Smooth S-curve spline with control endpoints representing anti-aliased filtering.
+            painter.add(Shape::line(
+                vec![
+                    p(0.16, 0.76),
+                    p(0.28, 0.75),
+                    p(0.42, 0.60),
+                    p(0.58, 0.40),
+                    p(0.72, 0.25),
+                    p(0.84, 0.24),
+                ],
+                stroke,
+            ));
+            let dot_r = (side * 0.065).max(1.0);
+            painter.circle_filled(p(0.26, 0.30), dot_r, color);
+            painter.circle_filled(p(0.74, 0.70), dot_r, color);
         }
         Icon::Info => {
             painter.circle_stroke(p(0.50, 0.50), side * 0.37, stroke);

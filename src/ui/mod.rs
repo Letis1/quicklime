@@ -22,8 +22,10 @@ pub enum UiAction {
     SelectEntry(usize),
     ZoomIn,
     ZoomOut,
-    ZoomFit,
+    ZoomShrinkToFit,
+    ZoomFitWindow,
     ZoomActual,
+    ToggleSmooth,
     CopyImage,
     StartDragOut,
     ToggleFullscreen,
@@ -98,6 +100,7 @@ pub struct UiState {
     pub info_panel_open: bool,
     pub zoom_mode: ZoomMode,
     pub zoom_percent: f32,
+    pub smooth_scaling: bool,
     pub opening_label: Option<String>,
     pub loading: bool,
     pub error_title: Option<String>,
@@ -130,8 +133,9 @@ impl Default for UiState {
             fullscreen: false,
             files_sidebar_open: false,
             info_panel_open: false,
-            zoom_mode: ZoomMode::FitToWindow,
+            zoom_mode: ZoomMode::ShrinkToFit,
             zoom_percent: 100.0,
+            smooth_scaling: true,
             opening_label: None,
             loading: false,
             error_title: None,
@@ -468,15 +472,27 @@ pub fn build_ui(ui: &mut egui::Ui, state: &mut UiState) -> UiFrameOutput {
                     }
                     if icon_button(
                         ui,
-                        Icon::ZoomFit,
+                        Icon::ZoomShrinkToFit,
                         tool_btn_size,
-                        has_image && state.zoom_mode == ZoomMode::FitToWindow,
+                        has_image && state.zoom_mode == ZoomMode::ShrinkToFit,
                         has_image,
-                        "Fit to window (/)",
+                        "Shrink to fit (0 / /)",
                     )
                     .clicked()
                     {
-                        actions.push(UiAction::ZoomFit);
+                        actions.push(UiAction::ZoomShrinkToFit);
+                    }
+                    if icon_button(
+                        ui,
+                        Icon::ZoomFitWindow,
+                        tool_btn_size,
+                        has_image && state.zoom_mode == ZoomMode::FitToWindow,
+                        has_image,
+                        "Fit to window — scale up & down (Shift+0)",
+                    )
+                    .clicked()
+                    {
+                        actions.push(UiAction::ZoomFitWindow);
                     }
                     if icon_button(
                         ui,
@@ -484,7 +500,7 @@ pub fn build_ui(ui: &mut egui::Ui, state: &mut UiState) -> UiFrameOutput {
                         tool_btn_size,
                         has_image && state.zoom_mode == ZoomMode::ActualSize,
                         has_image,
-                        "Actual size 100% (* / 1)",
+                        "Actual size 100% (1 / *)",
                     )
                     .clicked()
                     {
@@ -501,6 +517,18 @@ pub fn build_ui(ui: &mut egui::Ui, state: &mut UiState) -> UiFrameOutput {
                     .clicked()
                     {
                         actions.push(UiAction::ZoomIn);
+                    }
+                    if icon_button(
+                        ui,
+                        Icon::Smooth,
+                        tool_btn_size,
+                        state.smooth_scaling,
+                        true,
+                        "Smooth scaling (S) — off for crisp pixels",
+                    )
+                    .clicked()
+                    {
+                        actions.push(UiAction::ToggleSmooth);
                     }
 
                     ui.separator();

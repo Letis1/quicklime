@@ -498,7 +498,7 @@ mod tests {
             file_size: Some(42_500),
             format_name: Some(decoded.format_name),
             info_panel_open: true,
-            zoom_mode: crate::render::ZoomMode::FitToWindow,
+            zoom_mode: crate::render::ZoomMode::ShrinkToFit,
             zoom_percent: 100.0,
             anim_frame_index: 2,
             anim_frame_count: 12,
@@ -680,6 +680,7 @@ mod tests {
             ViewportTransform {
                 zoom: 1.0,
                 pan_offset: [0.0, 0.0],
+                ..Default::default()
             },
         );
         assert_eq!(rect.width, width);
@@ -744,6 +745,7 @@ mod tests {
                 ViewportTransform {
                     zoom,
                     pan_offset: [0.0, 0.0],
+                    ..Default::default()
                 },
             );
             let (out_b, _) = render_offscreen_frame(
@@ -754,6 +756,7 @@ mod tests {
                 ViewportTransform {
                     zoom,
                     pan_offset: [0.0, 0.0],
+                    ..Default::default()
                 },
             );
             assert_eq!(
@@ -761,5 +764,69 @@ mod tests {
                 "fully transparent texel RGB bled into visible pixels at zoom {zoom}"
             );
         }
+    }
+
+    #[test]
+    fn headless_smooth_toggle_switches_upscale_between_bilinear_and_nearest() {
+        let width = 64u32;
+        let height = 64u32;
+        let rgba_img = [
+            255, 0, 0, 255, // red
+            0, 0, 255, 255, // blue
+        ];
+
+        let mut smooth_state = UiState {
+            fullscreen: true,
+            active_path: Some(PathBuf::from("smooth.png")),
+            ..Default::default()
+        };
+        let (smooth_out, _) = render_offscreen_frame(
+            width,
+            height,
+            &mut smooth_state,
+            Some((2, 1, &rgba_img)),
+            ViewportTransform {
+                zoom: 3.0,
+                pan_offset: [0.0, 0.0],
+                smooth: true,
+            },
+        );
+
+        let mut crisp_state = UiState {
+            fullscreen: true,
+            active_path: Some(PathBuf::from("crisp.png")),
+            ..Default::default()
+        };
+        let (crisp_out, _) = render_offscreen_frame(
+            width,
+            height,
+            &mut crisp_state,
+            Some((2, 1, &rgba_img)),
+            ViewportTransform {
+                zoom: 3.0,
+                pan_offset: [0.0, 0.0],
+                smooth: false,
+            },
+        );
+
+        // At zoom=3.0, a 2x1 image spans x=29..35 on row y=32.
+        let y = 32usize;
+        let mut saw_blended_in_smooth = false;
+        for x in 29..35 {
+            let idx = (y * width as usize + x) * 4;
+            let spx = &smooth_out[idx..idx + 4];
+            let cpx = &crisp_out[idx..idx + 4];
+            if spx[0] > 0 && spx[2] > 0 {
+                saw_blended_in_smooth = true;
+            }
+            assert!(
+                cpx == [255, 0, 0, 255] || cpx == [0, 0, 255, 255],
+                "expected pure red or blue pixel with Smooth OFF at x={x}, got {cpx:?}"
+            );
+        }
+        assert!(
+            saw_blended_in_smooth,
+            "expected bilinearly blended transition pixels with Smooth ON"
+        );
     }
 }

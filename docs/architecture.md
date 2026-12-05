@@ -13,19 +13,19 @@
 ## 2. UI Layout & Viewport Split
 
 ```text
-+---------------------------------------------------------------------------------+
-| [Files] | [Open] | [<] [>] | [-] [Fit] [1:1] [+] | [Copy] [Drag]    [Info] [Full] |
-+-------------------+---------------------------------------------+---------------+
-| Files             |                                             | Info          |
-| ▾ Vol 01      (2) |                                             | Dimensions    |
-|   1. 00001.jpg    |            wgpu Image Viewport              | File size     |
-| ▸ Vol 02     (18) |      (100% unobstructed image area)         | Path / Entry  |
-+-------------------+---------------------------------------------+---------------+
-| filename.jxl (12/143) [ZIP] | 3840 x 2160 | 1.4 MB | JPEG      [<] [>] Ready 64% |
-+---------------------------------------------------------------------------------+
++--------------------------------------------------------------------------------------+
+| [Files] | [Open] | [<] [>] | [-] [Shrink] [Fit] [1:1] [+] [Smooth] | [Copy] [Drag] |
++-------------------+--------------------------------------------------+---------------+
+| Files             |                                                  | Info          |
+| ▾ Vol 01      (2) |                                                  | Dimensions    |
+|   1. 00001.jpg    |               wgpu Image Viewport                | File size     |
+| ▸ Vol 02     (18) |         (100% unobstructed image area)           | Path / Entry  |
++-------------------+--------------------------------------------------+---------------+
+| filename.jxl (12/143) [ZIP] | 3840 x 2160 | 1.4 MB | JPEG          [<] [>] Ready 64% |
++--------------------------------------------------------------------------------------+
 ```
 
-- **Windowing & Rendering Split:** `winit` owns the event loop (`ControlFlow::Wait` / `WaitUntil`) and `wgpu` owns the swapchain. `egui` (via `egui-wgpu`, styled with custom high-DPI vector icons and native OS UI + CJK fallback fonts) lays out an icon-driven slim top toolbar, bottom status/media bar, independently toggleable left `Files` tree sidebar (`B`), and right tool panel (`Info` `I`, later `Filters`), yielding an exact unobstructed `central_rect`.
+- **Windowing & Rendering Split:** `winit` owns the event loop (`ControlFlow::Wait` / `WaitUntil`) and `wgpu` owns the swapchain. `egui` (via `egui-wgpu`, styled with custom high-DPI vector icons and native OS UI + CJK fallback fonts) lays out an icon-driven slim top toolbar (including sticky **Shrink-to-Fit**, **Fit-Window**, and **1:1** base zoom modes plus a **Smooth** scaling toggle), bottom status/media bar, independently toggleable left `Files` tree sidebar (`B`), and right tool panel (`Info` `I`, later `Filters`), yielding an exact unobstructed `central_rect`.
 - **Shared `FrameRenderer` & Headless Verification:** `FrameRenderer` composes both the custom viewport pass and `egui` overlay through one shared code path used by both the live window and `#[cfg(test)]` headless offscreen `wgpu` tests, keeping the production binary free of screenshot/debug CLI flags.
 - **Custom Image Viewport Pass:** A dedicated `wgpu` render pass draws strictly inside `central_rect`, handling Catmull-Rom downscaling, crisp nearest-neighbor pixel zoom (`>= 2x`), checkerboard transparency, real-time filter shaders, magnifier glass rendering, GPU slideshow transitions, and texture limit clamping / tiling for oversized images.
 
