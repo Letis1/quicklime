@@ -14,7 +14,7 @@
 
 ```text
 +---------------------------------------------------------------------------------------------------+
-| [Files] [Open] [Save*]      <  [ ⋮⋮ photo_02.png · 2 / 12 ]  >      [Crop] [Info] [Fullscreen] [⋯] |
+| [Files] [Open] [Save*]      <  [ ⋮⋮ photo_02.png · 2 / 12 ]  >  [Censor] [Crop] [Info] [Fullscreen] [⋯] |
 +----------------------+-----------------------------------------------------------+----------------+
 | Vol_01.cbz   ZIP · 4 |                                                           | Info         × |
 | [Search...         ] |                                                           | ────────────── |
@@ -27,11 +27,11 @@
 +---------------------------------------------------------------------------------------------------+
 ```
 
-(*`Save` appears conditionally in the top bar next to `Open` when unsaved edits exist; entering Crop Mode replaces the bottom bar with the dedicated Crop Bar.*)
+(*`Save` appears conditionally in the top bar next to `Open` when unsaved edits exist; entering Crop Mode or Censor Mode replaces the bottom bar with the dedicated Crop Bar or Censor Bar.*)
 
-- **Windowing & Rendering Split:** `winit` owns the event loop (`ControlFlow::Wait` / `WaitUntil`) and `wgpu` owns the swapchain. `egui` (via `egui-wgpu`, styled with `resvg`-rasterized crisp vector icons, a layered `#111215` darkroom palette, and native OS UI + CJK fallback fonts) lays out a 3-zone slim top bar, collapsible left `Files` tree sidebar (`B`) with inline search and sort strip, collapsible right `Info` panel (`I`) with EXIF/ICC/chunk metadata and Windows filesystem attributes/timestamps, a bottom bar (or dedicated Crop Bar during Crop Mode with draw-first 8-handle overlay and viewport edge padding), plus full viewport right-click context menus and modals (password prompt, permanent-delete confirmation, rename, resize, unsaved-changes guard, Windows integration).
+- **Windowing & Rendering Split:** `winit` owns the event loop (`ControlFlow::Wait` / `WaitUntil`) and `wgpu` owns the swapchain. `egui` (via `egui-wgpu`, styled with `resvg`-rasterized crisp vector icons, a layered `#111215` darkroom palette, and native OS UI + CJK fallback fonts) lays out a 3-zone slim top bar, collapsible left `Files` tree sidebar (`B`) with inline search and sort strip, collapsible right `Info` panel (`I`) with EXIF/ICC/chunk metadata and Windows filesystem attributes/timestamps, a bottom bar (or dedicated Crop Bar / Censor Bar during Crop Mode (`X`) or Blur/Pixelate Censor Mode (`C`) with draw-first 8-handle overlay and viewport edge padding), plus full viewport right-click context menus and modals (password prompt, permanent-delete confirmation, rename, resize, unsaved-changes guard, Windows integration).
 - **Shared `FrameRenderer` & Headless Verification:** `FrameRenderer` composes both the custom viewport pass and `egui` overlay through one shared code path used by both the live window and `#[cfg(test)]` headless offscreen `wgpu` tests, keeping the production binary free of debug flags.
-- **Custom Image Viewport Pass:** A dedicated `wgpu` render pass renders strictly inside `central_rect`, handling mipmapped Catmull-Rom downscaling, crisp nearest-neighbor pixel zoom (`>= 2x`), checkerboard transparency, and automatic texture clamping for oversized images.
+- **Custom Image Viewport Pass:** A dedicated `wgpu` render pass renders strictly inside `central_rect`, handling mipmapped Catmull-Rom downscaling, crisp nearest-neighbor pixel zoom (`>= 2x`), checkerboard transparency, real-time Rec. 709 Monochrome filtering (`G`), and apron-padded GPU texture tiling (with overview proxy) for oversized images exceeding the device texture limit (`> 16,384 px`).
 
 ---
 
@@ -39,18 +39,19 @@
 
 - **`source`**: Virtual `ImageSource` trait unifying `FolderSource`, `ZipSource`, `SevenZSource`, `RarSource`, and in-memory `MemorySource`, providing position-independent `EntryId`, content `EntryRevision`, `SourceCapabilities`, full-width-aware natural sorting, entry metadata, and session password handling.
 - **`codec`**:
-  - Static and animated decoding (GIF, APNG, animated WebP, JXL via `jxl-oxide`, multi-page TIFF, SVG via `resvg`, PCX, core raster formats via `image`, plus Windows WIC fallback for HEIC/RAW/AVIF/legacy formats).
+  - Static and animated decoding (GIF, APNG, animated WebP, JXL via `jxl-oxide`, pure-Rust AVIF via `zenavif`/`rav1d-safe`, multi-page TIFF, SVG via `resvg`, PCX, core raster formats via `image`, plus Windows WIC fallback for HEIC/RAW/legacy formats).
   - Container metadata extraction (`kamadak-exif`, ICC v2/v4 profile descriptions, PNG/JPEG/GIF/WebP/JXL chunks).
-  - Static encoding (`encode.rs` for PNG, JPEG, lossless WebP, TIFF, BMP, TGA, QOI) with atomic replacement (`MoveFileExW`).
-  - Live animated Rotate/Flip encoding (`anim_encode.rs`): lossless indexed-pixel/sub-rect transforms for GIF (`gif 0.14`), lossless RGBA8 APNG re-encoding (`png 0.18`), and lossless/lossy animated WebP re-encoding via pure-Rust `zenwebp 0.4`.
+  - Static encoding (`encode.rs` for PNG, JPEG, lossless WebP, AVIF via `zenavif`, lossless JPEG XL via `jxl-encoder`, static GIF, TIFF, BMP, TGA, QOI) with atomic replacement (`MoveFileExW`).
+  - Pure-Rust lossless JPEG DCT MCU engine (`jpeg_lossless.rs`) for sequential and progressive Huffman Rotate/Flip and MCU-aligned crop with EXIF Orientation normalization.
+  - Live animated Rotate/Flip and monochrome encoding (`anim_encode.rs`): lossless indexed-pixel/sub-rect transforms for GIF (`gif 0.14`), lossless RGBA8 APNG re-encoding (`png 0.18`), and lossless/lossy animated WebP re-encoding via pure-Rust `zenwebp 0.4`.
 - **`cache`**: Bounded-memory LRU cache keyed by `(SourceId, EntryId, EntryRevision)` plus a foreground-prioritized background prefetch pool with generation-token cancellation.
-- **`render`**: `wgpu` image viewport pipeline, resampling shaders, camera/zoom/pan math (`ImageScreenMapping` for 1:1 crop handle projection), padded zoom/pan bounds during Crop Mode, and premultiplied-alpha texture downscaling.
+- **`render`**: `wgpu` image viewport pipeline, resampling shaders, monochrome shader pass, apron-padded GPU texture tiling, camera/zoom/pan math (`ImageScreenMapping` for 1:1 box handle projection), and padded zoom/pan bounds during Crop/Censor Mode.
 - **`ops`**:
   - `FileUndoStack` & `DeletedFileRecord` for Recycle Bin undo and post-delete selection.
-  - `edit.rs`: pixel crop/resize/rotate/flip, crop geometry & aspect presets, `EditSession` bounded undo/redo stack, dihedral ($D_4$) `Orientation` algebra, and `AnimEditSession` for zero-RAM non-destructive animation orientation history (keeping crop selections synchronized across rotations and flips).
-- **`settings`**: Versioned, atomically saved `quicklime.toml` persistence (`%APPDATA%\Quicklime\quicklime.toml` with automatic portable mode beside `quicklime.exe`), comment/unknown-key preservation via `toml_edit`, and multi-monitor window geometry clamping.
-- **`ui`**: `egui` toolbar, Crop Bar & viewport crop overlay, collapsible `Files` and `Info` drawers, context menu, animations bar, and modal dialogs.
-- **`platform`**: Platform abstraction with Windows implementation (`windows` crate) for lossless PNG + 24-bit `CF_DIB` clipboard copy, `PNG`/`CF_DIBV5`/`CF_DIB`/`CF_HDROP` clipboard paste, copy-only OLE `DoDragDrop` (`IShellItem` + `BHID_DataObject`), immediate Recycle Bin delete (`IFileOperation` + fail-closed progress sink) + Shell `"undelete"` restore (`IContextMenu`), atomic `MoveFileExW` file rename/replace, filesystem attribute/timestamp queries, Explorer active sort synchronization (`IShellWindows`/`IFolderView2`), `ReadDirectoryChangesW` folder watching, WIC codecs, DWM startup cloaking, and per-user Windows Shell file associations.
+  - `edit.rs`: pixel crop/resize/rotate/flip, `CensorMode` premultiplied-alpha mosaic pixelation & 3-pass separable blur, Rec. 709 grayscale bake, crop geometry & aspect presets, `EditSession` bounded undo/redo stack, dihedral ($D_4$) `Orientation` algebra, and `AnimEditSession` for zero-RAM non-destructive animation orientation history (keeping selections synchronized across rotations and flips).
+- **`settings`**: Versioned, atomically saved `quicklime.toml` persistence (`%APPDATA%\Quicklime\quicklime.toml` with automatic portable mode beside `quicklime.exe`), portable/AppData persistent `wallpaper.png` path resolution, comment/unknown-key preservation via `toml_edit`, and multi-monitor window geometry clamping.
+- **`ui`**: `egui` toolbar, Crop Bar, Censor Bar & shared box overlays, collapsible `Files` and `Info` drawers, context menu (with Wallpaper layout strip), animations bar, and modal dialogs.
+- **`platform`**: Platform abstraction with Windows implementation (`windows` crate) for lossless PNG + 24-bit `CF_DIB` clipboard copy, `PNG`/`CF_DIBV5`/`CF_DIB`/`CF_HDROP` clipboard paste, copy-only OLE `DoDragDrop` (`IShellItem` + `BHID_DataObject`), immediate Recycle Bin delete (`IFileOperation` + fail-closed progress sink) + Shell `"undelete"` restore (`IContextMenu`), atomic `MoveFileExW` file rename/replace, filesystem attribute/timestamp queries, Explorer active sort synchronization (`IShellWindows`/`IFolderView2`), `ReadDirectoryChangesW` folder watching, desktop wallpaper application (`SystemParametersInfoW` across Fill/Fit/Stretch/Tile/Center), WIC codecs, DWM startup cloaking, and per-user Windows Shell file associations.
 
 ---
 
@@ -61,20 +62,21 @@ Built targeting `x86_64-pc-windows-msvc` with pure-Rust crates, self-contained `
 | Category | Formats | Backend |
 |---|---|---|
 | Core Raster & Animation | PNG, APNG, JPEG, GIF, BMP, TIFF (multi-page), ICO/CUR, TGA, PNM, QOI | `image 0.25`, `png 0.18`, `gif 0.14`, `tiff 0.11` |
-| JPEG XL | `.jxl` (static & animated decode) | `jxl-oxide 0.12` |
+| JPEG XL | `.jxl` (static & animated decode, lossless encode) | `jxl-oxide 0.12`, `jxl-encoder 0.3` |
+| AVIF | `.avif`, `.avis` (pure-Rust decode & encode) | `zenavif 0.1` (`rav1d-safe`, `zenravif`) |
 | WebP | `.webp` (static & animated decode/encode) | `image` (decode), `zenwebp 0.4` (animated encode) |
 | Vector & Legacy | `.svg`, `.svgz`, `.pcx` | `resvg 0.50`, `pcx 0.2` |
-| HEIC, AVIF & Legacy Windows | `.heic`, `.heif`, `.avif`, `.wmf`, `.emf`, `.jp2`, RAW | Windows WIC (`windows 0.62`) fallback |
+| HEIC & Legacy Windows | `.heic`, `.heif`, `.wmf`, `.emf`, `.jp2`, RAW (plus AVIF fallback) | Windows WIC (`windows 0.62`) fallback |
 | Metadata | EXIF, ICC v2/v4, PNG/JPEG/GIF/WebP/JXL chunks | `kamadak-exif 0.6` + container parsers |
 | Archives & Comics | `.zip`/`.cbz`, `.7z`/`.cb7`, `.rar`/`.cbr` | `zip 9` (`aes-crypto`), `sevenz-rust2 0.26` (`aes256`), `unrar 0.5` |
 
-- **Resource & Safety Guards:** Static images enforce a 2 GiB decoded-byte guard (including `f32` working buffers for JXL), and individual disk files / extracted archive entries allow up to 2 GiB. Animations exceeding 128 MiB of decoded RGBA frames stream from compressed memory via a bounded 128 MiB sliding RAM window without truncation, supporting instant local stepping and zero-disk background seek. Images exceeding the GPU's `max_texture_dimension_2d` (requested up to `16384`) downscale on CPU with a premultiplied-alpha box downscaler, and solid-block archives spill overflowing entries from a 128 MiB RAM LRU into a bounded 2 GiB temporary disk cache cleaned up on close.
+- **Resource & Safety Guards:** Static images enforce a 2 GiB decoded-byte guard (including `f32` working buffers for JXL), and individual disk files / extracted archive entries allow up to 2 GiB. Animations exceeding 128 MiB of decoded RGBA frames stream from compressed memory via a bounded 128 MiB sliding RAM window without truncation, supporting instant local stepping and zero-disk background seek. Images exceeding the GPU's `max_texture_dimension_2d` (requested up to `16384`) upload an overview proxy plus apron-padded GPU texture tiles so zoomed-in viewing preserves full native pixel detail without seams, and solid-block archives spill overflowing entries from a 128 MiB RAM LRU into a bounded 2 GiB temporary disk cache cleaned up on close.
 
 ---
 
 ## 5. Implemented Capabilities & Backlog
 
-- **Implemented Core:** Windowed & fullscreen `winit`/`wgpu`/`egui` viewer with ~0% idle loop, headless `wgpu` visual test suite, fast DX12 startup with DWM cloaking, async decoded LRU cache & directional prefetching (`+1, +2, -1`), streaming animations, ZIP/CBZ + 7z/CB7 + RAR/CBR browsing with password support & solid spill cache, `Files` tree sidebar with live search & Windows Explorer sort matching, live `ReadDirectoryChangesW` folder watcher, full `Info` metadata panel, Clipboard copy/paste & OLE Drag-Out, undoable Recycle Bin delete (`Ctrl+Z`), in-app Rename (`F2`), Reveal in Explorer (`Ctrl+Shift+E`), persistent `quicklime.toml` settings, per-user Windows Shell associations, interactive Crop Mode (draw-first box, aspect presets, crop-to-clipboard/file), Resize, Rotate/Flip (with crop selection tracking), animated GIF/APNG/WebP Rotate/Flip with debounced background pre-encoding for instant Drag-Out & Save, Edit Undo/Redo, and atomic `Ctrl+S` / `Save As...`.
+- **Implemented Core:** Windowed & fullscreen `winit`/`wgpu`/`egui` viewer with ~0% idle loop, headless `wgpu` visual test suite, fast DX12 startup with DWM cloaking, async decoded LRU cache & directional prefetching (`+1, +2, -1`), streaming animations, ZIP/CBZ + 7z/CB7 + RAR/CBR browsing with password support & solid spill cache, `Files` tree sidebar with live search & Windows Explorer sort matching, live `ReadDirectoryChangesW` folder watcher, full `Info` metadata panel, Clipboard copy/paste & OLE Drag-Out, undoable Recycle Bin delete (`Ctrl+Z`), in-app Rename (`F2`), Reveal in Explorer (`Ctrl+Shift+E`), Set as Desktop Wallpaper (Fill/Fit/Stretch/Tile/Center), persistent `quicklime.toml` settings, per-user Windows Shell associations, interactive Crop Mode (draw-first box, aspect presets, crop-to-clipboard/file), Blur/Pixelate Censor Mode (`C`), real-time GPU Monochrome filter (`G`), Resize, Rotate/Flip (with selection tracking), pure-Rust lossless JPEG DCT MCU Rotate/Flip/Crop, animated GIF/APNG/WebP Rotate/Flip & Monochrome with debounced background pre-encoding for instant Drag-Out & Save, Edit Undo/Redo, pure-Rust AVIF decode + AVIF/JXL/GIF export, GPU texture tiling for oversized images, and atomic `Ctrl+S` / `Save As...`.
 - **Remaining Feature Backlog:** Organized flat by area (without phase numbering) in [roadmap.md](roadmap.md) for direct priority assignment.
 - **Known Bugs:** Tracked in [known-issues.md](known-issues.md).
 
