@@ -4,9 +4,9 @@ use std::path::{Path, PathBuf};
 
 pub use edit::{
     AnimEditSession, CropAspectPreset, CropHandle, CropRect, CropTransform, EditSession,
-    MAX_EDIT_DIMENSION, Orientation, ResizeFilter, apply_crop_drag, crop_rgba, fit_crop_to_aspect,
-    flip_horizontal, flip_vertical, nudge_crop_rect, resize_rgba, rotate_90_ccw, rotate_90_cw,
-    rotate_180,
+    MAX_EDIT_DIMENSION, Orientation, ResizeFilter, apply_crop_drag, bake_monochrome_rgba,
+    crop_rgba, fit_crop_to_aspect, flip_horizontal, flip_vertical, nudge_crop_rect, resize_rgba,
+    rotate_90_ccw, rotate_90_cw, rotate_180, srgb_rgb_to_luma_u8,
 };
 
 use crate::platform::RecycledItem;

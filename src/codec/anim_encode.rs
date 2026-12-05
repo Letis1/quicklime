@@ -11,7 +11,7 @@ use zenwebp::mux::{AnimationConfig, AnimationEncoder};
 use zenwebp::{EncoderConfig, PixelLayout};
 
 use super::{DecodedFrame, DecodedImage};
-use crate::ops::{CropRect, Orientation};
+use crate::ops::{CropRect, Orientation, bake_monochrome_rgba, srgb_rgb_to_luma_u8};
 
 /// Animated container formats that support live orientation transforms and full re-encoding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -66,14 +66,15 @@ impl AnimatedFormat {
     }
 }
 
-/// Re-encodes an animated GIF, APNG, or WebP with `orientation` applied to every frame.
+/// Re-encodes an animated GIF, APNG, or WebP with `orientation` and `monochrome` applied to every frame.
 pub fn transform_animation(
     raw_bytes: &[u8],
     format: AnimatedFormat,
     orientation: Orientation,
+    monochrome: bool,
     cancel: &AtomicBool,
 ) -> Result<Vec<u8>, String> {
-    if orientation.is_identity() {
+    if orientation.is_identity() && !monochrome {
         return Ok(raw_bytes.to_vec());
     }
     if cancel.load(Ordering::Relaxed) {
@@ -81,9 +82,18 @@ pub fn transform_animation(
     }
 
     match format {
-        AnimatedFormat::Gif => transform_gif_lossless(raw_bytes, orientation, cancel),
-        AnimatedFormat::Apng => transform_apng_lossless(raw_bytes, orientation, cancel),
-        AnimatedFormat::WebP => transform_webp_animated(raw_bytes, orientation, cancel),
+        AnimatedFormat::Gif => transform_gif_lossless(raw_bytes, orientation, monochrome, cancel),
+        AnimatedFormat::Apng => transform_apng_lossless(raw_bytes, orientation, monochrome, cancel),
+        AnimatedFormat::WebP => transform_webp_animated(raw_bytes, orientation, monochrome, cancel),
+    }
+}
+
+fn bake_monochrome_palette(palette: &mut [u8]) {
+    for rgb in palette.as_chunks_mut::<3>().0 {
+        let y = srgb_rgb_to_luma_u8(rgb[0], rgb[1], rgb[2]);
+        rgb[0] = y;
+        rgb[1] = y;
+        rgb[2] = y;
     }
 }
 
@@ -98,6 +108,7 @@ fn check_cancelled(cancel: &AtomicBool) -> Result<(), String> {
 fn transform_gif_lossless(
     raw_bytes: &[u8],
     orientation: Orientation,
+    monochrome: bool,
     cancel: &AtomicBool,
 ) -> Result<Vec<u8>, String> {
     let mut opts = gif::DecodeOptions::new();
@@ -112,10 +123,13 @@ fn transform_gif_lossless(
     let out_w_u16 = u16::try_from(out_w).map_err(|_| "GIF width exceeds 65535".to_owned())?;
     let out_h_u16 = u16::try_from(out_h).map_err(|_| "GIF height exceeds 65535".to_owned())?;
 
-    let global_palette = decoder
+    let mut global_palette = decoder
         .global_palette()
         .map(<[u8]>::to_vec)
         .unwrap_or_default();
+    if monochrome {
+        bake_monochrome_palette(&mut global_palette);
+    }
     let repeat = decoder.repeat();
 
     let mut out = Vec::new();
@@ -174,6 +188,13 @@ fn transform_gif_lossless(
         let (new_w, new_h, transformed_indices) =
             orientation.apply_to_indexed(clip_w, clip_h, &clipped_indices);
 
+        let local_palette = src_frame.palette.as_deref().map(|pal| {
+            let mut v = pal.to_vec();
+            if monochrome {
+                bake_monochrome_palette(&mut v);
+            }
+            v
+        });
         let out_frame = gif::Frame {
             delay: src_frame.delay,
             dispose: src_frame.dispose,
@@ -185,7 +206,7 @@ fn transform_gif_lossless(
             height: new_h as u16,
             // Decoder already de-interlaces frame.buffer; encoding must mark rows linear.
             interlaced: false,
-            palette: src_frame.palette.clone(),
+            palette: local_palette,
             buffer: Cow::Owned(transformed_indices),
         };
         encoder
@@ -224,6 +245,7 @@ fn delay_fraction_for_apng(delay_ms: u32) -> (u16, u16) {
 fn transform_apng_lossless(
     raw_bytes: &[u8],
     orientation: Orientation,
+    monochrome: bool,
     cancel: &AtomicBool,
 ) -> Result<Vec<u8>, String> {
     let num_frames = crate::codec::stream::count_apng_frames(raw_bytes)
@@ -250,12 +272,15 @@ fn transform_apng_lossless(
     let first_delay_ms = delay_ms_from_image_frame(&first_frame);
     let first_rgba_buf = first_frame.into_buffer();
     let (fw0, fh0) = first_rgba_buf.dimensions();
-    let first_transformed = orientation.apply_to_frame(&DecodedFrame {
+    let mut first_transformed = orientation.apply_to_frame(&DecodedFrame {
         width: fw0,
         height: fh0,
         rgba: first_rgba_buf.into_raw(),
         delay: Duration::from_millis(u64::from(first_delay_ms)),
     });
+    if monochrome {
+        bake_monochrome_rgba(&mut first_transformed.rgba);
+    }
 
     let mut out = Vec::new();
     let mut written = 0usize;
@@ -297,12 +322,15 @@ fn transform_apng_lossless(
             let delay_ms = delay_ms_from_image_frame(&frame);
             let rgba_buf = frame.into_buffer();
             let (width, height) = rgba_buf.dimensions();
-            let transformed = orientation.apply_to_frame(&DecodedFrame {
+            let mut transformed = orientation.apply_to_frame(&DecodedFrame {
                 width,
                 height,
                 rgba: rgba_buf.into_raw(),
                 delay: Duration::from_millis(u64::from(delay_ms)),
             });
+            if monochrome {
+                bake_monochrome_rgba(&mut transformed.rgba);
+            }
 
             let (delay_num, delay_den) = delay_fraction_for_apng(delay_ms);
             writer
@@ -381,6 +409,7 @@ fn detect_webp_animation_lossless(raw_bytes: &[u8]) -> bool {
 fn transform_webp_animated(
     raw_bytes: &[u8],
     orientation: Orientation,
+    monochrome: bool,
     cancel: &AtomicBool,
 ) -> Result<Vec<u8>, String> {
     let decoder = image::codecs::webp::WebPDecoder::new(Cursor::new(raw_bytes))
@@ -424,7 +453,10 @@ fn transform_webp_animated(
             rgba: rgba_buf.into_raw(),
             delay: Duration::from_millis(u64::from(delay_ms)),
         };
-        let transformed = orientation.apply_to_frame(&src_frame);
+        let mut transformed = orientation.apply_to_frame(&src_frame);
+        if monochrome {
+            bake_monochrome_rgba(&mut transformed.rgba);
+        }
 
         match encoder.as_mut() {
             None => {
@@ -597,8 +629,9 @@ mod tests {
             Orientation::IDENTITY.compose(CropTransform::FlipHorizontal),
             composite,
         ] {
-            let transformed_bytes = transform_animation(&raw, AnimatedFormat::Gif, ori, &cancel)
-                .expect("gif transform");
+            let transformed_bytes =
+                transform_animation(&raw, AnimatedFormat::Gif, ori, false, &cancel)
+                    .expect("gif transform");
             let decoded = decode_bytes(&transformed_bytes, Some("gif")).expect("re-decode gif");
             assert_eq!(decoded.frame_count(), orig.frame_count());
             for (i, (orig_f, new_f)) in orig.frames.iter().zip(decoded.frames.iter()).enumerate() {
@@ -629,8 +662,9 @@ mod tests {
             Orientation::IDENTITY.compose(CropTransform::RotateCw),
             Orientation::IDENTITY.compose(CropTransform::FlipVertical),
         ] {
-            let transformed_bytes = transform_animation(&raw, AnimatedFormat::Apng, ori, &cancel)
-                .expect("apng transform");
+            let transformed_bytes =
+                transform_animation(&raw, AnimatedFormat::Apng, ori, false, &cancel)
+                    .expect("apng transform");
             let decoded = decode_bytes(&transformed_bytes, Some("png")).expect("re-decode apng");
             assert_eq!(decoded.format_name, "APNG");
             assert_eq!(decoded.frame_count(), orig.frame_count());
@@ -661,8 +695,9 @@ mod tests {
             Orientation::IDENTITY.compose(CropTransform::RotateCw),
             Orientation::IDENTITY.compose(CropTransform::FlipHorizontal),
         ] {
-            let encoded = transform_animation(&raw_lossless, AnimatedFormat::WebP, ori, &cancel)
-                .expect("webp lossless transform");
+            let encoded =
+                transform_animation(&raw_lossless, AnimatedFormat::WebP, ori, false, &cancel)
+                    .expect("webp lossless transform");
             let decoded = decode_bytes(&encoded, Some("webp")).expect("re-decode lossless webp");
             assert_eq!(decoded.format_name, "WebP");
             assert_eq!(decoded.frame_count(), 2);
@@ -683,8 +718,9 @@ mod tests {
 
         let raw_lossy = sample_webp_anim_bytes(false);
         let ori = Orientation::IDENTITY.compose(CropTransform::RotateCcw);
-        let encoded_lossy = transform_animation(&raw_lossy, AnimatedFormat::WebP, ori, &cancel)
-            .expect("webp lossy transform");
+        let encoded_lossy =
+            transform_animation(&raw_lossy, AnimatedFormat::WebP, ori, false, &cancel)
+                .expect("webp lossy transform");
         let decoded_lossy =
             decode_bytes(&encoded_lossy, Some("webp")).expect("re-decode lossy webp");
         assert_eq!(decoded_lossy.dimensions(), (3, 4));
@@ -700,5 +736,45 @@ mod tests {
         assert!(AnimatedFormat::Apng.matches_path(Path::new("anim.png")));
         assert!(AnimatedFormat::Apng.matches_path(Path::new("anim.apng")));
         assert!(AnimatedFormat::WebP.matches_path(Path::new("clip.WEBP")));
+    }
+
+    #[test]
+    fn monochrome_animation_desaturates_gif_and_apng_palettes_and_frames() {
+        let cancel = AtomicBool::new(false);
+        let gif_raw = sample_gif_with_subrect();
+        let gif_mono = transform_animation(
+            &gif_raw,
+            AnimatedFormat::Gif,
+            Orientation::IDENTITY,
+            true,
+            &cancel,
+        )
+        .expect("gif mono");
+        let gif_dec = decode_bytes(&gif_mono, Some("gif")).expect("decode gif mono");
+        for frame in &gif_dec.frames {
+            for px in frame.rgba.as_chunks::<4>().0 {
+                if px[3] > 0 {
+                    assert_eq!(px[0], px[1]);
+                    assert_eq!(px[1], px[2]);
+                }
+            }
+        }
+
+        let apng_raw = sample_apng_bytes();
+        let apng_mono = transform_animation(
+            &apng_raw,
+            AnimatedFormat::Apng,
+            Orientation::IDENTITY,
+            true,
+            &cancel,
+        )
+        .expect("apng mono");
+        let apng_dec = decode_bytes(&apng_mono, Some("png")).expect("decode apng mono");
+        for frame in &apng_dec.frames {
+            for px in frame.rgba.as_chunks::<4>().0 {
+                assert_eq!(px[0], px[1]);
+                assert_eq!(px[1], px[2]);
+            }
+        }
     }
 }

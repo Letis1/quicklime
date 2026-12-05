@@ -35,12 +35,13 @@ pub enum ZoomMode {
     Manual(f32),
 }
 
-/// Camera state describing how the active image is positioned and sampled inside the viewport.
+/// Camera and live GPU display state for the active image viewport.
 #[derive(Debug, Clone, Copy)]
 pub struct ViewportTransform {
     pub zoom: f32,
     pub pan_offset: [f32; 2],
     pub smooth: bool,
+    pub monochrome: bool,
 }
 
 impl Default for ViewportTransform {
@@ -49,6 +50,7 @@ impl Default for ViewportTransform {
             zoom: 1.0,
             pan_offset: [0.0, 0.0],
             smooth: true,
+            monochrome: false,
         }
     }
 }
@@ -333,7 +335,7 @@ struct ViewportUniforms {
     image_size: [f32; 2],
     pan_offset: [f32; 2],
     zoom: f32,
-    /// Bit 0 = has_image, Bit 1 = smooth scaling enabled.
+    /// Bit 0 = has_image, Bit 1 = smooth scaling, Bit 2 = monochrome Rec.709 luma.
     flags: u32,
 }
 
@@ -638,7 +640,9 @@ impl ViewportRenderer {
             image_size: [self.image_size[0] as f32, self.image_size[1] as f32],
             pan_offset: transform.pan_offset,
             zoom: transform.zoom,
-            flags: u32::from(self.has_image) | (u32::from(transform.smooth) << 1),
+            flags: u32::from(self.has_image)
+                | (u32::from(transform.smooth) << 1)
+                | (u32::from(transform.monochrome) << 2),
         };
         queue.write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
 

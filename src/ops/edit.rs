@@ -1,9 +1,53 @@
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use image::RgbaImage;
 use image::imageops::{self, FilterType};
 
 use crate::codec::{DecodedFrame, MAX_DECODED_IMAGE_BYTES};
+
+fn srgb_to_linear_lut() -> &'static [f32; 256] {
+    static LUT: OnceLock<[f32; 256]> = OnceLock::new();
+    LUT.get_or_init(|| {
+        std::array::from_fn(|i| {
+            let s = i as f32 / 255.0;
+            if s <= 0.04045 {
+                s / 12.92
+            } else {
+                ((s + 0.055) / 1.055).powf(2.4)
+            }
+        })
+    })
+}
+
+fn linear_to_srgb_u8(v: f32) -> u8 {
+    let clamped = v.clamp(0.0, 1.0);
+    let s = if clamped <= 0.003_130_8 {
+        clamped * 12.92
+    } else {
+        1.055 * clamped.powf(1.0 / 2.4) - 0.055
+    };
+    (s * 255.0 + 0.5).clamp(0.0, 255.0) as u8
+}
+
+/// Converts an sRGB pixel to Rec. 709 monochrome luminance matching GPU sRGB rendering.
+pub fn srgb_rgb_to_luma_u8(r: u8, g: u8, b: u8) -> u8 {
+    if r == g && g == b {
+        return r;
+    }
+    let lut = srgb_to_linear_lut();
+    let luma_lin = 0.2126 * lut[r as usize] + 0.7152 * lut[g as usize] + 0.0722 * lut[b as usize];
+    linear_to_srgb_u8(luma_lin)
+}
+
+/// Converts tightly packed RGBA8 pixels in-place to monochrome Rec. 709 while preserving alpha.
+pub fn bake_monochrome_rgba(rgba: &mut [u8]) {
+    for px in rgba.as_chunks_mut::<4>().0 {
+        let y = srgb_rgb_to_luma_u8(px[0], px[1], px[2]);
+        px[0] = y;
+        px[1] = y;
+        px[2] = y;
+    }
+}
 
 /// Maximum pixel dimension permitted for single-frame resize operations.
 pub const MAX_EDIT_DIMENSION: u32 = 16_384;
@@ -1119,8 +1163,9 @@ mod tests {
 
     use super::{
         AnimEditSession, CropHandle, CropRect, CropTransform, EditSession, Orientation,
-        ResizeFilter, apply_crop_drag, crop_rgba, fit_crop_to_aspect, flip_horizontal,
-        flip_vertical, nudge_crop_rect, resize_rgba, rotate_90_ccw, rotate_90_cw, rotate_180,
+        ResizeFilter, apply_crop_drag, bake_monochrome_rgba, crop_rgba, fit_crop_to_aspect,
+        flip_horizontal, flip_vertical, nudge_crop_rect, resize_rgba, rotate_90_ccw, rotate_90_cw,
+        rotate_180, srgb_rgb_to_luma_u8,
     };
     use crate::codec::DecodedFrame;
 
@@ -1515,5 +1560,25 @@ mod tests {
         let (undone_to_id, _) = session.undo().expect("undo back from saved");
         assert!(undone_to_id.is_identity());
         assert!(session.is_dirty());
+    }
+
+    #[test]
+    fn monochrome_bake_preserves_grays_alpha_and_rec709_ordering() {
+        for v in 0..=255u8 {
+            assert_eq!(srgb_rgb_to_luma_u8(v, v, v), v);
+        }
+        let lr = srgb_rgb_to_luma_u8(255, 0, 0);
+        let lg = srgb_rgb_to_luma_u8(0, 255, 0);
+        let lb = srgb_rgb_to_luma_u8(0, 0, 255);
+        assert!(lg > lr && lr > lb);
+
+        let mut rgba = vec![255, 0, 0, 128, 40, 200, 10, 255];
+        bake_monochrome_rgba(&mut rgba);
+        assert_eq!(rgba[0], rgba[1]);
+        assert_eq!(rgba[1], rgba[2]);
+        assert_eq!(rgba[3], 128);
+        assert_eq!(rgba[4], rgba[5]);
+        assert_eq!(rgba[5], rgba[6]);
+        assert_eq!(rgba[7], 255);
     }
 }

@@ -23,8 +23,8 @@ use crate::codec::{
 };
 use crate::ops::{
     AnimEditSession, CropTransform, DeletedFileRecord, EditSession, FileUndoStack, Orientation,
-    ResizeFilter, crop_rgba, dirs_match, flip_horizontal, flip_vertical, next_index_after_delete,
-    nudge_crop_rect, resize_rgba, rotate_90_ccw, rotate_90_cw, rotate_180,
+    ResizeFilter, bake_monochrome_rgba, crop_rgba, dirs_match, flip_horizontal, flip_vertical,
+    next_index_after_delete, nudge_crop_rect, resize_rgba, rotate_90_ccw, rotate_90_cw, rotate_180,
     validate_rename_filename,
 };
 use crate::platform::{
@@ -143,6 +143,7 @@ impl DragOutFile {
 
 struct AnimStagedResult {
     orientation: Orientation,
+    monochrome: bool,
     format: AnimatedFormat,
     bytes: Arc<[u8]>,
     staged_file: PathBuf,
@@ -152,6 +153,7 @@ struct AnimStagedResult {
 struct AnimEncodeOutcome {
     generation: u64,
     orientation: Orientation,
+    monochrome: bool,
     format: AnimatedFormat,
     result: Result<(Arc<[u8]>, PathBuf, PathBuf), String>,
 }
@@ -455,9 +457,11 @@ pub struct QuicklimeApp {
     anim_encode_generation: u64,
     anim_encode_cancel: Option<Arc<AtomicBool>>,
     anim_encode_at: Option<Instant>,
-    anim_encode_in_flight: Option<(u64, Orientation)>,
+    anim_encode_in_flight: Option<(u64, Orientation, bool)>,
     anim_encode_shared: Arc<(Mutex<Option<AnimEncodeOutcome>>, Condvar)>,
     anim_staged: Option<AnimStagedResult>,
+    monochrome: bool,
+    monochrome_saved: bool,
     pending_unsaved_action: Option<PendingUnsavedAction>,
     last_self_save: Option<(PathBuf, Instant)>,
     jpeg_quality: u8,
@@ -575,6 +579,8 @@ impl QuicklimeApp {
             anim_encode_in_flight: None,
             anim_encode_shared: Arc::new((Mutex::new(None), Condvar::new())),
             anim_staged: None,
+            monochrome: false,
+            monochrome_saved: false,
             pending_unsaved_action: None,
             last_self_save: None,
             jpeg_quality: DEFAULT_JPEG_QUALITY,
@@ -1271,6 +1277,9 @@ impl QuicklimeApp {
         self.active_image = None;
         self.active_displayed_frame = None;
         self.edit_session = None;
+        self.monochrome = false;
+        self.monochrome_saved = false;
+        self.ui_state.monochrome = false;
         self.clear_anim_edit_state();
         self.anim_stream = None;
         self.anim_waiting_frame = None;
@@ -1307,6 +1316,9 @@ impl QuicklimeApp {
         self.anim_stream = None;
         self.anim_waiting_frame = None;
         self.edit_session = None;
+        self.monochrome = false;
+        self.monochrome_saved = false;
+        self.ui_state.monochrome = false;
         self.clear_anim_edit_state();
         self.anim_source_bytes = img.stream.as_ref().map(|s| Arc::clone(&s.bytes));
         self.ui_state.crop = None;
@@ -1401,11 +1413,13 @@ impl QuicklimeApp {
 
     fn sync_camera_transform(&mut self) {
         self.ui_state.smooth_scaling = self.smooth_scaling;
+        self.ui_state.monochrome = self.monochrome;
         let Some(img) = &self.active_image else {
             self.transform = ViewportTransform {
                 zoom: 1.0,
                 pan_offset: [0.0, 0.0],
                 smooth: self.smooth_scaling,
+                monochrome: self.monochrome,
             };
             self.ui_state.zoom_mode = self.zoom_mode;
             self.ui_state.zoom_percent = 100.0;
@@ -1434,6 +1448,7 @@ impl QuicklimeApp {
             zoom,
             pan_offset: self.pan_offset,
             smooth: self.smooth_scaling,
+            monochrome: self.monochrome,
         };
         self.ui_state.zoom_mode = self.zoom_mode;
         self.ui_state.zoom_percent = zoom * 100.0;
@@ -1459,6 +1474,7 @@ impl QuicklimeApp {
             .as_ref()
             .is_some_and(EditSession::is_dirty)
             || self.anim_edit.as_ref().is_some_and(|(_, s)| s.is_dirty())
+            || self.monochrome != self.monochrome_saved
     }
 
     fn can_undo_edit(&self) -> bool {
@@ -1765,7 +1781,10 @@ impl QuicklimeApp {
             return;
         };
         match crop_rgba(frame.as_ref(), rect) {
-            Ok(cropped) => {
+            Ok(mut cropped) => {
+                if self.monochrome {
+                    bake_monochrome_rgba(&mut cropped.rgba);
+                }
                 let toast = format!(
                     "Copied {}×{} crop to clipboard",
                     cropped.width, cropped.height
@@ -1791,7 +1810,7 @@ impl QuicklimeApp {
         let Some(frame) = self.active_frame_for_edit() else {
             return;
         };
-        let cropped = match crop_rgba(frame.as_ref(), rect) {
+        let mut cropped = match crop_rgba(frame.as_ref(), rect) {
             Ok(f) => f,
             Err(err) => {
                 self.ui_state.show_toast(err, Duration::from_secs(3));
@@ -1799,6 +1818,9 @@ impl QuicklimeApp {
                 return;
             }
         };
+        if self.monochrome {
+            bake_monochrome_rgba(&mut cropped.rgba);
+        }
         let (default_stem, default_dir, default_ext) = self.default_save_location("_crop");
         if let Some((saved_path, _fmt, _bytes)) = self.prompt_save_as_rgba(
             "Save Cropped Region",
@@ -1904,14 +1926,16 @@ impl QuicklimeApp {
 
     fn schedule_anim_pre_encode(&mut self, format: AnimatedFormat, orientation: Orientation) {
         self.cancel_anim_pre_encode();
+        let monochrome = self.monochrome;
         if let Some(staged) = &self.anim_staged
             && staged.format == format
             && staged.orientation == orientation
+            && staged.monochrome == monochrome
         {
             return;
         }
         self.clear_anim_staged();
-        if orientation.is_identity() {
+        if orientation.is_identity() && !monochrome {
             return;
         }
         let auto_cap = match format {
@@ -1931,12 +1955,14 @@ impl QuicklimeApp {
         };
         let format = *format;
         let orientation = session.current();
-        if orientation.is_identity() {
+        let monochrome = self.monochrome;
+        if orientation.is_identity() && !monochrome {
             return;
         }
         if let Some(staged) = &self.anim_staged
             && staged.format == format
             && staged.orientation == orientation
+            && staged.monochrome == monochrome
         {
             return;
         }
@@ -1953,7 +1979,7 @@ impl QuicklimeApp {
         let cancel = Arc::new(AtomicBool::new(false));
         let cancel_worker = Arc::clone(&cancel);
         self.anim_encode_cancel = Some(cancel);
-        self.anim_encode_in_flight = Some((generation, orientation));
+        self.anim_encode_in_flight = Some((generation, orientation, monochrome));
 
         let shared = Arc::clone(&self.anim_encode_shared);
         let proxy = self.proxy.clone();
@@ -1962,8 +1988,13 @@ impl QuicklimeApp {
             .name("quicklime-anim-encode".to_owned())
             .spawn(move || {
                 let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    let encoded =
-                        transform_animation(&raw_bytes, format, orientation, &cancel_worker)?;
+                    let encoded = transform_animation(
+                        &raw_bytes,
+                        format,
+                        orientation,
+                        monochrome,
+                        &cancel_worker,
+                    )?;
                     if cancel_worker.load(Ordering::Relaxed) {
                         return Err("cancelled".to_owned());
                     }
@@ -1980,6 +2011,7 @@ impl QuicklimeApp {
                 let outcome = AnimEncodeOutcome {
                     generation,
                     orientation,
+                    monochrome,
                     format,
                     result,
                 };
@@ -2018,6 +2050,7 @@ impl QuicklimeApp {
                 self.clear_anim_staged();
                 self.anim_staged = Some(AnimStagedResult {
                     orientation: outcome.orientation,
+                    monochrome: outcome.monochrome,
                     format: outcome.format,
                     bytes,
                     staged_file,
@@ -2048,17 +2081,20 @@ impl QuicklimeApp {
             .as_ref()
             .map(|(f, s)| (*f, s.current()))
             .ok_or_else(|| "no active animation edit session".to_owned())?;
+        let monochrome = self.monochrome;
 
         if let Some(staged) = &self.anim_staged
             && staged.format == format
             && staged.orientation == orientation
+            && staged.monochrome == monochrome
         {
             return Ok((Arc::clone(&staged.bytes), staged.staged_file.clone()));
         }
 
-        if let Some((in_flight_gen, in_flight_ori)) = self.anim_encode_in_flight
+        if let Some((in_flight_gen, in_flight_ori, in_flight_mono)) = self.anim_encode_in_flight
             && in_flight_gen == self.anim_encode_generation
             && in_flight_ori == orientation
+            && in_flight_mono == monochrome
         {
             let outcome = {
                 let (lock, cvar) = &*self.anim_encode_shared;
@@ -2076,6 +2112,7 @@ impl QuicklimeApp {
                 && let Some(staged) = &self.anim_staged
                 && staged.format == format
                 && staged.orientation == orientation
+                && staged.monochrome == monochrome
             {
                 return Ok((Arc::clone(&staged.bytes), staged.staged_file.clone()));
             }
@@ -2083,13 +2120,14 @@ impl QuicklimeApp {
 
         self.cancel_anim_pre_encode();
         let raw_bytes = self.ensure_anim_source_bytes()?;
-        let bytes: Arc<[u8]> = if orientation.is_identity() {
+        let bytes: Arc<[u8]> = if orientation.is_identity() && !monochrome {
             raw_bytes
         } else {
             Arc::from(transform_animation(
                 &raw_bytes,
                 format,
                 orientation,
+                monochrome,
                 &AtomicBool::new(false),
             )?)
         };
@@ -2102,6 +2140,7 @@ impl QuicklimeApp {
         self.clear_anim_staged();
         self.anim_staged = Some(AnimStagedResult {
             orientation,
+            monochrome,
             format,
             bytes: Arc::clone(&bytes),
             staged_file: staged_file.clone(),
@@ -2114,7 +2153,7 @@ impl QuicklimeApp {
         let Some((_, session)) = &self.anim_edit else {
             return Err("no active animation edit session".to_owned());
         };
-        if session.current().is_identity() {
+        if session.current().is_identity() && !self.monochrome {
             self.ensure_anim_source_bytes()
         } else {
             self.resolve_edited_anim_staged().map(|(bytes, _)| bytes)
@@ -2213,7 +2252,7 @@ impl QuicklimeApp {
             return self.save_edited_animation(anim_fmt, force_save_as);
         }
 
-        let Some(frame) = self.active_frame_for_edit() else {
+        let Some((img_w, img_h, rgba)) = self.export_active_rgba() else {
             self.ui_state
                 .show_toast("No image loaded to save", Duration::from_secs(2));
             self.request_redraw();
@@ -2225,21 +2264,16 @@ impl QuicklimeApp {
             && let Some(target_path) = self.ui_state.active_path.clone()
             && let Some(format) = SaveFormat::from_path(&target_path)
         {
-            let encoded = match encode_rgba_to_format(
-                frame.width,
-                frame.height,
-                &frame.rgba,
-                format,
-                self.jpeg_quality,
-            ) {
-                Ok(bytes) => bytes,
-                Err(err) => {
-                    self.ui_state
-                        .show_toast(format!("Save failed: {err}"), Duration::from_secs(4));
-                    self.request_redraw();
-                    return false;
-                }
-            };
+            let encoded =
+                match encode_rgba_to_format(img_w, img_h, &rgba, format, self.jpeg_quality) {
+                    Ok(bytes) => bytes,
+                    Err(err) => {
+                        self.ui_state
+                            .show_toast(format!("Save failed: {err}"), Duration::from_secs(4));
+                        self.request_redraw();
+                        return false;
+                    }
+                };
             let byte_len = encoded.len() as u64;
             if let Err(err) = write_file_atomic(&target_path, &encoded) {
                 self.ui_state
@@ -2251,6 +2285,7 @@ impl QuicklimeApp {
             if let Some(session) = &mut self.edit_session {
                 session.mark_saved();
             }
+            self.monochrome_saved = self.monochrome;
             self.sync_edit_ui_state();
             self.update_window_title();
             let name = self.ui_state.display_name.as_deref().unwrap_or("image");
@@ -2266,9 +2301,9 @@ impl QuicklimeApp {
             &default_stem,
             default_dir.as_deref(),
             &default_ext,
-            frame.width,
-            frame.height,
-            &frame.rgba,
+            img_w,
+            img_h,
+            &rgba,
         ) else {
             return false;
         };
@@ -2276,6 +2311,7 @@ impl QuicklimeApp {
         if let Some(session) = &mut self.edit_session {
             session.mark_saved();
         }
+        self.monochrome_saved = self.monochrome;
         self.record_saved_active_path(&saved_path, byte_len as u64);
         self.sync_edit_ui_state();
         self.update_window_title();
@@ -2315,6 +2351,7 @@ impl QuicklimeApp {
             if let Some((_, session)) = &mut self.anim_edit {
                 session.mark_saved();
             }
+            self.monochrome_saved = self.monochrome;
             self.sync_edit_ui_state();
             self.update_window_title();
             let name = self.ui_state.display_name.as_deref().unwrap_or("animation");
@@ -2388,24 +2425,19 @@ impl QuicklimeApp {
                 self.request_redraw();
                 return false;
             };
-            let Some(frame) = self.active_frame_for_edit() else {
+            let Some((img_w, img_h, rgba)) = self.export_active_rgba() else {
                 return false;
             };
-            let encoded = match encode_rgba_to_format(
-                frame.width,
-                frame.height,
-                &frame.rgba,
-                static_fmt,
-                self.jpeg_quality,
-            ) {
-                Ok(bytes) => bytes,
-                Err(err) => {
-                    self.ui_state
-                        .show_toast(format!("Save failed: {err}"), Duration::from_secs(4));
-                    self.request_redraw();
-                    return false;
-                }
-            };
+            let encoded =
+                match encode_rgba_to_format(img_w, img_h, &rgba, static_fmt, self.jpeg_quality) {
+                    Ok(bytes) => bytes,
+                    Err(err) => {
+                        self.ui_state
+                            .show_toast(format!("Save failed: {err}"), Duration::from_secs(4));
+                        self.request_redraw();
+                        return false;
+                    }
+                };
             if let Err(err) = write_file_atomic(&target_path, &encoded) {
                 self.ui_state
                     .show_toast(format!("Save failed: {err}"), Duration::from_secs(4));
@@ -2418,6 +2450,7 @@ impl QuicklimeApp {
         if let Some((_, session)) = &mut self.anim_edit {
             session.mark_saved();
         }
+        self.monochrome_saved = self.monochrome;
         self.record_saved_active_path(&target_path, byte_len);
         self.sync_edit_ui_state();
         self.update_window_title();
@@ -2633,6 +2666,46 @@ impl QuicklimeApp {
                 "Smooth scaling enabled"
             } else {
                 "Crisp pixel scaling (nearest)"
+            },
+            Duration::from_secs(2),
+        );
+        self.request_redraw();
+    }
+
+    fn toggle_monochrome(&mut self) {
+        if self.active_image.is_none() {
+            return;
+        }
+        self.monochrome = !self.monochrome;
+        self.ui_state.monochrome = self.monochrome;
+
+        if self.edit_session.is_none()
+            && let Some(img) = self.active_image.as_ref()
+            && let Some(anim_fmt) = AnimatedFormat::from_decoded(img)
+        {
+            if let Err(err) = self.ensure_anim_source_bytes() {
+                self.ui_state.show_toast(
+                    format!("Monochrome filter error: {err}"),
+                    Duration::from_secs(3),
+                );
+            } else {
+                let cur_ori = self
+                    .anim_edit
+                    .get_or_insert_with(|| (anim_fmt, AnimEditSession::new()))
+                    .1
+                    .current();
+                self.schedule_anim_pre_encode(anim_fmt, cur_ori);
+            }
+        }
+
+        self.sync_edit_ui_state();
+        self.sync_camera_transform();
+        self.update_window_title();
+        self.ui_state.show_toast(
+            if self.monochrome {
+                "Monochrome enabled"
+            } else {
+                "Monochrome disabled"
             },
             Duration::from_secs(2),
         );
@@ -3055,17 +3128,22 @@ impl QuicklimeApp {
         let _ = self.proxy.send_event(AppEvent::StartDragOut);
     }
 
-    /// Exports the currently displayed frame as tightly packed RGBA8 pixels.
+    /// Exports the currently displayed frame with live display filters baked into RGBA8.
     fn export_active_rgba(&self) -> Option<(u32, u32, Vec<u8>)> {
-        if let Some(frame) = &self.active_displayed_frame {
-            return Some((frame.width, frame.height, frame.rgba.clone()));
+        let (w, h, mut rgba) = if let Some(frame) = &self.active_displayed_frame {
+            (frame.width, frame.height, frame.rgba.clone())
+        } else {
+            let img = self.active_image.as_ref()?;
+            let frame = img
+                .frames
+                .get(self.anim.frame_index)
+                .or_else(|| img.frames.first())?;
+            (frame.width, frame.height, frame.rgba.clone())
+        };
+        if self.monochrome {
+            bake_monochrome_rgba(&mut rgba);
         }
-        let img = self.active_image.as_ref()?;
-        let frame = img
-            .frames
-            .get(self.anim.frame_index)
-            .or_else(|| img.frames.first())?;
-        Some((frame.width, frame.height, frame.rgba.clone()))
+        Some((w, h, rgba))
     }
 
     fn owner_hwnd(&self) -> Option<isize> {
@@ -3300,7 +3378,7 @@ impl QuicklimeApp {
             && self
                 .anim_edit
                 .as_ref()
-                .is_some_and(|(_, s)| !s.current().is_identity())
+                .is_some_and(|(_, s)| !s.current().is_identity() || self.monochrome)
         {
             let (_, staged_file) = self.resolve_edited_anim_staged()?;
             return Ok(DragOutFile::CachedAnim(staged_file));
@@ -4377,6 +4455,7 @@ impl QuicklimeApp {
                 UiAction::ZoomFitWindow => self.set_zoom_mode(ZoomMode::FitToWindow),
                 UiAction::ZoomActual => self.set_zoom_mode(ZoomMode::ActualSize),
                 UiAction::ToggleSmooth => self.toggle_smooth(),
+                UiAction::ToggleMonochrome => self.toggle_monochrome(),
                 UiAction::CopyImage => self.copy_active_image_to_clipboard(),
                 UiAction::PasteImage => self.paste_from_clipboard(),
                 UiAction::StartDragOut => self.request_drag_out(),
@@ -4583,6 +4662,9 @@ impl QuicklimeApp {
                 UiAction::UnsavedDiscard => {
                     self.ui_state.unsaved_modal = None;
                     self.edit_session = None;
+                    self.monochrome = false;
+                    self.monochrome_saved = false;
+                    self.ui_state.monochrome = false;
                     self.clear_anim_edit_state();
                     self.ui_state.crop = None;
                     self.sync_edit_ui_state();
@@ -4791,6 +4873,10 @@ impl QuicklimeApp {
             }
             's' if !key_event.repeat && !ctrl && !alt => {
                 self.toggle_smooth();
+                true
+            }
+            'g' if !key_event.repeat && !ctrl && !alt && !shift => {
+                self.toggle_monochrome();
                 true
             }
             'x' if !key_event.repeat && !ctrl && !alt => {

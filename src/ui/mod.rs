@@ -55,6 +55,7 @@ pub enum UiAction {
     ZoomFitWindow,
     ZoomActual,
     ToggleSmooth,
+    ToggleMonochrome,
     CopyImage,
     PasteImage,
     StartDragOut,
@@ -294,6 +295,7 @@ pub struct UiState {
     pub zoom_mode: ZoomMode,
     pub zoom_percent: f32,
     pub smooth_scaling: bool,
+    pub monochrome: bool,
     pub viewport_surface_size: [u32; 2],
     pub viewport_pan_offset: [f32; 2],
     pub edit_dirty: bool,
@@ -363,6 +365,7 @@ impl Default for UiState {
             zoom_mode: ZoomMode::ShrinkToFit,
             zoom_percent: 100.0,
             smooth_scaling: true,
+            monochrome: false,
             viewport_surface_size: [0, 0],
             viewport_pan_offset: [0.0, 0.0],
             edit_dirty: false,
@@ -2050,6 +2053,18 @@ fn build_edit_menu_section(
     if menu_action_row(ui, MENU_WIDTH, "Resize...", "Ctrl+R", has_image, false).clicked() {
         actions.push(UiAction::OpenResizeDialog);
         *close_flag = true;
+    }
+    if menu_action_row(
+        ui,
+        MENU_WIDTH,
+        "Monochrome",
+        "G",
+        has_image,
+        state.monochrome,
+    )
+    .clicked()
+    {
+        actions.push(UiAction::ToggleMonochrome);
     }
 
     if state.can_edit_undo

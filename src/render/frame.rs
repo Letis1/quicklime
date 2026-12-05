@@ -789,6 +789,7 @@ mod tests {
                 zoom: 3.0,
                 pan_offset: [0.0, 0.0],
                 smooth: true,
+                ..ViewportTransform::default()
             },
         );
 
@@ -806,6 +807,7 @@ mod tests {
                 zoom: 3.0,
                 pan_offset: [0.0, 0.0],
                 smooth: false,
+                ..ViewportTransform::default()
             },
         );
 
@@ -861,6 +863,7 @@ mod tests {
                 zoom: 0.125,
                 pan_offset: [0.0, 0.0],
                 smooth: true,
+                ..ViewportTransform::default()
             },
         );
 
@@ -1280,6 +1283,7 @@ mod tests {
                 zoom,
                 pan_offset: [0.0, 0.0],
                 smooth: true,
+                monochrome: false,
             },
         );
         maybe_dump_png("phase4a_crop_mode", width, height, &rgba_crop);
@@ -1316,5 +1320,66 @@ mod tests {
             ViewportTransform::default(),
         );
         maybe_dump_png("phase4a_resize_modal", width, height, &rgba_resize);
+    }
+
+    #[test]
+    fn headless_render_monochrome_filter_desaturates_color_image() {
+        use crate::render::ZoomMode;
+        let width = 320u32;
+        let height = 240u32;
+        let img_w = 128u32;
+        let img_h = 128u32;
+        let mut rgba_img = Vec::with_capacity((img_w * img_h * 4) as usize);
+        for y in 0..img_h {
+            for x in 0..img_w {
+                let r = if x < img_w / 2 { 230 } else { 20 };
+                let g = if y < img_h / 2 { 210 } else { 30 };
+                let b = if (x + y) % 2 == 0 { 190 } else { 40 };
+                rgba_img.extend_from_slice(&[r, g, b, 255]);
+            }
+        }
+
+        let mut state = UiState {
+            fullscreen: true,
+            monochrome: true,
+            active_path: Some(PathBuf::from("color.png")),
+            image_dimensions: Some((img_w, img_h)),
+            zoom_mode: ZoomMode::ActualSize,
+            ..Default::default()
+        };
+
+        let (rendered, vp_rect) = render_offscreen_frame(
+            width,
+            height,
+            &mut state,
+            Some((img_w, img_h, &rgba_img)),
+            ViewportTransform {
+                zoom: 1.0,
+                pan_offset: [0.0, 0.0],
+                smooth: true,
+                monochrome: true,
+            },
+        );
+
+        let cx = vp_rect.x + vp_rect.width / 2;
+        let cy = vp_rect.y + vp_rect.height / 2;
+        let mut lumas = Vec::new();
+        for dy in [-20i32, 20] {
+            for dx in [-20i32, 20] {
+                let px = ((cx as i32 + dx) as usize * 4)
+                    + ((cy as i32 + dy) as usize * width as usize * 4);
+                let (r, g, b) = (rendered[px], rendered[px + 1], rendered[px + 2]);
+                assert!(
+                    r.abs_diff(g) <= 1 && g.abs_diff(b) <= 1,
+                    "expected monochrome pixel at ({dx},{dy}), got rgb({r},{g},{b})"
+                );
+                lumas.push(r);
+            }
+        }
+        // Top-left quadrant has brightest R+G (230, 210); bottom-right has darkest (20, 30).
+        assert!(
+            lumas[0] > lumas[3] + 50,
+            "expected distinct quadrant luminances, got {lumas:?}"
+        );
     }
 }

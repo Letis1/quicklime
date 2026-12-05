@@ -119,6 +119,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     let backdrop = vec3<f32>(0.0080, 0.0086, 0.0103);
     let has_image = (uniforms.flags & 1u) != 0u;
     let smooth_enabled = (uniforms.flags & 2u) != 0u;
+    let monochrome = (uniforms.flags & 4u) != 0u;
 
     if !has_image {
         return vec4<f32>(backdrop, 1.0);
@@ -155,6 +156,11 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         sample = sample_catmull_rom(img_uv);
     } else {
         sample = sample_bilinear_premul(img_uv);
+    }
+
+    if monochrome {
+        let luma = dot(sample.rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
+        sample = vec4<f32>(vec3<f32>(luma), sample.a);
     }
 
     let bg = checkerboard(pixel_pos);
