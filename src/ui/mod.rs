@@ -2,7 +2,7 @@ pub mod icons;
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 use egui::{
@@ -457,8 +457,29 @@ pub struct UiFrameOutput {
     pub canvas_drag_delta: Vec2,
 }
 
-/// Configures Quicklime's dark, low-glare desktop theme on `ctx`.
+/// Preloaded secondary system fonts (`seguisym`, `consola`, CJK) fetched off the startup path.
+pub struct LoadedFallbackFonts {
+    symbols: Option<Vec<u8>>,
+    monospace: Option<Vec<u8>>,
+    cjk: Option<Vec<u8>>,
+}
+
+static PRIMARY_FONT_DATA: OnceLock<Option<Arc<FontData>>> = OnceLock::new();
+
+/// Configures Quicklime's dark, low-glare desktop theme and all fonts synchronously.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn apply_theme(ctx: &egui::Context) {
+    apply_visual_theme(ctx);
+    configure_fonts(ctx);
+}
+
+/// Applies the visual theme and only the primary UI font so startup skips ~17 MB of fallback I/O.
+pub fn apply_theme_fast(ctx: &egui::Context) {
+    apply_visual_theme(ctx);
+    configure_primary_fonts(ctx);
+}
+
+fn apply_visual_theme(ctx: &egui::Context) {
     let mut visuals = egui::Visuals::dark();
     visuals.panel_fill = CHROME_BG;
     visuals.window_fill = POPUP_BG;
@@ -528,20 +549,30 @@ pub fn apply_theme(ctx: &egui::Context) {
             FontId::new(12.0, FontFamily::Monospace),
         );
     });
-    configure_fonts(ctx);
 }
 
-/// Loads native operating-system UI, symbol, monospace, and CJK fallback fonts into `ctx`.
-pub fn configure_fonts(ctx: &egui::Context) {
+/// Reads fallback symbol, monospace, and CJK fonts from disk (safe to run off the UI thread).
+pub fn load_fallback_fonts() -> LoadedFallbackFonts {
+    let (_, sym_candidates, mono_candidates, cjk_candidates) = system_font_candidates();
+    LoadedFallbackFonts {
+        symbols: read_first_font(&sym_candidates),
+        monospace: read_first_font(&mono_candidates),
+        cjk: read_first_font(&cjk_candidates),
+    }
+}
+
+/// Installs preloaded fallback fonts alongside the cached primary UI font on `ctx`.
+pub fn install_fallback_fonts(ctx: &egui::Context, loaded: LoadedFallbackFonts) {
     let mut fonts = FontDefinitions::empty();
 
-    let (prop_candidates, sym_candidates, mono_candidates, cjk_candidates) =
-        system_font_candidates();
-
-    let prop_key = load_first_font(&mut fonts, "ui_proportional", &prop_candidates);
-    let sym_key = load_first_font(&mut fonts, "ui_symbols", &sym_candidates);
-    let mono_key = load_first_font(&mut fonts, "ui_monospace", &mono_candidates);
-    let cjk_key = load_first_font(&mut fonts, "ui_cjk", &cjk_candidates);
+    let prop_data = cached_primary_font();
+    let prop_key = prop_data.map(|data| {
+        fonts.font_data.insert("ui_proportional".to_owned(), data);
+        "ui_proportional".to_owned()
+    });
+    let sym_key = insert_font_bytes(&mut fonts, "ui_symbols", loaded.symbols);
+    let mono_key = insert_font_bytes(&mut fonts, "ui_monospace", loaded.monospace);
+    let cjk_key = insert_font_bytes(&mut fonts, "ui_cjk", loaded.cjk);
 
     let prop_list = fonts.families.entry(FontFamily::Proportional).or_default();
     if let Some(key) = &prop_key {
@@ -577,17 +608,60 @@ pub fn configure_fonts(ctx: &egui::Context) {
     ctx.set_fonts(fonts);
 }
 
-fn load_first_font(
+fn configure_primary_fonts(ctx: &egui::Context) {
+    let mut fonts = FontDefinitions::empty();
+    let Some(prop_data) = cached_primary_font() else {
+        eprintln!("warning: no primary UI font found");
+        return;
+    };
+    fonts
+        .font_data
+        .insert("ui_proportional".to_owned(), prop_data);
+    fonts
+        .families
+        .entry(FontFamily::Proportional)
+        .or_default()
+        .push("ui_proportional".to_owned());
+    fonts
+        .families
+        .entry(FontFamily::Monospace)
+        .or_default()
+        .push("ui_proportional".to_owned());
+    ctx.set_fonts(fonts);
+}
+
+/// Loads native operating-system UI, symbol, monospace, and CJK fallback fonts into `ctx`.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn configure_fonts(ctx: &egui::Context) {
+    let loaded = load_fallback_fonts();
+    install_fallback_fonts(ctx, loaded);
+}
+
+fn cached_primary_font() -> Option<Arc<FontData>> {
+    PRIMARY_FONT_DATA
+        .get_or_init(|| {
+            let (prop_candidates, _, _, _) = system_font_candidates();
+            read_first_font(&prop_candidates).map(|bytes| Arc::new(FontData::from_owned(bytes)))
+        })
+        .clone()
+}
+
+fn insert_font_bytes(
     fonts: &mut FontDefinitions,
     key: &str,
-    candidates: &[PathBuf],
+    bytes: Option<Vec<u8>>,
 ) -> Option<String> {
+    let data = bytes?;
+    fonts
+        .font_data
+        .insert(key.to_owned(), Arc::new(FontData::from_owned(data)));
+    Some(key.to_owned())
+}
+
+fn read_first_font(candidates: &[PathBuf]) -> Option<Vec<u8>> {
     for path in candidates {
         if let Ok(bytes) = std::fs::read(path) {
-            fonts
-                .font_data
-                .insert(key.to_owned(), Arc::new(FontData::from_owned(bytes)));
-            return Some(key.to_owned());
+            return Some(bytes);
         }
     }
     None

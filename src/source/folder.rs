@@ -518,7 +518,7 @@ fn classify_fs_read_error(path: &Path, err: &std::io::Error) -> SourceError {
     }
 }
 
-fn read_bytes_with_limit(path: &Path, max_bytes: u64) -> Result<Vec<u8>, SourceError> {
+pub(crate) fn read_bytes_with_limit(path: &Path, max_bytes: u64) -> Result<Vec<u8>, SourceError> {
     let mut delays_ms = [40u64, 80, 160].into_iter();
 
     loop {

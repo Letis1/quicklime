@@ -1,7 +1,7 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use winit::application::ApplicationHandler;
@@ -32,6 +32,7 @@ use crate::source::archive::{self, ArchiveOpenError};
 use crate::source::{
     EntryId, EntryRevision, FolderSortOrder, FolderSource, ImageSource, MemorySource,
     SUPPORTED_ARCHIVE_EXTENSIONS, SUPPORTED_IMAGE_EXTENSIONS, SourceError, is_archive_path,
+    normalized_path_id,
 };
 use crate::ui::{
     self, DeleteConfirmState, PasswordPromptState, PermanentDeleteReason, RenameState, UiAction,
@@ -47,6 +48,8 @@ const ZOOM_STEP_FACTOR: f32 = 1.18;
 pub enum AppEvent {
     DecodeReady,
     AnimFrameReady,
+    FontsLoaded,
+    StartupFastDecodeReady,
     SourceOpened,
     OpenFileDialog,
     StartDragOut,
@@ -87,6 +90,13 @@ enum FileOpResultKind {
         new_name: String,
         result: Result<PathBuf, String>,
     },
+}
+
+struct StartupFastDecode {
+    generation: u64,
+    path: PathBuf,
+    byte_size: u64,
+    result: Result<Arc<DecodedImage>, String>,
 }
 
 type FolderRescanResults = Arc<Mutex<Vec<(SourceId, Result<FolderSource, String>)>>>;
@@ -293,26 +303,7 @@ struct GpuState {
 impl GpuState {
     fn new(window: Arc<Window>) -> Result<Self, String> {
         let size = window.inner_size();
-        let instance = wgpu::Instance::default();
-        let surface = instance
-            .create_surface(window)
-            .map_err(|err| format!("failed to create wgpu surface: {err}"))?;
-
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::HighPerformance,
-            compatible_surface: Some(&surface),
-            force_fallback_adapter: false,
-            apply_limit_buckets: false,
-        }))
-        .or_else(|_| {
-            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-                power_preference: wgpu::PowerPreference::LowPower,
-                compatible_surface: Some(&surface),
-                force_fallback_adapter: true,
-                apply_limit_buckets: false,
-            }))
-        })
-        .map_err(|err| format!("failed to find a suitable GPU adapter: {err}"))?;
+        let (surface, adapter) = acquire_surface_and_adapter(window)?;
 
         let adapter_limits = adapter.limits();
         let limits = wgpu::Limits {
@@ -385,12 +376,15 @@ impl GpuState {
 
 /// Top-level `winit` application controller owning the window, GPU state, cache, and UI state.
 pub struct QuicklimeApp {
-    initial_path: Option<PathBuf>,
     proxy: EventLoopProxy<AppEvent>,
     window: Option<Arc<Window>>,
     gpu: Option<GpuState>,
     egui_ctx: egui::Context,
     egui_state: Option<egui_winit::State>,
+    pending_fallback_fonts: Arc<Mutex<Option<ui::LoadedFallbackFonts>>>,
+    startup_fast_decode: Arc<(Mutex<Option<StartupFastDecode>>, Condvar)>,
+    startup_fast_in_flight: Arc<AtomicBool>,
+    fast_opened_image: Option<(PathBuf, u64, Arc<DecodedImage>)>,
     ui_state: UiState,
     cache: ImageCache,
     source: Option<Arc<dyn ImageSource>>,
@@ -442,10 +436,25 @@ pub struct QuicklimeApp {
 }
 
 impl QuicklimeApp {
-    /// Creates the application state, optionally pre-loading `initial_path` once the window resumes.
+    /// Creates the application state, optionally pre-loading `initial_path` at `t = 0 ms`.
     pub fn new(initial_path: Option<PathBuf>, proxy: EventLoopProxy<AppEvent>) -> Self {
         let egui_ctx = egui::Context::default();
-        ui::apply_theme(&egui_ctx);
+        ui::apply_theme_fast(&egui_ctx);
+
+        let pending_fallback_fonts = Arc::new(Mutex::new(None));
+        {
+            let fonts_slot = Arc::clone(&pending_fallback_fonts);
+            let font_proxy = proxy.clone();
+            let _ = std::thread::Builder::new()
+                .name("quicklime-fonts".to_owned())
+                .spawn(move || {
+                    let loaded = ui::load_fallback_fonts();
+                    if let Ok(mut guard) = fonts_slot.lock() {
+                        *guard = Some(loaded);
+                    }
+                    let _ = font_proxy.send_event(AppEvent::FontsLoaded);
+                });
+        }
 
         let settings_path = settings::default_settings_path();
         let (loaded_settings, settings_load_error) = match settings_path.as_deref() {
@@ -470,13 +479,16 @@ impl QuicklimeApp {
             let _ = decode_proxy.send_event(AppEvent::DecodeReady);
         });
 
-        Self {
-            initial_path,
+        let mut app = Self {
             proxy,
             window: None,
             gpu: None,
             egui_ctx,
             egui_state: None,
+            pending_fallback_fonts,
+            startup_fast_decode: Arc::new((Mutex::new(None), Condvar::new())),
+            startup_fast_in_flight: Arc::new(AtomicBool::new(false)),
+            fast_opened_image: None,
             ui_state,
             cache,
             source: None,
@@ -525,7 +537,140 @@ impl QuicklimeApp {
             settings_dirty_at: None,
             settings_load_error,
             settings_save_warned: false,
+        };
+
+        if let Some(path) = initial_path {
+            app.start_startup_open(path);
         }
+
+        app
+    }
+
+    fn start_startup_open(&mut self, path: PathBuf) {
+        self.open_path(path.clone());
+        if is_archive_path(&path) && !path.is_dir() {
+            return;
+        }
+        let abs_path = absolutize_path(&path);
+        let Ok(meta) = std::fs::metadata(&abs_path) else {
+            return;
+        };
+        if !meta.is_file() {
+            return;
+        }
+
+        let byte_size = meta.len();
+        let file_name = abs_path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned());
+        self.ui_state.active_path = Some(abs_path.clone());
+        self.ui_state.display_name = file_name;
+        self.ui_state.file_size = Some(byte_size);
+
+        let generation = self.open_generation;
+        let ext = abs_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(str::to_ascii_lowercase);
+        let fast_slot = Arc::clone(&self.startup_fast_decode);
+        let in_flight = Arc::clone(&self.startup_fast_in_flight);
+        let proxy = self.proxy.clone();
+        in_flight.store(true, Ordering::Release);
+
+        let spawn_res = std::thread::Builder::new()
+            .name("quicklime-fast-open".to_owned())
+            .spawn(move || {
+                let result = (|| -> Result<Arc<DecodedImage>, String> {
+                    let bytes = crate::source::folder::read_bytes_with_limit(
+                        &abs_path,
+                        crate::source::folder::MAX_ENCODED_FILE_BYTES,
+                    )
+                    .map_err(|err| err.to_string())?;
+                    let decoded = crate::codec::decode_bytes(&bytes, ext.as_deref())?;
+                    Ok(Arc::new(decoded))
+                })();
+
+                if let Ok(mut guard) = fast_slot.0.lock() {
+                    *guard = Some(StartupFastDecode {
+                        generation,
+                        path: abs_path,
+                        byte_size,
+                        result,
+                    });
+                }
+                in_flight.store(false, Ordering::Release);
+                fast_slot.1.notify_all();
+                let _ = proxy.send_event(AppEvent::StartupFastDecodeReady);
+            });
+        if spawn_res.is_err() {
+            self.startup_fast_in_flight.store(false, Ordering::Release);
+        }
+    }
+
+    fn apply_pending_fallback_fonts(&mut self) -> bool {
+        let loaded = self
+            .pending_fallback_fonts
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.take());
+        let Some(fonts) = loaded else {
+            return false;
+        };
+        ui::install_fallback_fonts(&self.egui_ctx, fonts);
+        true
+    }
+
+    fn take_matching_fast_decode(&mut self) -> Option<StartupFastDecode> {
+        let mut guard = self.startup_fast_decode.0.lock().ok()?;
+        let ready = guard.take()?;
+        if ready.generation == self.open_generation {
+            Some(ready)
+        } else {
+            None
+        }
+    }
+
+    fn apply_startup_fast_decode_if_ready(&mut self) {
+        if self.active_image.is_some() {
+            let _ = self.take_matching_fast_decode();
+            return;
+        }
+        let Some(ready) = self.take_matching_fast_decode() else {
+            return;
+        };
+        if let Ok(decoded) = ready.result {
+            self.fast_opened_image = Some((ready.path, ready.byte_size, Arc::clone(&decoded)));
+            self.activate_decoded_image(decoded);
+            self.update_window_title();
+            self.request_redraw();
+        }
+    }
+
+    fn wait_and_apply_startup_fast_decode(&mut self, timeout: Duration) {
+        if self.active_image.is_some() {
+            return;
+        }
+        if self.startup_fast_in_flight.load(Ordering::Acquire) {
+            let deadline = Instant::now() + timeout;
+            if let Ok(mut guard) = self.startup_fast_decode.0.lock() {
+                while guard.is_none() && self.startup_fast_in_flight.load(Ordering::Acquire) {
+                    let rem = deadline.saturating_duration_since(Instant::now());
+                    if rem.is_zero() {
+                        break;
+                    }
+                    let (next_guard, wait_res) = self
+                        .startup_fast_decode
+                        .1
+                        .wait_timeout(guard, rem)
+                        .unwrap_or_else(|e| e.into_inner());
+                    guard = next_guard;
+                    if wait_res.timed_out() {
+                        break;
+                    }
+                }
+            }
+        }
+        self.apply_startup_fast_decode_if_ready();
     }
 
     fn request_redraw(&self) {
@@ -813,6 +958,17 @@ impl QuicklimeApp {
         self.ui_state.set_entries(source.entry_summaries());
         let warning = source.open_warning();
         let is_empty = source.is_empty();
+        if let Some((fast_path, fast_size, fast_img)) = self.fast_opened_image.take()
+            && !is_empty
+            && let Some(entry_path) = source.entry_path(start_index)
+            && normalized_path_id(&entry_path) == normalized_path_id(&fast_path)
+            && source
+                .entry_meta(start_index)
+                .is_some_and(|m| m.byte_size == Some(fast_size))
+            && let Some(key) = cache_key_for(source.as_ref(), self.source_id, start_index)
+        {
+            self.cache.insert(key, fast_img);
+        }
         self.source = Some(source);
 
         if is_empty {
@@ -940,10 +1096,37 @@ impl QuicklimeApp {
             return;
         }
         let index = index.min(source.len() - 1);
+        let cached_entry = cache_key_for(source.as_ref(), self.source_id, index)
+            .and_then(|key| self.cache.get(&key));
+        let already_active = cached_entry.as_ref().is_some_and(|cached| {
+            self.active_image
+                .as_ref()
+                .is_some_and(|cur| Arc::ptr_eq(cur, cached))
+        });
+
         self.active_index = index;
         self.active_entry_id = source.entry_id(index);
         self.pending_reload_notice_key = None;
         self.pending_write_retry_key = None;
+
+        if already_active {
+            if let Some(meta) = source.entry_meta(index) {
+                self.ui_state.active_path = source.entry_path(index);
+                self.ui_state.active_full_label = Some(meta.full_label);
+                self.ui_state.display_name = Some(meta.display_name);
+                self.ui_state.file_size = meta.byte_size;
+            }
+            self.ui_state.entry_index = index;
+            self.ui_state.entry_count = source.len();
+            self.ui_state.expand_ancestors_of(index);
+            self.ui_state.loading = false;
+            self.cache
+                .request_and_prefetch(&source, self.source_id, index);
+            self.update_window_title();
+            self.request_redraw();
+            return;
+        }
+
         self.clear_active_media();
         self.zoom_mode = self.base_zoom_mode;
         self.pan_offset = [0.0, 0.0];
@@ -3458,6 +3641,10 @@ impl ApplicationHandler<AppEvent> for QuicklimeApp {
         self.window = Some(window);
         self.gpu = Some(gpu);
         self.egui_state = Some(egui_state);
+
+        self.apply_pending_fallback_fonts();
+        self.handle_source_opened();
+        self.wait_and_apply_startup_fast_decode(Duration::from_millis(80));
         self.update_window_title();
 
         if let Some(msg) = &self.settings_load_error {
@@ -3467,17 +3654,11 @@ impl ApplicationHandler<AppEvent> for QuicklimeApp {
             );
         }
 
-        if let Some(path) = self.initial_path.take() {
-            self.open_path(path);
-        } else {
-            self.request_redraw();
-        }
-
         if let Some(hwnd) = startup_cloaked {
-            // Two passes let egui settle layout that depends on measurements from the previous frame.
-            self.render_frame();
             self.render_frame();
             platform::set_window_cloaked(hwnd, false);
+        } else {
+            self.request_redraw();
         }
     }
 
@@ -3485,6 +3666,12 @@ impl ApplicationHandler<AppEvent> for QuicklimeApp {
         match event {
             AppEvent::DecodeReady => self.handle_decode_ready(),
             AppEvent::AnimFrameReady => self.handle_anim_frame_ready(),
+            AppEvent::FontsLoaded => {
+                if self.apply_pending_fallback_fonts() {
+                    self.request_redraw();
+                }
+            }
+            AppEvent::StartupFastDecodeReady => self.apply_startup_fast_decode_if_ready(),
             AppEvent::SourceOpened => self.handle_source_opened(),
             AppEvent::OpenFileDialog => self.open_file_dialog(),
             AppEvent::StartDragOut => self.run_drag_out(),
@@ -3657,6 +3844,51 @@ impl ApplicationHandler<AppEvent> for QuicklimeApp {
             }
         }
     }
+}
+
+fn acquire_surface_and_adapter(
+    window: Arc<Window>,
+) -> Result<(wgpu::Surface<'static>, wgpu::Adapter), String> {
+    #[cfg(windows)]
+    {
+        // Try DX12 directly on Windows to avoid Vulkan loader/overlay enumeration latency on startup.
+        let mut dx12_desc = wgpu::InstanceDescriptor::new_without_display_handle();
+        dx12_desc.backends = wgpu::Backends::DX12;
+        let dx12 = wgpu::Instance::new(dx12_desc);
+        if let Ok(surface) = dx12.create_surface(Arc::clone(&window))
+            && let Ok(adapter) =
+                pollster::block_on(dx12.request_adapter(&wgpu::RequestAdapterOptions {
+                    power_preference: wgpu::PowerPreference::HighPerformance,
+                    compatible_surface: Some(&surface),
+                    force_fallback_adapter: false,
+                    apply_limit_buckets: false,
+                }))
+        {
+            return Ok((surface, adapter));
+        }
+    }
+
+    let instance = wgpu::Instance::default();
+    let surface = instance
+        .create_surface(window)
+        .map_err(|err| format!("failed to create wgpu surface: {err}"))?;
+    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+        power_preference: wgpu::PowerPreference::HighPerformance,
+        compatible_surface: Some(&surface),
+        force_fallback_adapter: false,
+        apply_limit_buckets: false,
+    }))
+    .or_else(|_| {
+        pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::LowPower,
+            compatible_surface: Some(&surface),
+            force_fallback_adapter: true,
+            apply_limit_buckets: false,
+        }))
+    })
+    .map_err(|err| format!("failed to find a suitable GPU adapter: {err}"))?;
+
+    Ok((surface, adapter))
 }
 
 fn window_hwnd(window: &Window) -> Option<isize> {
