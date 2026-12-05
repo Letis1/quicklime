@@ -152,6 +152,10 @@ fn decode_bytes_with_budgets_inner(
         return decode_jxl(bytes, budgets);
     }
 
+    if is_avif_magic(bytes) {
+        return decode_with_wic_fallback(bytes, ext, budgets, || decode_avif(bytes, budgets));
+    }
+
     if is_svg_content(bytes) {
         return decode_svg(bytes, budgets.max_single_frame);
     }
@@ -199,6 +203,7 @@ fn try_extension_specialty(
 ) -> Option<Result<DecodedImage, String>> {
     match ext {
         Some("jxl") => Some(decode_jxl(bytes, budgets)),
+        Some("avif") => Some(decode_avif(bytes, budgets)),
         Some("svg" | "svgz") => Some(decode_svg(bytes, budgets.max_single_frame)),
         Some("pcx") => Some(decode_pcx(bytes, budgets.max_single_frame)),
         Some("tif" | "tiff") => Some(decode_tiff(bytes, budgets)),
@@ -255,6 +260,180 @@ fn decode_generic_and_wic(
 fn is_jxl_magic(bytes: &[u8]) -> bool {
     bytes.starts_with(&[0xFF, 0x0A])
         || (bytes.len() >= 12 && &bytes[0..12] == b"\x00\x00\x00\x0cJXL \x0d\x0a\x87\x0a")
+}
+
+fn is_avif_magic(bytes: &[u8]) -> bool {
+    if bytes.len() < 12 || &bytes[4..8] != b"ftyp" {
+        return false;
+    }
+    let box_size = u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]) as usize;
+    if box_size < 12 {
+        return false;
+    }
+    let major = &bytes[8..12];
+    if major == b"avif" || major == b"avis" {
+        return true;
+    }
+    let end = box_size.min(bytes.len()).min(64);
+    if end <= 16 {
+        return false;
+    }
+    bytes[16..end]
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .any(|brand| brand == b"avif" || brand == b"avis")
+}
+
+fn avif_pixel_buffer_to_rgba8(pixels: &zenavif::PixelBuffer) -> Result<Vec<u8>, String> {
+    use zenpixels::{ChannelLayout, ChannelType};
+
+    let desc = pixels.descriptor();
+    let raw = pixels.copy_to_contiguous_bytes();
+    let px_count = (pixels.width() as usize)
+        .checked_mul(pixels.height() as usize)
+        .ok_or_else(|| "AVIF dimensions overflow pixel count".to_owned())?;
+
+    match (desc.channel_type(), desc.layout()) {
+        (ChannelType::U8, ChannelLayout::Rgba) => {
+            if raw.len() != px_count * 4 {
+                return Err("AVIF RGBA8 buffer length mismatch".to_owned());
+            }
+            Ok(raw)
+        }
+        (ChannelType::U8, ChannelLayout::Bgra) => {
+            if raw.len() != px_count * 4 {
+                return Err("AVIF BGRA8 buffer length mismatch".to_owned());
+            }
+            let mut out = raw;
+            for px in out.as_chunks_mut::<4>().0 {
+                px.swap(0, 2);
+            }
+            Ok(out)
+        }
+        (ChannelType::U8, ChannelLayout::Rgb) => {
+            if raw.len() != px_count * 3 {
+                return Err("AVIF RGB8 buffer length mismatch".to_owned());
+            }
+            let mut out = Vec::with_capacity(px_count * 4);
+            for px in raw.as_chunks::<3>().0 {
+                out.extend_from_slice(&[px[0], px[1], px[2], 255]);
+            }
+            Ok(out)
+        }
+        (ChannelType::U8, ChannelLayout::GrayAlpha) => {
+            if raw.len() != px_count * 2 {
+                return Err("AVIF GrayAlpha8 buffer length mismatch".to_owned());
+            }
+            let mut out = Vec::with_capacity(px_count * 4);
+            for px in raw.as_chunks::<2>().0 {
+                out.extend_from_slice(&[px[0], px[0], px[0], px[1]]);
+            }
+            Ok(out)
+        }
+        (ChannelType::U8, ChannelLayout::Gray) => {
+            if raw.len() != px_count {
+                return Err("AVIF Gray8 buffer length mismatch".to_owned());
+            }
+            let mut out = Vec::with_capacity(px_count * 4);
+            for &y in &raw {
+                out.extend_from_slice(&[y, y, y, 255]);
+            }
+            Ok(out)
+        }
+        (ChannelType::U16, ChannelLayout::Rgba) => {
+            if raw.len() != px_count * 8 {
+                return Err("AVIF RGBA16 buffer length mismatch".to_owned());
+            }
+            let mut out = Vec::with_capacity(px_count * 4);
+            for chunk in raw.as_chunks::<2>().0 {
+                let v = u16::from_ne_bytes([chunk[0], chunk[1]]);
+                out.push((v >> 8) as u8);
+            }
+            Ok(out)
+        }
+        (ChannelType::U16, ChannelLayout::Rgb) => {
+            if raw.len() != px_count * 6 {
+                return Err("AVIF RGB16 buffer length mismatch".to_owned());
+            }
+            let mut out = Vec::with_capacity(px_count * 4);
+            for px in raw.as_chunks::<6>().0 {
+                let r = (u16::from_ne_bytes([px[0], px[1]]) >> 8) as u8;
+                let g = (u16::from_ne_bytes([px[2], px[3]]) >> 8) as u8;
+                let b = (u16::from_ne_bytes([px[4], px[5]]) >> 8) as u8;
+                out.extend_from_slice(&[r, g, b, 255]);
+            }
+            Ok(out)
+        }
+        (ty, layout) => Err(format!(
+            "Unsupported decoded AVIF pixel format: {layout:?} {ty:?}"
+        )),
+    }
+}
+
+fn decode_avif(bytes: &[u8], budgets: DecodeBudgets) -> Result<DecodedImage, String> {
+    let max_pixels = (budgets.max_single_frame / 4).min(u32::MAX as usize) as u32;
+    let config = zenavif::DecoderConfig::new()
+        .prefer_8bit(true)
+        .frame_size_limit(max_pixels.max(1));
+    let mut decoder = zenavif::ManagedAvifDecoder::new(bytes, &config)
+        .map_err(|err| format!("AVIF decode failed: {err}"))?;
+    let (pixels, info) = decoder
+        .decode_full(&zenavif::Unstoppable)
+        .map_err(|err| format!("AVIF decode failed: {err}"))?;
+
+    let w = pixels.width();
+    let h = pixels.height();
+    check_frame_byte_limit(w, h, budgets.max_single_frame)?;
+
+    let mut rgba = avif_pixel_buffer_to_rgba8(&pixels)?;
+    if info.premultiplied_alpha && info.has_alpha {
+        for px in rgba.as_chunks_mut::<4>().0 {
+            let a = u16::from(px[3]);
+            if a == 0 {
+                px[0] = 0;
+                px[1] = 0;
+                px[2] = 0;
+            } else if a < 255 {
+                let half = a / 2;
+                px[0] = ((u16::from(px[0]) * 255 + half) / a).min(255) as u8;
+                px[1] = ((u16::from(px[1]) * 255 + half) / a).min(255) as u8;
+                px[2] = ((u16::from(px[2]) * 255 + half) / a).min(255) as u8;
+            }
+        }
+    }
+
+    let mut frame = DecodedFrame {
+        width: w,
+        height: h,
+        rgba,
+        delay: Duration::ZERO,
+    };
+    if let Some(rot) = info.rotation {
+        frame = match rot.angle {
+            90 => crate::ops::rotate_90_ccw(&frame),
+            180 => crate::ops::rotate_180(&frame),
+            270 => crate::ops::rotate_90_cw(&frame),
+            _ => frame,
+        };
+    }
+    if let Some(mir) = info.mirror {
+        frame = match mir.axis {
+            0 => crate::ops::flip_vertical(&frame),
+            1 => crate::ops::flip_horizontal(&frame),
+            _ => frame,
+        };
+    }
+
+    Ok(DecodedImage {
+        frames: vec![frame],
+        format_name: "AVIF",
+        loop_count: LoopCount::Finite(1),
+        is_multi_page: false,
+        truncated_frames: false,
+        stream: None,
+        metadata: ImageMetadata::default(),
+    })
 }
 
 fn is_tiff_magic(bytes: &[u8]) -> bool {
@@ -1335,7 +1514,7 @@ mod tests {
     use std::time::Duration;
 
     use super::{
-        LoopCount, apply_exif_orientation, decode_bytes, decode_bytes_with_limit,
+        DecodeBudgets, LoopCount, apply_exif_orientation, decode_bytes, decode_bytes_with_limit,
         jxl_channels_to_rgba8, parse_gif_loop_count,
     };
 
@@ -1685,5 +1864,60 @@ mod tests {
             assert_eq!(decoded.format_name, "JPEG");
             assert_eq!(decoded.dimensions(), (2, 2));
         }
+    }
+
+    #[test]
+    fn avif_magic_and_pure_rust_decode_distinguish_avif_from_heic_and_apply_transforms() {
+        let mut heic_ftyp = vec![0, 0, 0, 24];
+        heic_ftyp.extend_from_slice(b"ftypheic");
+        heic_ftyp.extend_from_slice(&[0, 0, 0, 0]);
+        heic_ftyp.extend_from_slice(b"mif1heic");
+        assert!(!super::is_avif_magic(&heic_ftyp));
+
+        let mut avif_ftyp = vec![0, 0, 0, 24];
+        avif_ftyp.extend_from_slice(b"ftypmif1");
+        avif_ftyp.extend_from_slice(&[0, 0, 0, 0]);
+        avif_ftyp.extend_from_slice(b"avifmif1");
+        assert!(super::is_avif_magic(&avif_ftyp));
+
+        let w = 8u32;
+        let h = 6u32;
+        let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+        for y in 0..h {
+            for x in 0..w {
+                let a = if x < 4 { 140 } else { 255 };
+                rgba.extend_from_slice(&[((x * 30) % 255) as u8, ((y * 40) % 255) as u8, 180, a]);
+            }
+        }
+        let buf =
+            zenavif::PixelBuffer::from_vec(rgba, w, h, zenpixels::PixelDescriptor::RGBA8_SRGB)
+                .expect("build RGBA8 PixelBuffer");
+        let cfg = zenavif::EncoderConfig::new()
+            .quality(90.0)
+            .speed(8)
+            .rotation(1);
+        let encoded = zenavif::encode_with(
+            &buf,
+            &cfg,
+            almost_enough::StopToken::new(zenavif::Unstoppable),
+        )
+        .expect("encode rotated AVIF");
+
+        assert!(super::is_avif_magic(&encoded.avif_file));
+        let decoded = super::decode_avif(
+            &encoded.avif_file,
+            DecodeBudgets {
+                max_single_frame: 1024 * 1024,
+                max_anim_eager: 1024 * 1024,
+            },
+        )
+        .expect("pure-Rust decode_avif");
+        assert_eq!(decoded.format_name, "AVIF");
+        // 90-degree CCW container rotation swaps 8x6 to 6x8.
+        assert_eq!(decoded.dimensions(), (h, w));
+        assert!(
+            decoded.frames[0].rgba[3] < 255
+                || decoded.frames[0].rgba[4 * (h as usize - 1) * (h as usize) + 3] < 255
+        );
     }
 }

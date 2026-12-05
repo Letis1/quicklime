@@ -18,6 +18,9 @@ pub enum SaveFormat {
     Png,
     Jpeg,
     WebP,
+    Avif,
+    Jxl,
+    Gif,
     Bmp,
     Tiff,
     Tga,
@@ -26,10 +29,13 @@ pub enum SaveFormat {
 
 impl SaveFormat {
     #[cfg_attr(not(test), allow(dead_code))]
-    pub const ALL: [Self; 7] = [
+    pub const ALL: [Self; 10] = [
         Self::Png,
         Self::Jpeg,
         Self::WebP,
+        Self::Avif,
+        Self::Jxl,
+        Self::Gif,
         Self::Bmp,
         Self::Tiff,
         Self::Tga,
@@ -49,6 +55,9 @@ impl SaveFormat {
             "png" => Some(Self::Png),
             "jpg" | "jpeg" | "jpe" | "jfif" => Some(Self::Jpeg),
             "webp" => Some(Self::WebP),
+            "avif" => Some(Self::Avif),
+            "jxl" => Some(Self::Jxl),
+            "gif" => Some(Self::Gif),
             "bmp" | "dib" => Some(Self::Bmp),
             "tif" | "tiff" => Some(Self::Tiff),
             "tga" => Some(Self::Tga),
@@ -63,6 +72,9 @@ impl SaveFormat {
             Self::Png => "png",
             Self::Jpeg => "jpg",
             Self::WebP => "webp",
+            Self::Avif => "avif",
+            Self::Jxl => "jxl",
+            Self::Gif => "gif",
             Self::Bmp => "bmp",
             Self::Tiff => "tiff",
             Self::Tga => "tga",
@@ -76,6 +88,9 @@ impl SaveFormat {
             Self::Png => "PNG",
             Self::Jpeg => "JPEG",
             Self::WebP => "WebP",
+            Self::Avif => "AVIF",
+            Self::Jxl => "JPEG XL",
+            Self::Gif => "GIF",
             Self::Bmp => "BMP",
             Self::Tiff => "TIFF",
             Self::Tga => "TGA",
@@ -142,6 +157,56 @@ pub fn encode_rgba_to_format(
                 .write_image(rgba, width, height, ColorType::Rgba8.into())
                 .map_err(|err| format!("failed to encode WebP: {err}"))?;
         }
+        SaveFormat::Avif => {
+            let all_opaque = rgba.as_chunks::<4>().0.iter().all(|px| px[3] == 255);
+            let buf = if all_opaque {
+                let mut rgb = Vec::with_capacity((width as usize) * (height as usize) * 3);
+                for px in rgba.as_chunks::<4>().0 {
+                    rgb.extend_from_slice(&px[..3]);
+                }
+                zenavif::PixelBuffer::from_vec(
+                    rgb,
+                    width,
+                    height,
+                    zenpixels::PixelDescriptor::RGB8_SRGB,
+                )
+            } else {
+                zenavif::PixelBuffer::from_vec(
+                    rgba.to_vec(),
+                    width,
+                    height,
+                    zenpixels::PixelDescriptor::RGBA8_SRGB,
+                )
+            }
+            .map_err(|err| format!("failed to prepare AVIF pixel buffer: {err}"))?;
+            let q = (f32::from(jpeg_quality.clamp(1, 100)) * 0.9).clamp(1.0, 100.0);
+            let cfg = zenavif::EncoderConfig::new().quality(q).speed(6);
+            let encoded = zenavif::encode_with(
+                &buf,
+                &cfg,
+                almost_enough::StopToken::new(zenavif::Unstoppable),
+            )
+            .map_err(|err| format!("failed to encode AVIF: {err}"))?;
+            out = encoded.avif_file;
+        }
+        SaveFormat::Jxl => {
+            out = jxl_encoder::LosslessConfig::new()
+                .encode(rgba, width, height, jxl_encoder::PixelLayout::Rgba8)
+                .map_err(|err| format!("failed to encode JPEG XL: {err}"))?;
+        }
+        SaveFormat::Gif => {
+            let w16 = u16::try_from(width)
+                .map_err(|_| format!("GIF width {width} exceeds 65535 limit"))?;
+            let h16 = u16::try_from(height)
+                .map_err(|_| format!("GIF height {height} exceeds 65535 limit"))?;
+            let mut pixels = rgba.to_vec();
+            let frame = gif::Frame::from_rgba_speed(w16, h16, &mut pixels, 10);
+            let mut encoder = gif::Encoder::new(&mut out, w16, h16, &[])
+                .map_err(|err| format!("failed to initialize GIF encoder: {err}"))?;
+            encoder
+                .write_frame(&frame)
+                .map_err(|err| format!("failed to encode GIF frame: {err}"))?;
+        }
         SaveFormat::Bmp | SaveFormat::Tiff | SaveFormat::Tga | SaveFormat::Qoi => {
             let img = RgbaImage::from_raw(width, height, rgba.to_vec())
                 .ok_or_else(|| "failed to wrap RGBA image buffer".to_owned())?;
@@ -150,7 +215,12 @@ pub fn encode_rgba_to_format(
                 SaveFormat::Tiff => ImageFormat::Tiff,
                 SaveFormat::Tga => ImageFormat::Tga,
                 SaveFormat::Qoi => ImageFormat::Qoi,
-                SaveFormat::Png | SaveFormat::Jpeg | SaveFormat::WebP => unreachable!(),
+                SaveFormat::Png
+                | SaveFormat::Jpeg
+                | SaveFormat::WebP
+                | SaveFormat::Avif
+                | SaveFormat::Jxl
+                | SaveFormat::Gif => unreachable!(),
             };
             img.write_to(&mut Cursor::new(&mut out), img_fmt)
                 .map_err(|err| format!("failed to encode {}: {err}", format.display_name()))?;
@@ -265,7 +335,11 @@ mod tests {
 
             if matches!(
                 fmt,
-                SaveFormat::Png | SaveFormat::WebP | SaveFormat::Tiff | SaveFormat::Qoi
+                SaveFormat::Png
+                    | SaveFormat::WebP
+                    | SaveFormat::Jxl
+                    | SaveFormat::Tiff
+                    | SaveFormat::Qoi
             ) {
                 assert_eq!(
                     decoded.frames[0].rgba, rgba,
@@ -279,12 +353,15 @@ mod tests {
     fn save_format_lookup_handles_aliases() {
         assert_eq!(SaveFormat::from_extension(".JPG"), Some(SaveFormat::Jpeg));
         assert_eq!(SaveFormat::from_extension("tif"), Some(SaveFormat::Tiff));
+        assert_eq!(SaveFormat::from_extension("avif"), Some(SaveFormat::Avif));
+        assert_eq!(SaveFormat::from_extension("jxl"), Some(SaveFormat::Jxl));
+        assert_eq!(SaveFormat::from_extension("gif"), Some(SaveFormat::Gif));
         assert_eq!(
             SaveFormat::from_path(PathBuf::from("photo.webp").as_path()),
             Some(SaveFormat::WebP)
         );
         assert_eq!(
-            SaveFormat::from_path(PathBuf::from("anim.gif").as_path()),
+            SaveFormat::from_path(PathBuf::from("layered.psd").as_path()),
             None
         );
     }

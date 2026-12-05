@@ -2460,6 +2460,9 @@ impl QuicklimeApp {
             .add_filter("PNG Image (*.png)", &["png"])
             .add_filter("JPEG Image (*.jpg;*.jpeg)", &["jpg", "jpeg"])
             .add_filter("WebP Image (*.webp)", &["webp"])
+            .add_filter("AVIF Image (*.avif)", &["avif"])
+            .add_filter("JPEG XL Image (*.jxl)", &["jxl"])
+            .add_filter("GIF Image (*.gif)", &["gif"])
             .add_filter("TIFF Image (*.tif;*.tiff)", &["tif", "tiff"])
             .add_filter("BMP Image (*.bmp)", &["bmp"])
             .add_filter("TGA Image (*.tga)", &["tga"])
@@ -2500,7 +2503,7 @@ impl QuicklimeApp {
             let Some(static_fmt) = SaveFormat::from_path(&target_path) else {
                 self.ui_state.show_toast(
                     format!(
-                        "Unsupported save format (use {} or PNG/JPEG/WebP/TIFF/BMP/TGA/QOI)",
+                        "Unsupported save format (use {} or PNG/JPEG/WebP/AVIF/JXL/GIF/TIFF/BMP/TGA/QOI)",
                         anim_fmt.display_name()
                     ),
                     Duration::from_secs(4),
@@ -2564,6 +2567,9 @@ impl QuicklimeApp {
             .add_filter("PNG Image (*.png)", &["png"])
             .add_filter("JPEG Image (*.jpg;*.jpeg)", &["jpg", "jpeg"])
             .add_filter("WebP Image (*.webp)", &["webp"])
+            .add_filter("AVIF Image (*.avif)", &["avif"])
+            .add_filter("JPEG XL Image (*.jxl)", &["jxl"])
+            .add_filter("GIF Image (*.gif)", &["gif"])
             .add_filter("TIFF Image (*.tif;*.tiff)", &["tif", "tiff"])
             .add_filter("BMP Image (*.bmp)", &["bmp"])
             .add_filter("TGA Image (*.tga)", &["tga"])
@@ -2582,7 +2588,7 @@ impl QuicklimeApp {
         }
         let Some(format) = SaveFormat::from_path(&target_path) else {
             self.ui_state.show_toast(
-                "Unsupported save format (use PNG, JPEG, WebP, TIFF, BMP, TGA, or QOI)",
+                "Unsupported save format (use PNG, JPEG, WebP, AVIF, JXL, GIF, TIFF, BMP, TGA, or QOI)",
                 Duration::from_secs(4),
             );
             self.request_redraw();

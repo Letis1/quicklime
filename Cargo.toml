@@ -3,6 +3,7 @@ name = "quicklime"
 edition = "2024"
 
 [dependencies]
+almost-enough = "0.4"
 bytemuck = { version = "1", features = ["derive"] }
 chardetng = "1"
 egui = "0.38"
@@ -26,6 +27,7 @@ image = { version = "0.25", default-features = false, features = [
     "tiff",
     "webp",
 ] }
+jxl-encoder = "0.3"
 jxl-oxide = "0.12"
 kamadak-exif = "0.6"
 pcx = "0.2"
@@ -39,6 +41,8 @@ toml_edit = "0.25"
 unrar = "0.5"
 wgpu = "30"
 winit = "0.30"
+zenavif = { version = "0.1", features = ["encode"] }
+zenpixels = "0.2"
 zenwebp = "0.4"
 zip = { version = "9", default-features = false, features = ["aes-crypto", "deflate", "bzip2", "zstd"] }
 
