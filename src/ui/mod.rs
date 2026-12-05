@@ -11,7 +11,7 @@ use egui::{
 
 use self::icons::{Icon, drag_icon_button, draw_icon, icon_button};
 use crate::render::ZoomMode;
-use crate::source::{EntryId, EntrySummary};
+use crate::source::{EntryId, EntryRevision, EntrySummary};
 
 /// High-level actions emitted by the UI chrome and handled by the application controller.
 #[derive(Debug, Clone)]
@@ -64,6 +64,7 @@ pub enum PermanentDeleteReason {
 #[derive(Debug, Clone)]
 pub struct DeleteConfirmState {
     pub entry_id: EntryId,
+    pub expected_revision: EntryRevision,
     pub path: PathBuf,
     pub display_name: String,
     pub file_size: Option<u64>,

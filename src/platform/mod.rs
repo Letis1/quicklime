@@ -363,13 +363,9 @@ pub fn dib_to_rgba(dib: &[u8]) -> Result<(u32, u32, Vec<u8>), String> {
         )
     };
 
-    let palette_bytes = if header_size == 40 {
-        (clr_used as usize)
-            .checked_mul(4)
-            .ok_or_else(|| "DIB palette size overflow".to_string())?
-    } else {
-        0
-    };
+    let palette_bytes = (clr_used as usize)
+        .checked_mul(4)
+        .ok_or_else(|| "DIB palette size overflow".to_string())?;
     let pixel_offset = header_size
         .checked_add(mask_bytes_after_header)
         .and_then(|v| v.checked_add(palette_bytes))
@@ -612,6 +608,29 @@ mod tests {
         let (w, h, rgba) = dib_to_rgba(&dib).expect("decode DIBV5 with explicit alpha mask");
         assert_eq!((w, h), (1, 1));
         assert_eq!(rgba, vec![255, 0, 0, 0]);
+    }
+
+    #[test]
+    fn dibv5_color_table_offsets_pixel_data() {
+        let mut dib = vec![0u8; 124];
+        dib[0..4].copy_from_slice(&124u32.to_le_bytes());
+        dib[4..8].copy_from_slice(&1i32.to_le_bytes());
+        dib[8..12].copy_from_slice(&1i32.to_le_bytes());
+        dib[12..14].copy_from_slice(&1u16.to_le_bytes());
+        dib[14..16].copy_from_slice(&32u16.to_le_bytes());
+        dib[16..20].copy_from_slice(&3u32.to_le_bytes()); // BI_BITFIELDS
+        dib[20..24].copy_from_slice(&4u32.to_le_bytes());
+        dib[32..36].copy_from_slice(&1u32.to_le_bytes()); // biClrUsed = 1 (4-byte palette)
+        dib[40..44].copy_from_slice(&0x00FF_0000u32.to_le_bytes());
+        dib[44..48].copy_from_slice(&0x0000_FF00u32.to_le_bytes());
+        dib[48..52].copy_from_slice(&0x0000_00FFu32.to_le_bytes());
+        dib[52..56].copy_from_slice(&0xFF00_0000u32.to_le_bytes());
+        // Dummy 4-byte palette entry followed by BGRA pixel [B=10, G=20, R=30, A=255]
+        dib.extend_from_slice(&[0, 0, 0, 0, 10, 20, 30, 255]);
+
+        let (w, h, rgba) = dib_to_rgba(&dib).expect("decode DIBV5 with color table");
+        assert_eq!((w, h), (1, 1));
+        assert_eq!(rgba, vec![30, 20, 10, 255]);
     }
 
     #[test]

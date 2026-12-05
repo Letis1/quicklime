@@ -333,6 +333,7 @@ fn strip_verbatim_prefix(path: &Path) -> PathBuf {
     let wide: Vec<u16> = path.as_os_str().encode_wide().collect();
     const BACKSLASH: u16 = b'\\' as u16;
     const QUESTION: u16 = b'?' as u16;
+    const COLON: u16 = b':' as u16;
     if wide.len() >= 4
         && wide[0] == BACKSLASH
         && wide[1] == BACKSLASH
@@ -351,7 +352,14 @@ fn strip_verbatim_prefix(path: &Path) -> PathBuf {
             unc.extend_from_slice(&wide[8..]);
             return PathBuf::from(OsString::from_wide(&unc));
         }
-        return PathBuf::from(OsString::from_wide(&wide[4..]));
+        // Only strip verbatim prefix from drive-letter paths (e.g. \\?\C:\...); preserve \\?\Volume{...}\...
+        if wide.len() >= 7
+            && u8::try_from(wide[4]).is_ok_and(|b| b.is_ascii_alphabetic())
+            && wide[5] == COLON
+            && wide[6] == BACKSLASH
+        {
+            return PathBuf::from(OsString::from_wide(&wide[4..]));
+        }
     }
     path.to_path_buf()
 }
@@ -822,6 +830,12 @@ mod tests {
         assert_eq!(
             strip_verbatim_prefix(Path::new(r"C:\Pics\img.png")),
             PathBuf::from(r"C:\Pics\img.png")
+        );
+        assert_eq!(
+            strip_verbatim_prefix(Path::new(
+                r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\photo.png"
+            )),
+            PathBuf::from(r"\\?\Volume{01234567-89ab-cdef-0123-456789abcdef}\photo.png")
         );
 
         assert!(is_not_recyclable_hr(HRESULT(0x8027_0035u32 as i32)));

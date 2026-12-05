@@ -926,6 +926,7 @@ mod tests {
             entry_id: crate::source::EntryId::FilePath(PathBuf::from(
                 r"\\nas\photos\vacation\photo_02.png",
             )),
+            expected_revision: crate::source::EntryRevision::default(),
             path: PathBuf::from(r"\\nas\photos\vacation\photo_02.png"),
             display_name: "photo_02.png".to_owned(),
             file_size: Some(1_240_500),

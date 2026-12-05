@@ -1,7 +1,8 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
@@ -21,7 +22,7 @@ use crate::render::{
 };
 use crate::source::archive::{self, ArchiveOpenError};
 use crate::source::{
-    EntryId, FolderSource, ImageSource, MemorySource, SUPPORTED_ARCHIVE_EXTENSIONS,
+    EntryId, EntryRevision, FolderSource, ImageSource, MemorySource, SUPPORTED_ARCHIVE_EXTENSIONS,
     SUPPORTED_IMAGE_EXTENSIONS, SourceError, is_archive_path,
 };
 use crate::ui::{
@@ -53,6 +54,7 @@ struct FileOpOutcome {
 enum FileOpResultKind {
     Recycle {
         entry_id: EntryId,
+        revision: EntryRevision,
         path: PathBuf,
         display_name: String,
         file_size: Option<u64>,
@@ -70,9 +72,23 @@ enum FileOpResultKind {
 }
 
 struct ClipboardEncodedResult {
+    seq: u64,
     width: u32,
     height: u32,
     payload: Result<(Vec<u8>, Vec<u8>), String>,
+}
+
+enum DragOutFile {
+    Existing(PathBuf),
+    Staged { file: PathBuf, stage_dir: PathBuf },
+}
+
+impl DragOutFile {
+    fn path(&self) -> &Path {
+        match self {
+            Self::Existing(path) | Self::Staged { file: path, .. } => path,
+        }
+    }
 }
 
 struct OpenOutcome {
@@ -310,6 +326,7 @@ pub struct QuicklimeApp {
     open_generation: u64,
     open_results: Arc<Mutex<Vec<OpenOutcome>>>,
     pending_clipboard: Arc<Mutex<Option<ClipboardEncodedResult>>>,
+    copy_seq: Arc<AtomicU64>,
     file_undo_stack: FileUndoStack,
     next_file_op_id: u64,
     active_file_op_id: Option<u64>,
@@ -361,6 +378,7 @@ impl QuicklimeApp {
             open_generation: 0,
             open_results: Arc::new(Mutex::new(Vec::new())),
             pending_clipboard: Arc::new(Mutex::new(None)),
+            copy_seq: Arc::new(AtomicU64::new(0)),
             file_undo_stack: FileUndoStack::default(),
             next_file_op_id: 0,
             active_file_op_id: None,
@@ -1141,22 +1159,33 @@ impl QuicklimeApp {
             return;
         };
 
+        let seq = self.copy_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        let latest_seq = Arc::clone(&self.copy_seq);
         let pending = Arc::clone(&self.pending_clipboard);
         let proxy = self.proxy.clone();
         if let Err(err) = std::thread::Builder::new()
             .name("quicklime-clipboard-encode".to_owned())
             .spawn(move || {
+                if latest_seq.load(Ordering::SeqCst) != seq {
+                    return;
+                }
                 let encoded = (|| -> Result<(Vec<u8>, Vec<u8>), String> {
                     let png_bytes = platform::encode_rgba_to_png(width, height, &rgba)?;
                     let dib_bytes = platform::rgba_to_dib24(width, height, &rgba)?;
                     Ok((png_bytes, dib_bytes))
                 })();
-                *pending.lock().expect("pending clipboard lock poisoned") =
-                    Some(ClipboardEncodedResult {
-                        width,
-                        height,
-                        payload: encoded,
-                    });
+                {
+                    let mut slot = pending.lock().expect("pending clipboard lock poisoned");
+                    let keep_existing = slot.as_ref().is_some_and(|existing| existing.seq > seq);
+                    if !keep_existing {
+                        *slot = Some(ClipboardEncodedResult {
+                            seq,
+                            width,
+                            height,
+                            payload: encoded,
+                        });
+                    }
+                }
                 let _ = proxy.send_event(AppEvent::ClipboardEncoded);
             })
         {
@@ -1175,6 +1204,9 @@ impl QuicklimeApp {
         else {
             return;
         };
+        if result.seq != self.copy_seq.load(Ordering::SeqCst) {
+            return;
+        }
         match result.payload.and_then(|(png_bytes, dib_bytes)| {
             platform::publish_encoded_to_clipboard(self.owner_hwnd(), &png_bytes, &dib_bytes)
         }) {
@@ -1290,28 +1322,41 @@ impl QuicklimeApp {
         {
             return Ok(dir.clone());
         }
-        let dir = std::env::temp_dir().join(format!("quicklime_drag_{}", std::process::id()));
-        std::fs::create_dir_all(&dir)
-            .map_err(|err| format!("failed to create drag temp directory: {err}"))?;
-        self.drag_temp_dir = Some(dir.clone());
-        Ok(dir)
+        let temp_root = std::env::temp_dir();
+        let pid = std::process::id();
+        let base_nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        for attempt in 0..16u128 {
+            let dir = temp_root.join(format!("quicklime_drag_{pid}_{}", base_nanos + attempt));
+            match std::fs::create_dir(&dir) {
+                Ok(()) => {
+                    self.drag_temp_dir = Some(dir.clone());
+                    return Ok(dir);
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(format!("failed to create drag temp directory: {err}")),
+            }
+        }
+        Err("failed to allocate unique drag temp directory".to_string())
     }
 
-    fn allocate_drag_stage_path(&mut self, filename: &str) -> Result<PathBuf, String> {
+    fn allocate_drag_stage_path(&mut self, filename: &str) -> Result<(PathBuf, PathBuf), String> {
         let root = self.ensure_drag_temp_dir()?;
         self.drag_temp_seq += 1;
         let sub = root.join(self.drag_temp_seq.to_string());
         std::fs::create_dir_all(&sub)
             .map_err(|err| format!("failed to create drag stage subdirectory: {err}"))?;
-        Ok(sub.join(filename))
+        Ok((sub.join(filename), sub))
     }
 
-    fn prepare_drag_out_file(&mut self) -> Result<PathBuf, String> {
+    fn prepare_drag_out_file(&mut self) -> Result<DragOutFile, String> {
         if let Some(source) = &self.source {
             if let Some(path) = source.entry_path(self.active_index)
                 && path.is_file()
             {
-                return Ok(path);
+                return Ok(DragOutFile::Existing(path));
             }
 
             let raw_name = source
@@ -1320,10 +1365,13 @@ impl QuicklimeApp {
                 .unwrap_or_else(|| "quicklime_image.png".to_string());
             let filename = platform::sanitize_drag_filename(&raw_name, "quicklime_image.png");
             if let Ok(bytes) = source.read_bytes(self.active_index) {
-                let staged = self.allocate_drag_stage_path(&filename)?;
+                let (staged, stage_dir) = self.allocate_drag_stage_path(&filename)?;
                 std::fs::write(&staged, bytes)
                     .map_err(|err| format!("failed to stage drag-out file: {err}"))?;
-                return Ok(staged);
+                return Ok(DragOutFile::Staged {
+                    file: staged,
+                    stage_dir,
+                });
             }
         }
 
@@ -1331,28 +1379,19 @@ impl QuicklimeApp {
             .export_active_rgba()
             .ok_or_else(|| "no decoded image available to drag out".to_string())?;
         let png_bytes = platform::encode_rgba_to_png(width, height, &rgba)?;
-        let staged = self.allocate_drag_stage_path("quicklime_image.png")?;
+        let (staged, stage_dir) = self.allocate_drag_stage_path("quicklime_image.png")?;
         std::fs::write(&staged, png_bytes)
             .map_err(|err| format!("failed to stage drag-out PNG: {err}"))?;
-        Ok(staged)
-    }
-
-    fn cleanup_cancelled_drag_stage(&self, staged_path: &Path) {
-        let Some(root) = &self.drag_temp_dir else {
-            return;
-        };
-        if let Some(parent) = staged_path.parent()
-            && parent != root.as_path()
-            && archive_password_key(&absolutize_path(parent))
-                .starts_with(archive_password_key(&absolutize_path(root)))
-        {
-            let _ = std::fs::remove_dir_all(parent);
-        }
+        Ok(DragOutFile::Staged {
+            file: staged,
+            stage_dir,
+        })
     }
 
     fn run_drag_out(&mut self) {
         match self.prepare_drag_out_file() {
-            Ok(path) => {
+            Ok(drag_file) => {
+                let path = drag_file.path().to_path_buf();
                 self.last_drag_out = Some((path.clone(), Instant::now()));
                 match platform::start_file_drag_out(&path) {
                     Ok(DragOutOutcome::Copied) => {
@@ -1362,11 +1401,15 @@ impl QuicklimeApp {
                     }
                     Ok(DragOutOutcome::Cancelled) => {
                         self.last_drag_out = None;
-                        self.cleanup_cancelled_drag_stage(&path);
+                        if let DragOutFile::Staged { stage_dir, .. } = drag_file {
+                            let _ = std::fs::remove_dir_all(stage_dir);
+                        }
                     }
                     Err(err) => {
                         self.last_drag_out = None;
-                        self.cleanup_cancelled_drag_stage(&path);
+                        if let DragOutFile::Staged { stage_dir, .. } = drag_file {
+                            let _ = std::fs::remove_dir_all(stage_dir);
+                        }
                         self.ui_state
                             .show_toast(format!("Drag out failed: {err}"), Duration::from_secs(3));
                     }
@@ -1437,7 +1480,8 @@ impl QuicklimeApp {
         status_label: &'static str,
         folder_dir: PathBuf,
         task: impl FnOnce(SourceId) -> FileOpResultKind + Send + 'static,
-    ) {
+        on_panic: impl FnOnce() -> FileOpResultKind + Send + 'static,
+    ) -> Result<(), String> {
         self.next_file_op_id += 1;
         let op_id = self.next_file_op_id;
         let source_id = self.source_id;
@@ -1454,11 +1498,7 @@ impl QuicklimeApp {
                     task(source_id)
                 })) {
                     Ok(res) => res,
-                    Err(_) => FileOpResultKind::PermanentDelete {
-                        entry_id: EntryId::Memory(0),
-                        display_name: "file".to_owned(),
-                        result: Err("unexpected internal error during file operation".to_owned()),
-                    },
+                    Err(_) => on_panic(),
                 };
                 if let Ok(mut guard) = results.lock() {
                     guard.push(FileOpOutcome {
@@ -1474,12 +1514,12 @@ impl QuicklimeApp {
         if let Err(err) = spawn_res {
             self.active_file_op_id = None;
             self.ui_state.file_op_label = None;
-            self.ui_state.show_toast(
-                format!("File operation failed: {err}"),
-                Duration::from_secs(3),
-            );
+            let msg = format!("File operation failed: {err}");
+            self.ui_state.show_toast(&msg, Duration::from_secs(3));
             self.request_redraw();
+            return Err(msg);
         }
+        Ok(())
     }
 
     fn request_delete_active(&mut self, permanent: bool) {
@@ -1520,6 +1560,7 @@ impl QuicklimeApp {
         let Some(path) = folder.entry_path(index) else {
             return;
         };
+        let revision = folder.entry_revision(index);
         let meta = folder.entry_meta(index);
         let display_name = meta
             .as_ref()
@@ -1530,6 +1571,7 @@ impl QuicklimeApp {
         if permanent {
             self.ui_state.delete_confirm = Some(DeleteConfirmState {
                 entry_id,
+                expected_revision: revision,
                 path,
                 display_name,
                 file_size,
@@ -1540,16 +1582,32 @@ impl QuicklimeApp {
             return;
         }
 
-        self.spawn_file_op_worker("Deleting...", folder_dir, move |_| {
-            let result = platform::move_to_recycle_bin(&path);
-            FileOpResultKind::Recycle {
-                entry_id,
-                path,
-                display_name,
+        let panic_id = entry_id.clone();
+        let panic_path = path.clone();
+        let panic_name = display_name.clone();
+        let _ = self.spawn_file_op_worker(
+            "Deleting...",
+            folder_dir,
+            move |_| {
+                let result = platform::move_to_recycle_bin(&path);
+                FileOpResultKind::Recycle {
+                    entry_id,
+                    revision,
+                    path,
+                    display_name,
+                    file_size,
+                    result,
+                }
+            },
+            move || FileOpResultKind::Recycle {
+                entry_id: panic_id,
+                revision,
+                path: panic_path,
+                display_name: panic_name,
                 file_size,
-                result,
-            }
-        });
+                result: Err("unexpected internal error during Recycle Bin delete".to_owned()),
+            },
+        );
     }
 
     fn confirm_permanent_delete(&mut self) {
@@ -1574,16 +1632,28 @@ impl QuicklimeApp {
 
         let folder_dir = folder.dir_path().to_path_buf();
         let entry_id = confirm.entry_id;
+        let expected_revision = confirm.expected_revision;
         let path = confirm.path;
         let display_name = confirm.display_name;
-        self.spawn_file_op_worker("Deleting...", folder_dir, move |_| {
-            let result = platform::delete_permanently(&path);
-            FileOpResultKind::PermanentDelete {
-                entry_id,
-                display_name,
-                result,
-            }
-        });
+        let panic_id = entry_id.clone();
+        let panic_name = display_name.clone();
+        let _ = self.spawn_file_op_worker(
+            "Deleting...",
+            folder_dir,
+            move |_| {
+                let result = delete_permanently_if_revision_matches(&path, expected_revision);
+                FileOpResultKind::PermanentDelete {
+                    entry_id,
+                    display_name,
+                    result,
+                }
+            },
+            move || FileOpResultKind::PermanentDelete {
+                entry_id: panic_id,
+                display_name: panic_name,
+                result: Err("unexpected internal error during permanent delete".to_owned()),
+            },
+        );
     }
 
     fn request_restore_last_deleted(&mut self) {
@@ -1602,10 +1672,28 @@ impl QuicklimeApp {
         };
         self.sync_undo_ui_state();
 
-        self.spawn_file_op_worker("Restoring...", folder_dir, move |_| {
-            let result = platform::restore_from_recycle_bin(&record.recycled);
-            FileOpResultKind::Restore { record, result }
-        });
+        let fallback_spawn = record.clone();
+        let fallback_panic = record.clone();
+        if self
+            .spawn_file_op_worker(
+                "Restoring...",
+                folder_dir,
+                move |_| {
+                    let result = platform::restore_from_recycle_bin(&record.recycled);
+                    FileOpResultKind::Restore { record, result }
+                },
+                move || FileOpResultKind::Restore {
+                    record: fallback_panic,
+                    result: Err(RestoreError::Other(
+                        "unexpected internal error during restore".to_owned(),
+                    )),
+                },
+            )
+            .is_err()
+        {
+            self.file_undo_stack.push(fallback_spawn);
+            self.sync_undo_ui_state();
+        }
     }
 
     fn handle_file_op_finished(&mut self) {
@@ -1634,6 +1722,7 @@ impl QuicklimeApp {
             match outcome.kind {
                 FileOpResultKind::Recycle {
                     entry_id,
+                    revision,
                     path,
                     display_name,
                     file_size,
@@ -1646,14 +1735,14 @@ impl QuicklimeApp {
                             recycled,
                         });
                         self.sync_undo_ui_state();
-                        self.reconcile_entry_removed(&entry_id, &path, same_source);
+                        self.reconcile_entry_removed(&entry_id, &path);
                         self.ui_state.show_toast(
                             format!("Moved {display_name} to Recycle Bin — Ctrl+Z to undo"),
                             Duration::from_secs(3),
                         );
                     }
                     Ok(RecycleOutcome::RecycledWithoutRestoreId) => {
-                        self.reconcile_entry_removed(&entry_id, &path, same_source);
+                        self.reconcile_entry_removed(&entry_id, &path);
                         self.ui_state.show_toast(
                             format!(
                                 "Moved {display_name} to Recycle Bin (restore from Windows Recycle Bin)"
@@ -1665,6 +1754,7 @@ impl QuicklimeApp {
                         if same_source && !self.ui_state.has_modal() {
                             self.ui_state.delete_confirm = Some(DeleteConfirmState {
                                 entry_id,
+                                expected_revision: revision,
                                 path,
                                 display_name,
                                 file_size,
@@ -1699,7 +1789,7 @@ impl QuicklimeApp {
                             .and_then(|f| f.entry_id_matching_path(&entry_id, dummy_path))
                             .unwrap_or_else(|| entry_id.clone());
                         self.cache.remove_entry(self.source_id, &resolved_id);
-                        self.reconcile_entry_removed(&resolved_id, dummy_path, same_source);
+                        self.reconcile_entry_removed(&resolved_id, dummy_path);
                         self.ui_state.show_toast(
                             format!("Permanently deleted {display_name}"),
                             Duration::from_secs(3),
@@ -1761,12 +1851,7 @@ impl QuicklimeApp {
         self.request_redraw();
     }
 
-    fn reconcile_entry_removed(
-        &mut self,
-        removed_id: &EntryId,
-        removed_path: &Path,
-        same_source: bool,
-    ) {
+    fn reconcile_entry_removed(&mut self, removed_id: &EntryId, removed_path: &Path) {
         let Some(folder) = self.active_folder.clone() else {
             return;
         };
@@ -1783,7 +1868,7 @@ impl QuicklimeApp {
             .update_entries_preserving_filter(source.entry_summaries());
         self.source = Some(source);
 
-        if same_source || was_active {
+        if was_active {
             if let Some(next_idx) = next_index_after_delete(removed_idx, old_len) {
                 self.select_entry(next_idx);
             } else {
@@ -2355,6 +2440,28 @@ impl ApplicationHandler<AppEvent> for QuicklimeApp {
     }
 }
 
+fn delete_permanently_if_revision_matches(
+    path: &Path,
+    expected: EntryRevision,
+) -> Result<(), String> {
+    let meta = std::fs::metadata(path)
+        .map_err(|err| format!("failed to inspect {}: {err}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!("file does not exist: {}", path.display()));
+    }
+    let current = EntryRevision {
+        byte_size: meta.len(),
+        modified: meta.modified().ok(),
+    };
+    if current != expected {
+        return Err(
+            "file changed on disk while confirmation was open; permanent delete cancelled"
+                .to_owned(),
+        );
+    }
+    platform::delete_permanently(path)
+}
+
 fn absolutize_path(path: &Path) -> PathBuf {
     if path.is_absolute() {
         path.to_path_buf()
@@ -2583,5 +2690,33 @@ mod tests {
             Some(&stage_root),
             now + Duration::from_secs(10),
         ));
+    }
+
+    #[test]
+    fn permanent_delete_aborts_if_file_changed_while_modal_open() {
+        let unique = format!(
+            "quicklime_perm_rev_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        let dir = std::env::temp_dir().join(unique);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let file = dir.join("target.png");
+        std::fs::write(&file, b"original-bytes").expect("write original");
+        let meta = std::fs::metadata(&file).expect("stat original");
+        let expected = crate::source::EntryRevision {
+            byte_size: meta.len(),
+            modified: meta.modified().ok(),
+        };
+
+        std::fs::write(&file, b"replaced-with-newer-contents").expect("replace file");
+        let res = super::delete_permanently_if_revision_matches(&file, expected);
+        assert!(res.is_err(), "modified file must not be deleted");
+        assert!(file.exists(), "replacement file must remain on disk");
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

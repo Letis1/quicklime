@@ -152,9 +152,12 @@ mod tests {
         assert_eq!(stack.len(), 2);
         assert_eq!(stack.peek().map(|r| r.display_name.as_str()), Some("b.png"));
 
-        // Re-opening the same folder (even different case on Windows) preserves the stack.
-        stack.reset_for_dir(Some(PathBuf::from(r"c:\pics")));
-        assert_eq!(stack.len(), 2);
+        #[cfg(windows)]
+        {
+            // Re-opening the same folder with different ASCII casing on Windows preserves the stack.
+            stack.reset_for_dir(Some(PathBuf::from(r"c:\pics")));
+            assert_eq!(stack.len(), 2);
+        }
 
         assert_eq!(
             stack.pop().map(|r| r.display_name),
