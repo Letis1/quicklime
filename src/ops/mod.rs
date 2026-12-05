@@ -1,0 +1,185 @@
+use std::path::{Path, PathBuf};
+
+use crate::platform::RecycledItem;
+use crate::source::EntryId;
+
+const MAX_UNDO_RECORDS: usize = 200;
+
+/// Metadata required to restore a deleted file and re-select it in the active folder.
+#[derive(Debug, Clone)]
+pub struct DeletedFileRecord {
+    #[allow(dead_code)]
+    pub entry_id: EntryId,
+    pub display_name: String,
+    pub recycled: RecycledItem,
+}
+
+/// Per-folder LIFO undo stack for Recycle Bin deletions.
+#[derive(Debug, Default)]
+pub struct FileUndoStack {
+    folder_dir: Option<PathBuf>,
+    records: Vec<DeletedFileRecord>,
+}
+
+impl FileUndoStack {
+    /// Resets the stack when switching to a different folder or non-folder source.
+    pub fn reset_for_dir(&mut self, dir: Option<PathBuf>) {
+        let same_dir = match (&self.folder_dir, &dir) {
+            (Some(a), Some(b)) => dirs_match(a, b),
+            (None, None) => true,
+            _ => false,
+        };
+        if !same_dir {
+            self.folder_dir = dir;
+            self.records.clear();
+        }
+    }
+
+    /// Clears all recorded deletions for the current session.
+    pub fn clear(&mut self) {
+        self.folder_dir = None;
+        self.records.clear();
+    }
+
+    /// Pushes a deleted file record onto the stack, evicting the oldest entry past capacity.
+    pub fn push(&mut self, record: DeletedFileRecord) {
+        if self.records.len() >= MAX_UNDO_RECORDS {
+            self.records.remove(0);
+        }
+        self.records.push(record);
+    }
+
+    /// Pops the most recently deleted file record.
+    pub fn pop(&mut self) -> Option<DeletedFileRecord> {
+        self.records.pop()
+    }
+
+    /// Returns the most recently deleted file record without removing it.
+    pub fn peek(&self) -> Option<&DeletedFileRecord> {
+        self.records.last()
+    }
+
+    /// Returns true when no restorable deletions are recorded.
+    #[allow(dead_code)]
+    pub fn is_empty(&self) -> bool {
+        self.records.is_empty()
+    }
+
+    /// Returns the number of restorable deletions currently on the stack.
+    #[allow(dead_code)]
+    pub fn len(&self) -> usize {
+        self.records.len()
+    }
+}
+
+/// Compares two directory paths losslessly (ASCII case-insensitive UTF-16 on Windows).
+pub fn dirs_match(a: &Path, b: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        let fold = |u: u16| {
+            if (b'A' as u16..=b'Z' as u16).contains(&u) {
+                u + (b'a' - b'A') as u16
+            } else {
+                u
+            }
+        };
+        let mut wa = a.as_os_str().encode_wide();
+        let mut wb = b.as_os_str().encode_wide();
+        loop {
+            match (wa.next(), wb.next()) {
+                (Some(ua), Some(ub)) => {
+                    if fold(ua) != fold(ub) {
+                        return false;
+                    }
+                }
+                (None, None) => return true,
+                _ => return false,
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        a == b
+    }
+}
+
+/// Computes the post-deletion selection index inside a list whose previous length was `old_len`.
+pub fn next_index_after_delete(deleted_index: usize, old_len: usize) -> Option<usize> {
+    if old_len <= 1 {
+        None
+    } else if deleted_index + 1 < old_len {
+        Some(deleted_index)
+    } else {
+        Some(old_len - 2)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::{DeletedFileRecord, FileUndoStack, MAX_UNDO_RECORDS, next_index_after_delete};
+    use crate::platform::RecycledItem;
+    use crate::source::EntryId;
+
+    fn make_record(name: &str) -> DeletedFileRecord {
+        DeletedFileRecord {
+            entry_id: EntryId::FilePath(PathBuf::from(format!("c:/pics/{name}"))),
+            display_name: name.to_owned(),
+            recycled: RecycledItem {
+                original_path: PathBuf::from(format!(r"C:\pics\{name}")),
+                recycled_path: PathBuf::from(format!(r"C:\$Recycle.Bin\R_{name}")),
+            },
+        }
+    }
+
+    #[test]
+    fn next_index_after_delete_handles_all_positions() {
+        assert_eq!(next_index_after_delete(0, 0), None);
+        assert_eq!(next_index_after_delete(0, 1), None);
+        assert_eq!(next_index_after_delete(0, 3), Some(0));
+        assert_eq!(next_index_after_delete(1, 3), Some(1));
+        assert_eq!(next_index_after_delete(2, 3), Some(1));
+    }
+
+    #[test]
+    fn file_undo_stack_lifo_reset_clear_and_capacity() {
+        let mut stack = FileUndoStack::default();
+        stack.reset_for_dir(Some(PathBuf::from(r"C:\Pics")));
+        stack.push(make_record("a.png"));
+        stack.push(make_record("b.png"));
+        assert_eq!(stack.len(), 2);
+        assert_eq!(stack.peek().map(|r| r.display_name.as_str()), Some("b.png"));
+
+        // Re-opening the same folder (even different case on Windows) preserves the stack.
+        stack.reset_for_dir(Some(PathBuf::from(r"c:\pics")));
+        assert_eq!(stack.len(), 2);
+
+        assert_eq!(
+            stack.pop().map(|r| r.display_name),
+            Some("b.png".to_owned())
+        );
+        assert_eq!(
+            stack.pop().map(|r| r.display_name),
+            Some("a.png".to_owned())
+        );
+        assert!(stack.is_empty());
+
+        for i in 0..(MAX_UNDO_RECORDS + 5) {
+            stack.push(make_record(&format!("{i}.png")));
+        }
+        assert_eq!(stack.len(), MAX_UNDO_RECORDS);
+        assert_eq!(
+            stack.pop().map(|r| r.display_name),
+            Some(format!("{}.png", MAX_UNDO_RECORDS + 4))
+        );
+
+        stack.reset_for_dir(Some(PathBuf::from(r"C:\Other")));
+        assert!(stack.is_empty());
+
+        stack.push(make_record("c.png"));
+        stack.clear();
+        assert!(stack.is_empty());
+    }
+}

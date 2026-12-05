@@ -876,4 +876,78 @@ mod tests {
             "thin 2px line nearly vanished during 8x minification (max_luma={max_luma})"
         );
     }
+
+    #[test]
+    fn headless_render_phase3b_delete_toolbar_and_confirm_modal() {
+        let width = 1280u32;
+        let height = 800u32;
+        let img_w = 320u32;
+        let img_h = 240u32;
+        let rgba_img = [58, 128, 185, 255].repeat((img_w * img_h) as usize);
+
+        let mut state = UiState {
+            source_label: Some(r"C:\Pictures\Vacation".to_owned()),
+            active_path: Some(PathBuf::from(r"C:\Pictures\Vacation\photo_02.png")),
+            display_name: Some("photo_02.png".to_owned()),
+            entry_index: 1,
+            entry_count: 12,
+            image_dimensions: Some((img_w, img_h)),
+            file_size: Some(1_240_500),
+            format_name: Some("PNG"),
+            can_delete_entry: true,
+            undo_delete_name: Some("photo_01.png".to_owned()),
+            toast: Some(ui::Toast {
+                message: "Moved photo_01.png to Recycle Bin — Ctrl+Z to undo".to_owned(),
+                expires_at: std::time::Instant::now() + std::time::Duration::from_secs(10),
+            }),
+            ..Default::default()
+        };
+
+        let (rgba_toolbar, _) = render_offscreen_frame(
+            width,
+            height,
+            &mut state,
+            Some((img_w, img_h, &rgba_img)),
+            ViewportTransform::default(),
+        );
+        let toolbar_has_bright_glyphs = rgba_toolbar[..(width * 36 * 4) as usize]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .any(|px| px[0] > 140 || px[1] > 140 || px[2] > 140);
+        assert!(
+            toolbar_has_bright_glyphs,
+            "expected rasterized toolbar icons including Trash and Undo"
+        );
+        maybe_dump_png("phase3b_delete_toolbar", width, height, &rgba_toolbar);
+
+        state.toast = None;
+        state.delete_confirm = Some(ui::DeleteConfirmState {
+            entry_id: crate::source::EntryId::FilePath(PathBuf::from(
+                r"\\nas\photos\vacation\photo_02.png",
+            )),
+            path: PathBuf::from(r"\\nas\photos\vacation\photo_02.png"),
+            display_name: "photo_02.png".to_owned(),
+            file_size: Some(1_240_500),
+            reason: ui::PermanentDeleteReason::RecycleBinUnavailable(
+                "Recycle Bin is unavailable for this location.".to_owned(),
+            ),
+            request_focus: false,
+        });
+
+        let (rgba_modal, _) = render_offscreen_frame(
+            width,
+            height,
+            &mut state,
+            Some((img_w, img_h, &rgba_img)),
+            ViewportTransform::default(),
+        );
+        let center_idx = (((height / 2) * width + (width / 2)) * 4) as usize;
+        let modal_center_px = &rgba_modal[center_idx..center_idx + 4];
+        assert!(
+            modal_center_px[0] < 80 && modal_center_px[1] < 80 && modal_center_px[2] < 80,
+            "expected opaque permanent-delete modal over screen center, got {modal_center_px:?}"
+        );
+        maybe_dump_png("phase3b_delete_confirm_modal", width, height, &rgba_modal);
+    }
 }

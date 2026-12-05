@@ -1,11 +1,47 @@
 #[cfg(windows)]
 mod windows;
 
+use std::fmt;
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 
 use image::codecs::png::PngEncoder;
 use image::{ColorType, ImageEncoder};
+
+/// Handle to a file sent to the OS Recycle Bin, used to restore it accurately.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecycledItem {
+    pub original_path: PathBuf,
+    pub recycled_path: PathBuf,
+}
+
+/// Outcome of attempting to move a disk file to the OS Recycle Bin.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RecycleOutcome {
+    Recycled(RecycledItem),
+    RecycledWithoutRestoreId,
+    NotRecyclable(String),
+}
+
+/// Failure modes when restoring a previously recycled file.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RestoreError {
+    NotFoundInRecycleBin(String),
+    Collision(String),
+    Other(String),
+}
+
+impl fmt::Display for RestoreError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotFoundInRecycleBin(msg) | Self::Collision(msg) | Self::Other(msg) => {
+                f.write_str(msg)
+            }
+        }
+    }
+}
+
+impl std::error::Error for RestoreError {}
 
 /// Decoded or encoded image payload read from the OS clipboard.
 #[derive(Debug, Clone)]
@@ -79,6 +115,43 @@ pub fn start_file_drag_out(path: &Path) -> Result<DragOutOutcome, String> {
         let _ = path;
         Err("drag-out is only supported on Windows".to_string())
     }
+}
+
+/// Moves `path` to the OS Recycle Bin without permanent-delete fallback.
+pub fn move_to_recycle_bin(path: &Path) -> Result<RecycleOutcome, String> {
+    #[cfg(windows)]
+    {
+        windows::move_to_recycle_bin(path)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        Err("Recycle Bin delete is only supported on Windows".to_string())
+    }
+}
+
+/// Restores `item` from the OS Recycle Bin back to its original path.
+pub fn restore_from_recycle_bin(item: &RecycledItem) -> Result<PathBuf, RestoreError> {
+    #[cfg(windows)]
+    {
+        windows::restore_from_recycle_bin(item)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = item;
+        Err(RestoreError::Other(
+            "Recycle Bin restore is only supported on Windows".to_string(),
+        ))
+    }
+}
+
+/// Permanently deletes `path` from disk.
+pub fn delete_permanently(path: &Path) -> Result<(), String> {
+    if !path.is_file() {
+        return Err(format!("file does not exist: {}", path.display()));
+    }
+    std::fs::remove_file(path)
+        .map_err(|err| format!("failed to permanently delete {}: {err}", path.display()))
 }
 
 /// Sanitizes an arbitrary entry name or virtual path into a safe single Windows filename.

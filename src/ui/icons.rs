@@ -28,6 +28,8 @@ pub enum Icon {
     CollapseAll,
     Copy,
     DragOut,
+    Trash,
+    Undo,
 }
 
 /// Draws an icon button that responds to both clicks and drag gestures.
@@ -420,6 +422,38 @@ pub fn draw_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color32
             painter.line_segment([p(0.46, 0.56), p(0.82, 0.20)], stroke);
             painter.add(Shape::line(
                 vec![p(0.60, 0.20), p(0.82, 0.20), p(0.82, 0.42)],
+                stroke,
+            ));
+        }
+        Icon::Trash => {
+            painter.line_segment([p(0.18, 0.26), p(0.82, 0.26)], stroke);
+            painter.add(Shape::line(
+                vec![p(0.38, 0.26), p(0.38, 0.16), p(0.62, 0.16), p(0.62, 0.26)],
+                stroke,
+            ));
+            painter.add(Shape::line(
+                vec![p(0.26, 0.26), p(0.30, 0.84), p(0.70, 0.84), p(0.74, 0.26)],
+                stroke,
+            ));
+            let thin = Stroke::new((stroke_w * 0.85).max(1.0), color);
+            painter.line_segment([p(0.43, 0.40), p(0.44, 0.70)], thin);
+            painter.line_segment([p(0.57, 0.40), p(0.56, 0.70)], thin);
+        }
+        Icon::Undo => {
+            painter.add(Shape::line(
+                vec![
+                    p(0.22, 0.40),
+                    p(0.56, 0.40),
+                    p(0.72, 0.45),
+                    p(0.80, 0.58),
+                    p(0.75, 0.72),
+                    p(0.60, 0.78),
+                    p(0.28, 0.78),
+                ],
+                stroke,
+            ));
+            painter.add(Shape::line(
+                vec![p(0.38, 0.22), p(0.18, 0.40), p(0.38, 0.58)],
                 stroke,
             ));
         }

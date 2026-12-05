@@ -13,7 +13,8 @@ use winit::window::{Fullscreen, Window, WindowId};
 
 use crate::cache::{DEFAULT_CACHE_BUDGET_BYTES, DecodeError, ImageCache, SourceId, cache_key_for};
 use crate::codec::{DecodedFrame, DecodedImage, LoopCount};
-use crate::platform::{self, ClipboardContent, DragOutOutcome};
+use crate::ops::{DeletedFileRecord, FileUndoStack, dirs_match, next_index_after_delete};
+use crate::platform::{self, ClipboardContent, DragOutOutcome, RecycleOutcome, RestoreError};
 use crate::render::{
     FrameRenderer, MAX_ZOOM, MIN_ZOOM, ViewportRect, ViewportTransform, ZoomMode, clamp_pan,
     compute_effective_zoom, zoom_around_cursor,
@@ -23,7 +24,9 @@ use crate::source::{
     EntryId, FolderSource, ImageSource, MemorySource, SUPPORTED_ARCHIVE_EXTENSIONS,
     SUPPORTED_IMAGE_EXTENSIONS, SourceError, is_archive_path,
 };
-use crate::ui::{self, PasswordPromptState, UiAction, UiState};
+use crate::ui::{
+    self, DeleteConfirmState, PasswordPromptState, PermanentDeleteReason, UiAction, UiState,
+};
 
 const INITIAL_WINDOW_SIZE: (f64, f64) = (1280.0, 800.0);
 const MIN_WINDOW_SIZE: (f64, f64) = (480.0, 320.0);
@@ -37,6 +40,33 @@ pub enum AppEvent {
     OpenFileDialog,
     StartDragOut,
     ClipboardEncoded,
+    FileOpFinished,
+}
+
+struct FileOpOutcome {
+    op_id: u64,
+    source_id: SourceId,
+    folder_dir: PathBuf,
+    kind: FileOpResultKind,
+}
+
+enum FileOpResultKind {
+    Recycle {
+        entry_id: EntryId,
+        path: PathBuf,
+        display_name: String,
+        file_size: Option<u64>,
+        result: Result<RecycleOutcome, String>,
+    },
+    PermanentDelete {
+        entry_id: EntryId,
+        display_name: String,
+        result: Result<(), String>,
+    },
+    Restore {
+        record: DeletedFileRecord,
+        result: Result<PathBuf, RestoreError>,
+    },
 }
 
 struct ClipboardEncodedResult {
@@ -275,10 +305,15 @@ pub struct QuicklimeApp {
     ui_state: UiState,
     cache: ImageCache,
     source: Option<Arc<dyn ImageSource>>,
+    active_folder: Option<Arc<FolderSource>>,
     source_id: SourceId,
     open_generation: u64,
     open_results: Arc<Mutex<Vec<OpenOutcome>>>,
     pending_clipboard: Arc<Mutex<Option<ClipboardEncodedResult>>>,
+    file_undo_stack: FileUndoStack,
+    next_file_op_id: u64,
+    active_file_op_id: Option<u64>,
+    file_op_results: Arc<Mutex<Vec<FileOpOutcome>>>,
     active_archive_path: Option<PathBuf>,
     drag_temp_dir: Option<PathBuf>,
     drag_temp_seq: u64,
@@ -321,10 +356,15 @@ impl QuicklimeApp {
             ui_state: UiState::default(),
             cache,
             source: None,
+            active_folder: None,
             source_id: SourceId(0),
             open_generation: 0,
             open_results: Arc::new(Mutex::new(Vec::new())),
             pending_clipboard: Arc::new(Mutex::new(None)),
+            file_undo_stack: FileUndoStack::default(),
+            next_file_op_id: 0,
+            active_file_op_id: None,
+            file_op_results: Arc::new(Mutex::new(Vec::new())),
             active_archive_path: None,
             drag_temp_dir: None,
             drag_temp_seq: 0,
@@ -497,9 +537,11 @@ impl QuicklimeApp {
             match outcome.result {
                 OpenResult::Folder(Ok((folder, start_index))) => {
                     let source_label = folder.source_label().to_owned();
-                    let source: Arc<dyn ImageSource> = Arc::new(folder);
+                    let folder_arc = Arc::new(folder);
+                    let source: Arc<dyn ImageSource> = folder_arc.clone();
                     self.apply_opened_source(
                         source,
+                        Some(folder_arc),
                         source_label,
                         None,
                         Some(outcome.path),
@@ -523,6 +565,7 @@ impl QuicklimeApp {
                         let source_label = source.source_label().to_owned();
                         self.apply_opened_source(
                             source,
+                            None,
                             source_label,
                             Some(outcome.path),
                             None,
@@ -554,9 +597,11 @@ impl QuicklimeApp {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn apply_opened_source(
         &mut self,
         source: Arc<dyn ImageSource>,
+        folder: Option<Arc<FolderSource>>,
         source_label: String,
         archive_path: Option<PathBuf>,
         empty_folder_path: Option<PathBuf>,
@@ -564,13 +609,31 @@ impl QuicklimeApp {
         empty_message: &str,
     ) {
         self.ui_state.password_prompt = None;
+        self.ui_state.delete_confirm = None;
         self.wheel_nav_accum = 0.0;
         self.source_id = SourceId(self.source_id.0 + 1);
+        let same_folder = self
+            .active_folder
+            .as_ref()
+            .zip(folder.as_ref())
+            .is_some_and(|(old, new)| dirs_match(old.dir_path(), new.dir_path()));
+        if !same_folder {
+            self.active_file_op_id = None;
+            self.ui_state.file_op_label = None;
+        }
+        self.active_folder = folder;
+        self.file_undo_stack.reset_for_dir(
+            self.active_folder
+                .as_ref()
+                .map(|f| f.dir_path().to_path_buf()),
+        );
+        self.sync_undo_ui_state();
         self.active_archive_path = archive_path;
         self.ui_state.source_label = Some(source_label);
         self.ui_state.active_full_label = None;
         self.ui_state.source_kind = "Folder";
         self.ui_state.archive_format = source.archive_format();
+        self.ui_state.can_delete_entry = source.capabilities().can_delete_entry;
         self.ui_state.set_entries(source.entry_summaries());
         let warning = source.open_warning();
         let is_empty = source.is_empty();
@@ -591,8 +654,13 @@ impl QuicklimeApp {
             self.ui_state.anim_playing = false;
             self.ui_state.anim_is_multi_page = false;
             self.ui_state.loading = false;
-            self.ui_state.error_title = Some("No images found".to_owned());
-            self.ui_state.error_message = Some(empty_message.to_owned());
+            if self.active_folder.is_some() {
+                self.ui_state.error_title = None;
+                self.ui_state.error_message = None;
+            } else {
+                self.ui_state.error_title = Some("No images found".to_owned());
+                self.ui_state.error_message = Some(empty_message.to_owned());
+            }
             if let Some(gpu) = &mut self.gpu {
                 gpu.frame_renderer.viewport_mut().clear_image();
             }
@@ -612,6 +680,12 @@ impl QuicklimeApp {
         // Invalidate any in-flight decode from the previous source so it cannot overwrite the error.
         self.source_id = SourceId(self.source_id.0 + 1);
         self.source = None;
+        self.active_folder = None;
+        self.active_file_op_id = None;
+        self.ui_state.file_op_label = None;
+        self.ui_state.delete_confirm = None;
+        self.file_undo_stack.clear();
+        self.sync_undo_ui_state();
         self.active_archive_path = None;
         self.active_index = 0;
         self.active_entry_id = None;
@@ -625,6 +699,7 @@ impl QuicklimeApp {
         self.ui_state.display_name = None;
         self.ui_state.source_kind = "Folder";
         self.ui_state.archive_format = None;
+        self.ui_state.can_delete_entry = false;
         self.ui_state.clear_entries();
         self.ui_state.entry_index = 0;
         self.ui_state.entry_count = 0;
@@ -1138,6 +1213,7 @@ impl QuicklimeApp {
                 self.ui_state.opening_label = None;
                 self.apply_opened_source(
                     source,
+                    None,
                     "Clipboard".to_owned(),
                     None,
                     None,
@@ -1180,6 +1256,7 @@ impl QuicklimeApp {
                 self.ui_state.opening_label = None;
                 self.apply_opened_source(
                     source,
+                    None,
                     "Clipboard".to_owned(),
                     None,
                     None,
@@ -1344,6 +1421,411 @@ impl QuicklimeApp {
         }
     }
 
+    fn has_file_op_in_flight(&self) -> bool {
+        self.active_file_op_id.is_some()
+    }
+
+    fn sync_undo_ui_state(&mut self) {
+        self.ui_state.undo_delete_name = self
+            .file_undo_stack
+            .peek()
+            .map(|record| record.display_name.clone());
+    }
+
+    fn spawn_file_op_worker(
+        &mut self,
+        status_label: &'static str,
+        folder_dir: PathBuf,
+        task: impl FnOnce(SourceId) -> FileOpResultKind + Send + 'static,
+    ) {
+        self.next_file_op_id += 1;
+        let op_id = self.next_file_op_id;
+        let source_id = self.source_id;
+        let results = Arc::clone(&self.file_op_results);
+        let proxy = self.proxy.clone();
+        self.active_file_op_id = Some(op_id);
+        self.ui_state.file_op_label = Some(status_label);
+        self.request_redraw();
+
+        let spawn_res = std::thread::Builder::new()
+            .name("quicklime-file-op".to_owned())
+            .spawn(move || {
+                let kind = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    task(source_id)
+                })) {
+                    Ok(res) => res,
+                    Err(_) => FileOpResultKind::PermanentDelete {
+                        entry_id: EntryId::Memory(0),
+                        display_name: "file".to_owned(),
+                        result: Err("unexpected internal error during file operation".to_owned()),
+                    },
+                };
+                if let Ok(mut guard) = results.lock() {
+                    guard.push(FileOpOutcome {
+                        op_id,
+                        source_id,
+                        folder_dir,
+                        kind,
+                    });
+                }
+                let _ = proxy.send_event(AppEvent::FileOpFinished);
+            });
+
+        if let Err(err) = spawn_res {
+            self.active_file_op_id = None;
+            self.ui_state.file_op_label = None;
+            self.ui_state.show_toast(
+                format!("File operation failed: {err}"),
+                Duration::from_secs(3),
+            );
+            self.request_redraw();
+        }
+    }
+
+    fn request_delete_active(&mut self, permanent: bool) {
+        if self.has_file_op_in_flight() || self.ui_state.has_modal() {
+            return;
+        }
+        let Some(source) = &self.source else {
+            return;
+        };
+        if source.archive_format().is_some() {
+            self.ui_state.show_toast(
+                "Deleting images inside an archive is not supported",
+                Duration::from_secs(3),
+            );
+            self.request_redraw();
+            return;
+        }
+        if !source.capabilities().can_delete_entry {
+            self.ui_state.show_toast(
+                "Clipboard images are not backed by a file on disk",
+                Duration::from_secs(3),
+            );
+            self.request_redraw();
+            return;
+        }
+        if source.is_empty() {
+            return;
+        }
+
+        let Some(folder) = &self.active_folder else {
+            return;
+        };
+        let folder_dir = folder.dir_path().to_path_buf();
+        let index = self.active_index.min(folder.len().saturating_sub(1));
+        let Some(entry_id) = folder.entry_id(index) else {
+            return;
+        };
+        let Some(path) = folder.entry_path(index) else {
+            return;
+        };
+        let meta = folder.entry_meta(index);
+        let display_name = meta
+            .as_ref()
+            .map(|m| m.display_name.clone())
+            .unwrap_or_else(|| path.display().to_string());
+        let file_size = meta.and_then(|m| m.byte_size);
+
+        if permanent {
+            self.ui_state.delete_confirm = Some(DeleteConfirmState {
+                entry_id,
+                path,
+                display_name,
+                file_size,
+                reason: PermanentDeleteReason::ExplicitShiftDelete,
+                request_focus: true,
+            });
+            self.request_redraw();
+            return;
+        }
+
+        self.spawn_file_op_worker("Deleting...", folder_dir, move |_| {
+            let result = platform::move_to_recycle_bin(&path);
+            FileOpResultKind::Recycle {
+                entry_id,
+                path,
+                display_name,
+                file_size,
+                result,
+            }
+        });
+    }
+
+    fn confirm_permanent_delete(&mut self) {
+        let Some(confirm) = self.ui_state.delete_confirm.take() else {
+            return;
+        };
+        if self.has_file_op_in_flight() {
+            return;
+        }
+        let Some(folder) = &self.active_folder else {
+            self.request_redraw();
+            return;
+        };
+        if folder.index_of(&confirm.entry_id).is_none() {
+            self.ui_state.show_toast(
+                format!("{} is no longer in the active folder", confirm.display_name),
+                Duration::from_secs(3),
+            );
+            self.request_redraw();
+            return;
+        }
+
+        let folder_dir = folder.dir_path().to_path_buf();
+        let entry_id = confirm.entry_id;
+        let path = confirm.path;
+        let display_name = confirm.display_name;
+        self.spawn_file_op_worker("Deleting...", folder_dir, move |_| {
+            let result = platform::delete_permanently(&path);
+            FileOpResultKind::PermanentDelete {
+                entry_id,
+                display_name,
+                result,
+            }
+        });
+    }
+
+    fn request_restore_last_deleted(&mut self) {
+        if self.has_file_op_in_flight() || self.ui_state.has_modal() {
+            return;
+        }
+        let Some(folder) = &self.active_folder else {
+            return;
+        };
+        let folder_dir = folder.dir_path().to_path_buf();
+        let Some(record) = self.file_undo_stack.pop() else {
+            self.ui_state
+                .show_toast("Nothing to restore", Duration::from_secs(2));
+            self.request_redraw();
+            return;
+        };
+        self.sync_undo_ui_state();
+
+        self.spawn_file_op_worker("Restoring...", folder_dir, move |_| {
+            let result = platform::restore_from_recycle_bin(&record.recycled);
+            FileOpResultKind::Restore { record, result }
+        });
+    }
+
+    fn handle_file_op_finished(&mut self) {
+        let outcomes = {
+            let mut lock = self
+                .file_op_results
+                .lock()
+                .expect("file op results lock poisoned");
+            std::mem::take(&mut *lock)
+        };
+
+        for outcome in outcomes {
+            if self.active_file_op_id == Some(outcome.op_id) {
+                self.active_file_op_id = None;
+                self.ui_state.file_op_label = None;
+            }
+            let same_source = outcome.source_id == self.source_id;
+            let same_folder = self
+                .active_folder
+                .as_ref()
+                .is_some_and(|f| dirs_match(f.dir_path(), &outcome.folder_dir));
+            if !same_source && !same_folder {
+                continue;
+            }
+
+            match outcome.kind {
+                FileOpResultKind::Recycle {
+                    entry_id,
+                    path,
+                    display_name,
+                    file_size,
+                    result,
+                } => match result {
+                    Ok(RecycleOutcome::Recycled(recycled)) => {
+                        self.file_undo_stack.push(DeletedFileRecord {
+                            entry_id: entry_id.clone(),
+                            display_name: display_name.clone(),
+                            recycled,
+                        });
+                        self.sync_undo_ui_state();
+                        self.reconcile_entry_removed(&entry_id, &path, same_source);
+                        self.ui_state.show_toast(
+                            format!("Moved {display_name} to Recycle Bin — Ctrl+Z to undo"),
+                            Duration::from_secs(3),
+                        );
+                    }
+                    Ok(RecycleOutcome::RecycledWithoutRestoreId) => {
+                        self.reconcile_entry_removed(&entry_id, &path, same_source);
+                        self.ui_state.show_toast(
+                            format!(
+                                "Moved {display_name} to Recycle Bin (restore from Windows Recycle Bin)"
+                            ),
+                            Duration::from_secs(4),
+                        );
+                    }
+                    Ok(RecycleOutcome::NotRecyclable(reason)) => {
+                        if same_source && !self.ui_state.has_modal() {
+                            self.ui_state.delete_confirm = Some(DeleteConfirmState {
+                                entry_id,
+                                path,
+                                display_name,
+                                file_size,
+                                reason: PermanentDeleteReason::RecycleBinUnavailable(reason),
+                                request_focus: true,
+                            });
+                        } else {
+                            self.ui_state.show_toast(
+                                format!("{display_name} was not deleted: {reason}"),
+                                Duration::from_secs(3),
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        self.ui_state
+                            .show_toast(format!("Delete failed: {err}"), Duration::from_secs(3));
+                    }
+                },
+                FileOpResultKind::PermanentDelete {
+                    entry_id,
+                    display_name,
+                    result,
+                } => match result {
+                    Ok(()) => {
+                        let dummy_path = match &entry_id {
+                            EntryId::FilePath(p) => p.as_path(),
+                            _ => std::path::Path::new(""),
+                        };
+                        let resolved_id = self
+                            .active_folder
+                            .as_ref()
+                            .and_then(|f| f.entry_id_matching_path(&entry_id, dummy_path))
+                            .unwrap_or_else(|| entry_id.clone());
+                        self.cache.remove_entry(self.source_id, &resolved_id);
+                        self.reconcile_entry_removed(&resolved_id, dummy_path, same_source);
+                        self.ui_state.show_toast(
+                            format!("Permanently deleted {display_name}"),
+                            Duration::from_secs(3),
+                        );
+                    }
+                    Err(err) => {
+                        self.ui_state.show_toast(
+                            format!("Permanent delete failed: {err}"),
+                            Duration::from_secs(3),
+                        );
+                    }
+                },
+                FileOpResultKind::Restore { record, result } => match result {
+                    Ok(restored_path) => {
+                        let Some(folder) = self.active_folder.clone() else {
+                            continue;
+                        };
+                        match folder.with_restored_file(&restored_path) {
+                            Ok((updated, restored_index)) => {
+                                let updated_arc = Arc::new(updated);
+                                let source: Arc<dyn ImageSource> = updated_arc.clone();
+                                self.active_folder = Some(updated_arc);
+                                self.ui_state
+                                    .update_entries_preserving_filter(source.entry_summaries());
+                                self.source = Some(source);
+                                self.select_entry(restored_index);
+                                self.ui_state.show_toast(
+                                    format!("Restored {}", record.display_name),
+                                    Duration::from_secs(2),
+                                );
+                            }
+                            Err(err) => {
+                                self.ui_state.show_toast(
+                                    format!("Restored file could not be loaded: {err}"),
+                                    Duration::from_secs(3),
+                                );
+                            }
+                        }
+                    }
+                    Err(RestoreError::NotFoundInRecycleBin(msg)) => {
+                        self.ui_state.show_toast(
+                            format!("Cannot restore {}: {msg}", record.display_name),
+                            Duration::from_secs(3),
+                        );
+                    }
+                    Err(RestoreError::Collision(msg)) | Err(RestoreError::Other(msg)) => {
+                        let display_name = record.display_name.clone();
+                        self.file_undo_stack.push(record);
+                        self.sync_undo_ui_state();
+                        self.ui_state.show_toast(
+                            format!("Cannot restore {display_name}: {msg}"),
+                            Duration::from_secs(3),
+                        );
+                    }
+                },
+            }
+        }
+
+        self.request_redraw();
+    }
+
+    fn reconcile_entry_removed(
+        &mut self,
+        removed_id: &EntryId,
+        removed_path: &Path,
+        same_source: bool,
+    ) {
+        let Some(folder) = self.active_folder.clone() else {
+            return;
+        };
+        let Some(resolved_id) = folder.entry_id_matching_path(removed_id, removed_path) else {
+            return;
+        };
+        let was_active = self.active_entry_id.as_ref() == Some(&resolved_id);
+        let old_len = folder.len();
+        let removed_idx = folder.index_of(&resolved_id).unwrap_or(self.active_index);
+        let updated = Arc::new(folder.without_entry(&resolved_id));
+        let source: Arc<dyn ImageSource> = updated.clone();
+        self.active_folder = Some(updated.clone());
+        self.ui_state
+            .update_entries_preserving_filter(source.entry_summaries());
+        self.source = Some(source);
+
+        if same_source || was_active {
+            if let Some(next_idx) = next_index_after_delete(removed_idx, old_len) {
+                self.select_entry(next_idx);
+            } else {
+                self.enter_empty_folder_state();
+            }
+        } else if let Some(active_id) = &self.active_entry_id
+            && let Some(new_idx) = updated.index_of(active_id)
+        {
+            self.active_index = new_idx;
+            self.ui_state.entry_index = new_idx;
+            self.ui_state.entry_count = updated.len();
+            self.update_window_title();
+        }
+    }
+
+    fn enter_empty_folder_state(&mut self) {
+        self.active_index = 0;
+        self.active_entry_id = None;
+        self.active_image = None;
+        self.anim = AnimPlayback::default();
+        self.ui_state.active_path = None;
+        self.ui_state.active_full_label = None;
+        self.ui_state.display_name = None;
+        self.ui_state.entry_index = 0;
+        self.ui_state.entry_count = 0;
+        self.ui_state.image_dimensions = None;
+        self.ui_state.file_size = None;
+        self.ui_state.format_name = None;
+        self.ui_state.anim_frame_index = 0;
+        self.ui_state.anim_frame_count = 0;
+        self.ui_state.anim_playing = false;
+        self.ui_state.anim_is_multi_page = false;
+        self.ui_state.loading = false;
+        self.ui_state.error_title = None;
+        self.ui_state.error_message = None;
+        self.cache.cancel_pending();
+        if let Some(gpu) = &mut self.gpu {
+            gpu.frame_renderer.viewport_mut().clear_image();
+        }
+        self.update_window_title();
+    }
+
     fn handle_ui_actions(&mut self, actions: Vec<UiAction>) {
         for action in actions {
             match action {
@@ -1359,6 +1841,13 @@ impl QuicklimeApp {
                 UiAction::ToggleSmooth => self.toggle_smooth(),
                 UiAction::CopyImage => self.copy_active_image_to_clipboard(),
                 UiAction::StartDragOut => self.request_drag_out(),
+                UiAction::DeleteImage => self.request_delete_active(false),
+                UiAction::RestoreLastDeleted => self.request_restore_last_deleted(),
+                UiAction::ConfirmPermanentDelete => self.confirm_permanent_delete(),
+                UiAction::CancelPermanentDelete => {
+                    self.ui_state.delete_confirm = None;
+                    self.request_redraw();
+                }
                 UiAction::ToggleFullscreen => self.toggle_fullscreen(),
                 UiAction::ToggleFilesSidebar => {
                     self.ui_state.files_sidebar_open = !self.ui_state.files_sidebar_open;
@@ -1524,6 +2013,23 @@ impl QuicklimeApp {
             }
             KeyCode::KeyO if !key_event.repeat && self.modifiers.control_key() => {
                 self.request_open_file_dialog();
+                true
+            }
+            KeyCode::Delete
+                if !key_event.repeat
+                    && !self.modifiers.control_key()
+                    && !self.modifiers.alt_key() =>
+            {
+                self.request_delete_active(self.modifiers.shift_key());
+                true
+            }
+            KeyCode::KeyZ
+                if !key_event.repeat
+                    && self.modifiers.control_key()
+                    && !self.modifiers.alt_key()
+                    && !self.modifiers.shift_key() =>
+            {
+                self.request_restore_last_deleted();
                 true
             }
             _ => false,
@@ -1715,6 +2221,7 @@ impl ApplicationHandler<AppEvent> for QuicklimeApp {
             AppEvent::OpenFileDialog => self.open_file_dialog(),
             AppEvent::StartDragOut => self.run_drag_out(),
             AppEvent::ClipboardEncoded => self.handle_clipboard_encoded(),
+            AppEvent::FileOpFinished => self.handle_file_op_finished(),
         }
     }
 

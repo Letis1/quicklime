@@ -1,14 +1,18 @@
 use std::ffi::OsString;
-use std::os::windows::ffi::OsStringExt;
+use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
 use windows::Win32::Foundation::{
-    DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, DRAGDROP_S_USEDEFAULTCURSORS, GlobalFree, HANDLE, HGLOBAL,
-    HWND, RPC_E_CHANGED_MODE, S_OK,
+    DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, DRAGDROP_S_USEDEFAULTCURSORS, E_ABORT, GlobalFree, HANDLE,
+    HGLOBAL, HWND, RPC_E_CHANGED_MODE, S_FALSE, S_OK,
 };
-use windows::Win32::System::Com::IDataObject;
+use windows::Win32::System::Com::{
+    CLSCTX_ALL, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoCreateInstance, CoInitializeEx,
+    CoTaskMemFree, CoUninitialize, IDataObject,
+};
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
     RegisterClipboardFormatW, SetClipboardData,
@@ -22,11 +26,20 @@ use windows::Win32::System::Ole::{
 };
 use windows::Win32::System::SystemServices::{MK_LBUTTON, MK_RBUTTON, MODIFIERKEYS_FLAGS};
 use windows::Win32::UI::Shell::{
-    BHID_DataObject, DragQueryFileW, HDROP, IShellItem, SHCreateItemFromParsingName,
+    BHID_DataObject, BHID_EnumItems, BHID_SFUIObject, CMF_NORMAL, CMINVOKECOMMANDINFO,
+    CMINVOKECOMMANDINFOEX, DragQueryFileW, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOCONFIRMMKDIR,
+    FOF_NOERRORUI, FOF_SILENT, FOFX_ADDUNDORECORD, FOFX_EARLYFAILURE, FOFX_RECYCLEONDELETE,
+    FOLDERID_RecycleBinFolder, FileOperation, HDROP, IContextMenu, IEnumShellItems, IFileOperation,
+    IFileOperationProgressSink, IFileOperationProgressSink_Impl, IShellItem, KF_FLAG_DEFAULT,
+    SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SEE_MASK_UNICODE, SHCreateItemFromParsingName,
+    SHGetKnownFolderItem, SIGDN_FILESYSPATH,
 };
-use windows::core::{BOOL, HRESULT, HSTRING, implement, w};
+use windows::Win32::UI::WindowsAndMessaging::{CreatePopupMenu, DestroyMenu, HMENU};
+use windows::core::{BOOL, HRESULT, HSTRING, PCSTR, PCWSTR, PWSTR, Ref, implement, s, w};
 
-use super::{ClipboardContent, DragOutOutcome, dib_to_rgba};
+use super::{
+    ClipboardContent, DragOutOutcome, RecycleOutcome, RecycledItem, RestoreError, dib_to_rgba,
+};
 
 struct OleScope {
     needs_uninit: bool,
@@ -250,6 +263,489 @@ pub fn start_file_drag_out(path: &Path) -> Result<DragOutOutcome, String> {
     }
 }
 
+const TSF_DELETE_RECYCLE_IF_POSSIBLE: u32 = 0x0000_0080;
+
+fn is_not_recyclable_hr(hr: HRESULT) -> bool {
+    matches!(hr.0 as u32, 0x8027_0035..=0x8027_003A)
+}
+
+struct ComStaGuard {
+    needs_uninit: bool,
+}
+
+impl ComStaGuard {
+    fn new() -> Result<Self, String> {
+        let hr = unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) };
+        if hr == S_OK || hr == S_FALSE {
+            Ok(Self { needs_uninit: true })
+        } else if hr == RPC_E_CHANGED_MODE {
+            Err("Shell file operations require a single-threaded apartment".to_string())
+        } else {
+            Err(format!("CoInitializeEx failed: 0x{:08X}", hr.0 as u32))
+        }
+    }
+}
+
+impl Drop for ComStaGuard {
+    fn drop(&mut self) {
+        if self.needs_uninit {
+            unsafe { CoUninitialize() };
+        }
+    }
+}
+
+struct AdviseGuard<'a> {
+    file_op: &'a IFileOperation,
+    cookie: Option<u32>,
+}
+
+impl Drop for AdviseGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(cookie) = self.cookie.take() {
+            let _ = unsafe { self.file_op.Unadvise(cookie) };
+        }
+    }
+}
+
+fn shell_item_fs_path(item: &IShellItem) -> Option<PathBuf> {
+    let pwstr: PWSTR = unsafe { item.GetDisplayName(SIGDN_FILESYSPATH) }.ok()?;
+    if pwstr.is_null() {
+        return None;
+    }
+    struct PwstrGuard(PWSTR);
+    impl Drop for PwstrGuard {
+        fn drop(&mut self) {
+            unsafe { CoTaskMemFree(Some(self.0.0.cast())) };
+        }
+    }
+    let _guard = PwstrGuard(pwstr);
+    let mut len = 0usize;
+    unsafe {
+        while *pwstr.0.add(len) != 0 {
+            len += 1;
+        }
+        let slice = std::slice::from_raw_parts(pwstr.0, len);
+        Some(PathBuf::from(OsString::from_wide(slice)))
+    }
+}
+
+fn strip_verbatim_prefix(path: &Path) -> PathBuf {
+    let wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    const BACKSLASH: u16 = b'\\' as u16;
+    const QUESTION: u16 = b'?' as u16;
+    if wide.len() >= 4
+        && wide[0] == BACKSLASH
+        && wide[1] == BACKSLASH
+        && wide[2] == QUESTION
+        && wide[3] == BACKSLASH
+    {
+        if wide.len() >= 8
+            && (wide[4] == b'U' as u16 || wide[4] == b'u' as u16)
+            && (wide[5] == b'N' as u16 || wide[5] == b'n' as u16)
+            && (wide[6] == b'C' as u16 || wide[6] == b'c' as u16)
+            && wide[7] == BACKSLASH
+        {
+            let mut unc = Vec::with_capacity(wide.len() - 6);
+            unc.push(BACKSLASH);
+            unc.push(BACKSLASH);
+            unc.extend_from_slice(&wide[8..]);
+            return PathBuf::from(OsString::from_wide(&unc));
+        }
+        return PathBuf::from(OsString::from_wide(&wide[4..]));
+    }
+    path.to_path_buf()
+}
+
+fn fold_ascii_u16(unit: u16) -> u16 {
+    if (b'A' as u16..=b'Z' as u16).contains(&unit) {
+        unit + (b'a' - b'A') as u16
+    } else {
+        unit
+    }
+}
+
+fn paths_eq_windows_utf16(a: &Path, b: &Path) -> bool {
+    let mut wa = a.as_os_str().encode_wide();
+    let mut wb = b.as_os_str().encode_wide();
+    loop {
+        match (wa.next(), wb.next()) {
+            (Some(ua), Some(ub)) => {
+                if fold_ascii_u16(ua) != fold_ascii_u16(ub) {
+                    return false;
+                }
+            }
+            (None, None) => return true,
+            _ => return false,
+        }
+    }
+}
+
+fn classify_recycle_completion(
+    perf_err: Option<HRESULT>,
+    aborted: bool,
+    not_recyclable: bool,
+    delete_hr: Option<HRESULT>,
+    original_path: PathBuf,
+    recycled_path: Option<PathBuf>,
+) -> Result<RecycleOutcome, String> {
+    if not_recyclable
+        || perf_err.is_some_and(is_not_recyclable_hr)
+        || delete_hr.is_some_and(is_not_recyclable_hr)
+    {
+        return Ok(RecycleOutcome::NotRecyclable(
+            "Recycle Bin is unavailable for this location.".to_string(),
+        ));
+    }
+
+    if let Some(hr) = perf_err {
+        return Err(format!(
+            "IFileOperation::PerformOperations failed (0x{:08X})",
+            hr.0 as u32
+        ));
+    }
+    if let Some(hr) = delete_hr
+        && hr.is_err()
+    {
+        return Err(format!("Recycle Bin delete failed (0x{:08X})", hr.0 as u32));
+    }
+    if aborted || delete_hr.is_none() {
+        return Err("Recycle Bin delete was aborted before removing the file".to_string());
+    }
+
+    match recycled_path {
+        Some(recycled_path) => Ok(RecycleOutcome::Recycled(RecycledItem {
+            original_path,
+            recycled_path,
+        })),
+        None => Ok(RecycleOutcome::RecycledWithoutRestoreId),
+    }
+}
+
+#[derive(Default)]
+struct RecycleSinkState {
+    not_recyclable: bool,
+    delete_hr: Option<HRESULT>,
+    recycled_path: Option<PathBuf>,
+}
+
+#[implement(IFileOperationProgressSink)]
+struct RecycleProgressSink {
+    state: Arc<Mutex<RecycleSinkState>>,
+}
+
+impl IFileOperationProgressSink_Impl for RecycleProgressSink_Impl {
+    fn StartOperations(&self) -> windows::core::Result<()> {
+        Ok(())
+    }
+
+    fn FinishOperations(&self, _hrresult: HRESULT) -> windows::core::Result<()> {
+        Ok(())
+    }
+
+    fn PreRenameItem(
+        &self,
+        _dwflags: u32,
+        _psiitem: Ref<'_, IShellItem>,
+        _psznewname: &PCWSTR,
+    ) -> windows::core::Result<()> {
+        Ok(())
+    }
+
+    fn PostRenameItem(
+        &self,
+        _dwflags: u32,
+        _psiitem: Ref<'_, IShellItem>,
+        _psznewname: &PCWSTR,
+        _hrrename: HRESULT,
+        _psinewlycreated: Ref<'_, IShellItem>,
+    ) -> windows::core::Result<()> {
+        Ok(())
+    }
+
+    fn PreMoveItem(
+        &self,
+        _dwflags: u32,
+        _psiitem: Ref<'_, IShellItem>,
+        _psidestinationfolder: Ref<'_, IShellItem>,
+        _psznewname: &PCWSTR,
+    ) -> windows::core::Result<()> {
+        Ok(())
+    }
+
+    fn PostMoveItem(
+        &self,
+        _dwflags: u32,
+        _psiitem: Ref<'_, IShellItem>,
+        _psidestinationfolder: Ref<'_, IShellItem>,
+        _psznewname: &PCWSTR,
+        _hrmove: HRESULT,
+        _psinewlycreated: Ref<'_, IShellItem>,
+    ) -> windows::core::Result<()> {
+        Ok(())
+    }
+
+    fn PreCopyItem(
+        &self,
+        _dwflags: u32,
+        _psiitem: Ref<'_, IShellItem>,
+        _psidestinationfolder: Ref<'_, IShellItem>,
+        _psznewname: &PCWSTR,
+    ) -> windows::core::Result<()> {
+        Ok(())
+    }
+
+    fn PostCopyItem(
+        &self,
+        _dwflags: u32,
+        _psiitem: Ref<'_, IShellItem>,
+        _psidestinationfolder: Ref<'_, IShellItem>,
+        _psznewname: &PCWSTR,
+        _hrcopy: HRESULT,
+        _psinewlycreated: Ref<'_, IShellItem>,
+    ) -> windows::core::Result<()> {
+        Ok(())
+    }
+
+    fn PreDeleteItem(
+        &self,
+        dwflags: u32,
+        _psiitem: Ref<'_, IShellItem>,
+    ) -> windows::core::Result<()> {
+        if (dwflags & TSF_DELETE_RECYCLE_IF_POSSIBLE) == 0 {
+            if let Ok(mut guard) = self.state.lock() {
+                guard.not_recyclable = true;
+            }
+            return Err(E_ABORT.into());
+        }
+        Ok(())
+    }
+
+    fn PostDeleteItem(
+        &self,
+        _dwflags: u32,
+        _psiitem: Ref<'_, IShellItem>,
+        hrdelete: HRESULT,
+        psinewlycreated: Ref<'_, IShellItem>,
+    ) -> windows::core::Result<()> {
+        if let Ok(mut guard) = self.state.lock() {
+            guard.delete_hr = Some(hrdelete);
+            if hrdelete.is_ok() {
+                guard.recycled_path = psinewlycreated.as_ref().and_then(shell_item_fs_path);
+            } else if is_not_recyclable_hr(hrdelete) {
+                guard.not_recyclable = true;
+            }
+        }
+        Ok(())
+    }
+
+    fn PreNewItem(
+        &self,
+        _dwflags: u32,
+        _psidestinationfolder: Ref<'_, IShellItem>,
+        _psznewname: &PCWSTR,
+    ) -> windows::core::Result<()> {
+        Ok(())
+    }
+
+    fn PostNewItem(
+        &self,
+        _dwflags: u32,
+        _psidestinationfolder: Ref<'_, IShellItem>,
+        _psznewname: &PCWSTR,
+        _psztemplatename: &PCWSTR,
+        _dwfileattributes: u32,
+        _hrnew: HRESULT,
+        _psinewitem: Ref<'_, IShellItem>,
+    ) -> windows::core::Result<()> {
+        Ok(())
+    }
+
+    fn UpdateProgress(&self, _iworktotal: u32, _iworksofar: u32) -> windows::core::Result<()> {
+        Ok(())
+    }
+
+    fn ResetTimer(&self) -> windows::core::Result<()> {
+        Ok(())
+    }
+
+    fn PauseTimer(&self) -> windows::core::Result<()> {
+        Ok(())
+    }
+
+    fn ResumeTimer(&self) -> windows::core::Result<()> {
+        Ok(())
+    }
+}
+
+pub fn move_to_recycle_bin(path: &Path) -> Result<RecycleOutcome, String> {
+    if !path.is_file() {
+        return Err(format!("file does not exist: {}", path.display()));
+    }
+
+    let abs_path = strip_verbatim_prefix(
+        &std::path::absolute(path)
+            .map_err(|err| format!("failed to resolve absolute path: {err}"))?,
+    );
+    let _com = ComStaGuard::new()?;
+
+    let parsing_name = HSTRING::from(abs_path.as_os_str());
+    let shell_item: IShellItem = unsafe { SHCreateItemFromParsingName(&parsing_name, None) }
+        .map_err(|err| format!("SHCreateItemFromParsingName failed: {err}"))?;
+
+    let file_op: IFileOperation = unsafe { CoCreateInstance(&FileOperation, None, CLSCTX_ALL) }
+        .map_err(|err| format!("CoCreateInstance(FileOperation) failed: {err}"))?;
+
+    let flags = FOF_ALLOWUNDO
+        | FOFX_RECYCLEONDELETE
+        | FOFX_ADDUNDORECORD
+        | FOFX_EARLYFAILURE
+        | FOF_SILENT
+        | FOF_NOCONFIRMATION
+        | FOF_NOERRORUI
+        | FOF_NOCONFIRMMKDIR;
+    unsafe { file_op.SetOperationFlags(flags) }
+        .map_err(|err| format!("IFileOperation::SetOperationFlags failed: {err}"))?;
+
+    let sink_state = Arc::new(Mutex::new(RecycleSinkState::default()));
+    let sink: IFileOperationProgressSink = RecycleProgressSink {
+        state: Arc::clone(&sink_state),
+    }
+    .into();
+    let cookie = unsafe { file_op.Advise(&sink) }
+        .map_err(|err| format!("IFileOperation::Advise failed: {err}"))?;
+    let _advise_guard = AdviseGuard {
+        file_op: &file_op,
+        cookie: Some(cookie),
+    };
+
+    unsafe { file_op.DeleteItem(&shell_item, None) }
+        .map_err(|err| format!("IFileOperation::DeleteItem failed: {err}"))?;
+
+    let perf_res = unsafe { file_op.PerformOperations() };
+    let aborted = unsafe { file_op.GetAnyOperationsAborted() }
+        .map(|b| b.as_bool())
+        .unwrap_or(false);
+
+    let state = sink_state.lock().expect("recycle sink lock poisoned");
+    classify_recycle_completion(
+        perf_res.err().map(|e| e.code()),
+        aborted,
+        state.not_recyclable,
+        state.delete_hr,
+        abs_path,
+        state.recycled_path.clone(),
+    )
+}
+
+pub fn restore_from_recycle_bin(item: &RecycledItem) -> Result<PathBuf, RestoreError> {
+    if item.original_path.exists() {
+        return Err(RestoreError::Collision(
+            "a file with that name already exists".to_string(),
+        ));
+    }
+    let Some(parent_dir) = item.original_path.parent().filter(|p| p.is_dir()) else {
+        return Err(RestoreError::Other(
+            "original parent folder no longer exists".to_string(),
+        ));
+    };
+    let _ = parent_dir;
+    if item.original_path.file_name().is_none() {
+        return Err(RestoreError::Other(
+            "original file name is missing".to_string(),
+        ));
+    }
+
+    let _com = ComStaGuard::new().map_err(RestoreError::Other)?;
+
+    let rb_folder: IShellItem =
+        unsafe { SHGetKnownFolderItem(&FOLDERID_RecycleBinFolder, KF_FLAG_DEFAULT, None) }
+            .map_err(|err| {
+                RestoreError::Other(format!("SHGetKnownFolderItem(RecycleBin) failed: {err}"))
+            })?;
+    let enum_items: IEnumShellItems = unsafe { rb_folder.BindToHandler(None, &BHID_EnumItems) }
+        .map_err(|err| {
+            RestoreError::Other(format!("BindToHandler(BHID_EnumItems) failed: {err}"))
+        })?;
+
+    let mut matched_item: Option<IShellItem> = None;
+    loop {
+        let mut slot = [None];
+        let mut fetched = 0u32;
+        let hr = unsafe { enum_items.Next(&mut slot, Some(&mut fetched)) };
+        if let Err(err) = hr {
+            return Err(RestoreError::Other(format!(
+                "IEnumShellItems::Next failed: {err}"
+            )));
+        }
+        if fetched == 0 {
+            break;
+        }
+        if let Some(candidate) = slot[0].take()
+            && let Some(fs_path) = shell_item_fs_path(&candidate)
+            && paths_eq_windows_utf16(&fs_path, &item.recycled_path)
+        {
+            matched_item = Some(candidate);
+            break;
+        }
+    }
+
+    let Some(rb_item) = matched_item else {
+        return Err(RestoreError::NotFoundInRecycleBin(
+            "item is no longer in the Recycle Bin".to_string(),
+        ));
+    };
+
+    struct MenuGuard(HMENU);
+    impl Drop for MenuGuard {
+        fn drop(&mut self) {
+            let _ = unsafe { DestroyMenu(self.0) };
+        }
+    }
+
+    let menu: IContextMenu = unsafe { rb_item.BindToHandler(None, &BHID_SFUIObject) }
+        .map_err(|err| RestoreError::Other(format!("BindToHandler(IContextMenu) failed: {err}")))?;
+    let hmenu = unsafe { CreatePopupMenu() }
+        .map_err(|err| RestoreError::Other(format!("CreatePopupMenu failed: {err}")))?;
+    let _menu_guard = MenuGuard(hmenu);
+
+    unsafe { menu.QueryContextMenu(hmenu, 0, 1, 0x7FFF, CMF_NORMAL) }
+        .ok()
+        .map_err(|err| {
+            RestoreError::Other(format!("IContextMenu::QueryContextMenu failed: {err}"))
+        })?;
+
+    let verb_a = s!("undelete");
+    let verb_w = w!("undelete");
+    let info = CMINVOKECOMMANDINFOEX {
+        cbSize: std::mem::size_of::<CMINVOKECOMMANDINFOEX>() as u32,
+        fMask: SEE_MASK_UNICODE | SEE_MASK_FLAG_NO_UI | SEE_MASK_NOASYNC,
+        lpVerb: PCSTR(verb_a.as_ptr()),
+        lpVerbW: PCWSTR(verb_w.as_ptr()),
+        nShow: 0,
+        ..Default::default()
+    };
+
+    unsafe { menu.InvokeCommand((&raw const info).cast::<CMINVOKECOMMANDINFO>()) }
+        .map_err(|err| RestoreError::Other(format!("Recycle Bin undelete failed: {err}")))?;
+
+    if !item.original_path.exists() {
+        for _ in 0..50 {
+            thread::sleep(Duration::from_millis(10));
+            if item.original_path.exists() {
+                break;
+            }
+        }
+    }
+
+    if !item.original_path.exists() {
+        return Err(RestoreError::Other(
+            "restored file did not appear at original location".to_string(),
+        ));
+    }
+
+    Ok(item.original_path.clone())
+}
+
 fn read_clipboard_bytes(format: u32) -> Result<Vec<u8>, String> {
     let handle = unsafe { GetClipboardData(format) }
         .map_err(|err| format!("GetClipboardData(format={format}) failed: {err}"))?;
@@ -292,4 +788,234 @@ fn read_clipboard_hdrop() -> Result<Vec<PathBuf>, String> {
         }
     }
     Ok(paths)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::ffi::OsString;
+    use std::os::windows::ffi::{OsStrExt, OsStringExt};
+    use std::path::{Path, PathBuf};
+
+    use windows::Win32::Foundation::{E_ABORT, E_FAIL, S_OK};
+    use windows::core::HRESULT;
+
+    use super::{
+        classify_recycle_completion, is_not_recyclable_hr, move_to_recycle_bin,
+        paths_eq_windows_utf16, restore_from_recycle_bin, strip_verbatim_prefix,
+    };
+    use crate::platform::{RecycleOutcome, RecycledItem, RestoreError};
+
+    fn utf16_path(units: &[u16]) -> PathBuf {
+        PathBuf::from(OsString::from_wide(units))
+    }
+
+    #[test]
+    fn strip_verbatim_prefix_and_recycle_hr_helpers() {
+        assert_eq!(
+            strip_verbatim_prefix(Path::new(r"\\?\C:\Pics\img.png")),
+            PathBuf::from(r"C:\Pics\img.png")
+        );
+        assert_eq!(
+            strip_verbatim_prefix(Path::new(r"\\?\UNC\server\share\img.png")),
+            PathBuf::from(r"\\server\share\img.png")
+        );
+        assert_eq!(
+            strip_verbatim_prefix(Path::new(r"C:\Pics\img.png")),
+            PathBuf::from(r"C:\Pics\img.png")
+        );
+
+        assert!(is_not_recyclable_hr(HRESULT(0x8027_0035u32 as i32)));
+        assert!(is_not_recyclable_hr(HRESULT(0x8027_003Au32 as i32)));
+        assert!(!is_not_recyclable_hr(HRESULT(0)));
+    }
+
+    #[test]
+    fn verbatim_strip_and_utf16_compare_preserve_unpaired_surrogates() {
+        let suffix: Vec<u16> = "bad_"
+            .encode_utf16()
+            .chain([0xD800, b'.' as u16, b'p' as u16, b'n' as u16, b'g' as u16])
+            .collect();
+
+        let verbatim_local: Vec<u16> = r"\\?\C:\Pics\"
+            .encode_utf16()
+            .chain(suffix.iter().copied())
+            .collect();
+        let expected_local: Vec<u16> = r"C:\Pics\"
+            .encode_utf16()
+            .chain(suffix.iter().copied())
+            .collect();
+        let stripped_local = strip_verbatim_prefix(&utf16_path(&verbatim_local));
+        assert_eq!(
+            stripped_local
+                .as_os_str()
+                .encode_wide()
+                .collect::<Vec<u16>>(),
+            expected_local
+        );
+
+        let verbatim_unc: Vec<u16> = r"\\?\unc\server\share\"
+            .encode_utf16()
+            .chain(suffix.iter().copied())
+            .collect();
+        let expected_unc: Vec<u16> = r"\\server\share\"
+            .encode_utf16()
+            .chain(suffix.iter().copied())
+            .collect();
+        let stripped_unc = strip_verbatim_prefix(&utf16_path(&verbatim_unc));
+        assert_eq!(
+            stripped_unc.as_os_str().encode_wide().collect::<Vec<u16>>(),
+            expected_unc
+        );
+
+        let same_case_folded: Vec<u16> = r"c:\pics\BAD_"
+            .encode_utf16()
+            .chain([0xD800, b'.' as u16, b'P' as u16, b'N' as u16, b'G' as u16])
+            .collect();
+        let different_surrogate: Vec<u16> = r"c:\pics\bad_"
+            .encode_utf16()
+            .chain([0xD801, b'.' as u16, b'p' as u16, b'n' as u16, b'g' as u16])
+            .collect();
+        assert!(paths_eq_windows_utf16(
+            &stripped_local,
+            &utf16_path(&same_case_folded)
+        ));
+        assert!(!paths_eq_windows_utf16(
+            &stripped_local,
+            &utf16_path(&different_surrogate)
+        ));
+    }
+
+    #[test]
+    fn classify_recycle_completion_handles_outcomes_and_recreated_paths() {
+        // Use an existing path (current_exe) to verify Shell S_OK succeeds even if an external
+        // tool immediately recreated the original filename after recycling.
+        let occupied = std::env::current_exe().expect("current exe path");
+        let recycled_dest = PathBuf::from(r"C:\$Recycle.Bin\S-1-5-21\$RTEST.png");
+
+        assert_eq!(
+            classify_recycle_completion(
+                None,
+                false,
+                false,
+                Some(S_OK),
+                occupied.clone(),
+                Some(recycled_dest.clone()),
+            ),
+            Ok(RecycleOutcome::Recycled(RecycledItem {
+                original_path: occupied.clone(),
+                recycled_path: recycled_dest,
+            }))
+        );
+
+        assert_eq!(
+            classify_recycle_completion(None, false, false, Some(S_OK), occupied.clone(), None),
+            Ok(RecycleOutcome::RecycledWithoutRestoreId)
+        );
+
+        assert!(matches!(
+            classify_recycle_completion(Some(E_ABORT), true, true, None, occupied.clone(), None),
+            Ok(RecycleOutcome::NotRecyclable(_))
+        ));
+
+        assert!(matches!(
+            classify_recycle_completion(
+                None,
+                false,
+                false,
+                Some(HRESULT(0x8027_0035u32 as i32)),
+                occupied.clone(),
+                None
+            ),
+            Ok(RecycleOutcome::NotRecyclable(_))
+        ));
+
+        assert!(
+            classify_recycle_completion(None, true, false, Some(S_OK), occupied.clone(), None)
+                .is_err()
+        );
+
+        assert!(
+            classify_recycle_completion(None, false, false, Some(E_FAIL), occupied, None).is_err()
+        );
+    }
+
+    #[test]
+    #[ignore = "exercises real Windows Recycle Bin; run with --ignored"]
+    fn recycle_bin_round_trip_restores_file_and_detects_missing_or_collision() {
+        let unique = format!(
+            "quicklime_recycle_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        let dir = std::env::temp_dir().join(unique);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let file_path = dir.join("sample_recycle.png");
+        let payload = b"quicklime-recycle-payload-12345";
+        std::fs::write(&file_path, payload).expect("write test file");
+
+        let recycled = match move_to_recycle_bin(&file_path).expect("recycle call succeeds") {
+            RecycleOutcome::Recycled(item) => item,
+            RecycleOutcome::RecycledWithoutRestoreId => {
+                panic!("expected $R path when recycling temp file");
+            }
+            RecycleOutcome::NotRecyclable(reason) => {
+                panic!("temp directory should be recyclable, got: {reason}");
+            }
+        };
+        assert!(!file_path.exists(), "original file should be removed");
+        assert!(
+            recycled.recycled_path.exists(),
+            "$R file should exist in Recycle Bin"
+        );
+
+        let restored = restore_from_recycle_bin(&recycled).expect("restore succeeds");
+        assert_eq!(restored, recycled.original_path);
+        assert_eq!(
+            std::fs::read(&file_path).expect("read restored file"),
+            payload
+        );
+        assert!(
+            !recycled.recycled_path.exists(),
+            "$R file should be removed from Recycle Bin after restore"
+        );
+
+        // Removing the restored file clears the path so restoring the stale handle again
+        // must report NotFoundInRecycleBin rather than Collision.
+        std::fs::remove_file(&file_path).expect("remove restored file before stale restore check");
+        assert!(matches!(
+            restore_from_recycle_bin(&recycled),
+            Err(RestoreError::NotFoundInRecycleBin(_))
+        ));
+
+        // Recreate, recycle again, create a colliding file, and verify restore refuses to overwrite it.
+        std::fs::write(&file_path, payload).expect("recreate test file");
+        let recycled_again = match move_to_recycle_bin(&file_path).expect("second recycle") {
+            RecycleOutcome::Recycled(item) => item,
+            RecycleOutcome::RecycledWithoutRestoreId => {
+                panic!("expected $R path on second recycle")
+            }
+            RecycleOutcome::NotRecyclable(reason) => panic!("not recyclable: {reason}"),
+        };
+        std::fs::write(&file_path, b"colliding-file").expect("write colliding file");
+        assert!(matches!(
+            restore_from_recycle_bin(&recycled_again),
+            Err(RestoreError::Collision(_))
+        ));
+        assert_eq!(
+            std::fs::read(&file_path).expect("read colliding file"),
+            b"colliding-file"
+        );
+
+        std::fs::remove_file(&file_path).expect("remove colliding file");
+        restore_from_recycle_bin(&recycled_again).expect("restore after clearing collision");
+        assert_eq!(
+            std::fs::read(&file_path).expect("read restored file"),
+            payload
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

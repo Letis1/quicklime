@@ -13,7 +13,7 @@ pub use memory::MemorySource;
 /// Stable identifier for an image entry independent of its current list/sort position.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum EntryId {
-    /// Filesystem entry keyed by normalized path (lowercased on Windows).
+    /// Filesystem entry keyed by exact native path.
     FilePath(PathBuf),
     /// Archive member keyed by stable backend member ordinal/index.
     ArchiveMember(usize),
@@ -38,13 +38,10 @@ pub struct SourceCapabilities {
     pub can_resort: bool,
 }
 
-/// Normalizes `path` into a case-consistent `EntryId::FilePath` (lowercased on Windows).
+/// Wraps `path` in an `EntryId::FilePath` preserving exact native filename casing and code units
+/// so distinct entries in case-sensitive directories never collide.
 pub fn normalized_path_id(path: &Path) -> EntryId {
-    if cfg!(windows) {
-        EntryId::FilePath(PathBuf::from(path.to_string_lossy().to_ascii_lowercase()))
-    } else {
-        EntryId::FilePath(path.to_path_buf())
-    }
+    EntryId::FilePath(path.to_path_buf())
 }
 
 /// Lightweight metadata describing an entry inside an `ImageSource`.

@@ -11,7 +11,7 @@ use egui::{
 
 use self::icons::{Icon, drag_icon_button, draw_icon, icon_button};
 use crate::render::ZoomMode;
-use crate::source::EntrySummary;
+use crate::source::{EntryId, EntrySummary};
 
 /// High-level actions emitted by the UI chrome and handled by the application controller.
 #[derive(Debug, Clone)]
@@ -28,6 +28,10 @@ pub enum UiAction {
     ToggleSmooth,
     CopyImage,
     StartDragOut,
+    DeleteImage,
+    RestoreLastDeleted,
+    ConfirmPermanentDelete,
+    CancelPermanentDelete,
     ToggleFullscreen,
     ToggleFilesSidebar,
     ToggleInfoPanel,
@@ -47,6 +51,24 @@ pub enum UiAction {
 pub struct Toast {
     pub message: String,
     pub expires_at: Instant,
+}
+
+/// Reason a file deletion requires explicit permanent-delete confirmation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PermanentDeleteReason {
+    ExplicitShiftDelete,
+    RecycleBinUnavailable(String),
+}
+
+/// Modal prompt state confirming permanent deletion of an entry.
+#[derive(Debug, Clone)]
+pub struct DeleteConfirmState {
+    pub entry_id: EntryId,
+    pub path: PathBuf,
+    pub display_name: String,
+    pub file_size: Option<u64>,
+    pub reason: PermanentDeleteReason,
+    pub request_focus: bool,
 }
 
 /// Modal prompt state for unlocking an encrypted archive.
@@ -114,8 +136,12 @@ pub struct UiState {
     pub anim_frame_count: usize,
     pub anim_playing: bool,
     pub anim_is_multi_page: bool,
+    pub can_delete_entry: bool,
+    pub undo_delete_name: Option<String>,
+    pub file_op_label: Option<&'static str>,
     pub toast: Option<Toast>,
     pub password_prompt: Option<PasswordPromptState>,
+    pub delete_confirm: Option<DeleteConfirmState>,
 }
 
 impl Default for UiState {
@@ -155,8 +181,12 @@ impl Default for UiState {
             anim_frame_count: 0,
             anim_playing: false,
             anim_is_multi_page: false,
+            can_delete_entry: false,
+            undo_delete_name: None,
+            file_op_label: None,
             toast: None,
             password_prompt: None,
+            delete_confirm: None,
         }
     }
 }
@@ -164,7 +194,7 @@ impl Default for UiState {
 impl UiState {
     /// Returns true when a modal overlay is currently open.
     pub fn has_modal(&self) -> bool {
-        self.password_prompt.is_some()
+        self.password_prompt.is_some() || self.delete_confirm.is_some()
     }
 
     /// Replaces the entry list and invalidates the lazy `Files` drawer tree cache.
@@ -181,6 +211,19 @@ impl UiState {
         self.file_filter.clear();
         self.cached_filter.clear();
         self.expanded_folders.clear();
+    }
+
+    /// Updates entries in-place while keeping the user's active filter and expanded folders.
+    pub fn update_entries_preserving_filter(&mut self, entries: Vec<EntrySummary>) {
+        self.entry_search_paths = entries
+            .iter()
+            .map(|e| e.display_path.to_ascii_lowercase())
+            .collect();
+        self.entries = entries;
+        self.file_tree.clear();
+        self.file_tree_dirty = true;
+        self.visible_rows.clear();
+        self.visible_rows_dirty = true;
     }
 
     fn ensure_file_tree_ready(&mut self) {
@@ -611,6 +654,50 @@ pub fn build_ui(ui: &mut egui::Ui, state: &mut UiState) -> UiFrameOutput {
                         actions.push(UiAction::StartDragOut);
                     }
 
+                    ui.separator();
+
+                    let can_delete_now = state.can_delete_entry
+                        && state.entry_count > 0
+                        && state.file_op_label.is_none();
+                    let delete_tip = if state.archive_format.is_some() {
+                        "Delete is disabled inside archives"
+                    } else if state.entry_count > 0 && !state.can_delete_entry {
+                        "Delete is only available for files on disk"
+                    } else {
+                        "Move to Recycle Bin (Delete; Shift+Delete for permanent)"
+                    };
+                    if icon_button(
+                        ui,
+                        Icon::Trash,
+                        tool_btn_size,
+                        false,
+                        can_delete_now,
+                        delete_tip,
+                    )
+                    .clicked()
+                    {
+                        actions.push(UiAction::DeleteImage);
+                    }
+
+                    let can_undo_now =
+                        state.undo_delete_name.is_some() && state.file_op_label.is_none();
+                    let undo_tip = match &state.undo_delete_name {
+                        Some(name) => format!("Restore {name} from Recycle Bin (Ctrl+Z)"),
+                        None => "Restore last deleted image (Ctrl+Z)".to_owned(),
+                    };
+                    if icon_button(
+                        ui,
+                        Icon::Undo,
+                        tool_btn_size,
+                        false,
+                        can_undo_now,
+                        &undo_tip,
+                    )
+                    .clicked()
+                    {
+                        actions.push(UiAction::RestoreLastDeleted);
+                    }
+
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
                         if icon_button(
@@ -699,7 +786,9 @@ pub fn build_ui(ui: &mut egui::Ui, state: &mut UiState) -> UiFrameOutput {
                         ui.label(format!("{:.0}%", state.zoom_percent));
                         ui.separator();
 
-                        let status_text = if let Some(opening) = &state.opening_label {
+                        let status_text = if let Some(file_op) = state.file_op_label {
+                            file_op
+                        } else if let Some(opening) = &state.opening_label {
                             opening.as_str()
                         } else if state.loading {
                             "Loading..."
@@ -875,6 +964,25 @@ pub fn build_ui(ui: &mut egui::Ui, state: &mut UiState) -> UiFrameOutput {
                         ui.weak("Decoding...");
                     });
                 });
+            } else if state.source_label.is_some()
+                && state.entry_count == 0
+                && !state.loading
+                && state.error_message.is_none()
+                && state.opening_label.is_none()
+            {
+                ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
+                    ui.vertical_centered(|ui| {
+                        ui.add_space((rect.height() * 0.4).max(0.0));
+                        ui.heading("No images in folder");
+                        ui.add_space(6.0);
+                        let hint = if state.undo_delete_name.is_some() {
+                            "All images were deleted. Press Ctrl+Z to restore."
+                        } else {
+                            "Drop an image, archive, or folder here, or press Ctrl+O to choose a file."
+                        };
+                        ui.weak(hint);
+                    });
+                });
             }
 
             if let Some(toast) = &state.toast {
@@ -900,6 +1008,7 @@ pub fn build_ui(ui: &mut egui::Ui, state: &mut UiState) -> UiFrameOutput {
         .inner;
 
     build_password_modal(ui, state, &mut actions);
+    build_delete_confirm_modal(ui, state, &mut actions);
 
     UiFrameOutput {
         central_rect,
@@ -930,10 +1039,7 @@ fn build_info_panel(ui: &mut egui::Ui, state: &UiState, actions: &mut Vec<UiActi
     ui.separator();
     ui.add_space(4.0);
 
-    if state.active_path.is_some()
-        || state.active_full_label.is_some()
-        || state.source_label.is_some()
-    {
+    if state.active_path.is_some() || state.active_full_label.is_some() {
         egui::Grid::new("info_grid")
             .num_columns(2)
             .spacing([12.0, 5.0])
@@ -1527,6 +1633,93 @@ fn build_password_modal(ui: &egui::Ui, state: &mut UiState, actions: &mut Vec<Ui
             password: prompt.password.clone(),
             resume_entry_index,
         });
+    }
+}
+
+fn build_delete_confirm_modal(ui: &egui::Ui, state: &mut UiState, actions: &mut Vec<UiAction>) {
+    let Some(confirm) = &mut state.delete_confirm else {
+        return;
+    };
+
+    let screen_rect = ui.ctx().content_rect();
+    egui::Area::new(ui.scope_id().with("delete_confirm_backdrop"))
+        .order(egui::Order::Middle)
+        .fade_in(false)
+        .fixed_pos(screen_rect.min)
+        .interactable(true)
+        .show(ui.ctx(), |ui| {
+            let (rect, _) = ui.allocate_exact_size(screen_rect.size(), egui::Sense::click());
+            ui.painter()
+                .rect_filled(rect, 0.0, Color32::from_rgba_unmultiplied(0, 0, 0, 150));
+        });
+
+    let mut confirm_now = false;
+    let mut cancel_now = false;
+
+    egui::Area::new(ui.scope_id().with("delete_confirm_modal"))
+        .order(egui::Order::Foreground)
+        .fade_in(false)
+        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+        .show(ui.ctx(), |ui| {
+            Frame::window(ui.style())
+                .inner_margin(Margin::same(16))
+                .show(ui, |ui| {
+                    ui.set_width(380.0);
+                    ui.strong("Delete Permanently");
+                    ui.separator();
+                    ui.add_space(4.0);
+
+                    if let PermanentDeleteReason::RecycleBinUnavailable(reason) = &confirm.reason {
+                        ui.colored_label(
+                            Color32::from_rgb(235, 185, 95),
+                            format!("{reason} File was not deleted."),
+                        );
+                        ui.add_space(6.0);
+                    }
+
+                    ui.label(format!(
+                        "Permanently delete \"{}\"? This cannot be undone.",
+                        confirm.display_name
+                    ));
+                    ui.add_space(4.0);
+                    ui.weak(confirm.path.display().to_string());
+                    if let Some(bytes) = confirm.file_size {
+                        ui.weak(format!("Size: {}", format_file_size(bytes)));
+                    }
+
+                    if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                        cancel_now = true;
+                    }
+
+                    ui.add_space(12.0);
+                    ui.horizontal(|ui| {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let danger_btn = egui::Button::new(
+                                egui::RichText::new("Delete Permanently").color(Color32::WHITE),
+                            )
+                            .fill(Color32::from_rgb(164, 48, 48))
+                            .stroke(Stroke::new(1.0, Color32::from_rgb(205, 80, 80)));
+                            if ui.add(danger_btn).clicked() {
+                                confirm_now = true;
+                            }
+
+                            let cancel_resp = ui.button("Cancel");
+                            if confirm.request_focus {
+                                cancel_resp.request_focus();
+                                confirm.request_focus = false;
+                            }
+                            if cancel_resp.clicked() {
+                                cancel_now = true;
+                            }
+                        });
+                    });
+                });
+        });
+
+    if cancel_now {
+        actions.push(UiAction::CancelPermanentDelete);
+    } else if confirm_now {
+        actions.push(UiAction::ConfirmPermanentDelete);
     }
 }
 

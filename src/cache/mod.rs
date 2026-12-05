@@ -296,6 +296,40 @@ impl ImageCache {
         self.evict_if_needed(&key);
     }
 
+    /// Evicts all cached revisions matching `(source_id, entry_id)` (e.g. after permanent deletion).
+    pub fn remove_entry(&mut self, source_id: SourceId, entry_id: &EntryId) {
+        let doomed: Vec<CacheKey> = self
+            .entries
+            .keys()
+            .filter(|k| k.source_id == source_id && &k.entry_id == entry_id)
+            .cloned()
+            .collect();
+        for key in doomed {
+            if let Some(removed) = self.entries.remove(&key) {
+                self.total_bytes = self.total_bytes.saturating_sub(removed.bytes);
+            }
+            if self.latest_key.as_ref() == Some(&key) {
+                self.latest_key = None;
+            }
+        }
+    }
+
+    /// Cancels all queued background decode and prefetch jobs without evicting cached entries.
+    pub fn cancel_pending(&mut self) {
+        self.shared
+            .current_generation
+            .fetch_add(1, Ordering::SeqCst);
+        let mut queue = self
+            .shared
+            .queue
+            .lock()
+            .expect("decode queue lock poisoned");
+        queue.active_key = None;
+        for job in queue.jobs.drain(..) {
+            self.in_flight.remove(&job.key);
+        }
+    }
+
     fn next_tick(&mut self) -> u64 {
         self.access_tick += 1;
         self.access_tick

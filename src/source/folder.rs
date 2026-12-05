@@ -29,9 +29,103 @@ pub struct FolderSource {
 
 impl FolderSource {
     /// Returns the watched directory path backing this folder source.
-    #[allow(dead_code)]
     pub fn dir_path(&self) -> &Path {
         &self.dir
+    }
+
+    /// Returns a new `FolderSource` snapshot with `id` removed while preserving sort order.
+    pub fn without_entry(&self, id: &EntryId) -> Self {
+        let entries: Vec<FolderEntry> = self
+            .entries
+            .iter()
+            .filter(|e| &e.id != id)
+            .cloned()
+            .collect();
+        let id_to_index = entries
+            .iter()
+            .enumerate()
+            .map(|(idx, entry)| (entry.id.clone(), idx))
+            .collect();
+        Self {
+            dir: self.dir.clone(),
+            label: self.label.clone(),
+            entries,
+            id_to_index,
+        }
+    }
+
+    /// Returns a new `FolderSource` snapshot with `path` inserted in natural sort order,
+    /// along with the inserted entry's index.
+    pub fn with_restored_file(&self, path: &Path) -> Result<(Self, usize), String> {
+        let meta = std::fs::metadata(path)
+            .map_err(|err| format!("failed to stat restored file {}: {err}", path.display()))?;
+        if !meta.is_file() {
+            return Err(format!(
+                "restored path is not a regular file: {}",
+                path.display()
+            ));
+        }
+
+        let entry_path = match path.file_name() {
+            Some(file_name) => self.dir.join(file_name),
+            None => path.to_path_buf(),
+        };
+        let name = entry_path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| entry_path.display().to_string());
+        let ext = entry_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(str::to_ascii_lowercase);
+        let id = normalized_path_id(&entry_path);
+        let new_entry = FolderEntry {
+            id: id.clone(),
+            path: entry_path,
+            name,
+            extension: ext,
+            byte_size: Some(meta.len()),
+            modified: meta.modified().ok(),
+        };
+
+        let mut entries: Vec<FolderEntry> = self
+            .entries
+            .iter()
+            .filter(|e| e.id != id)
+            .cloned()
+            .collect();
+        let insert_idx = entries
+            .binary_search_by(|existing| natural_cmp(&existing.name, &new_entry.name))
+            .unwrap_or_else(|idx| idx);
+        entries.insert(insert_idx, new_entry);
+
+        let id_to_index = entries
+            .iter()
+            .enumerate()
+            .map(|(idx, entry)| (entry.id.clone(), idx))
+            .collect();
+
+        Ok((
+            Self {
+                dir: self.dir.clone(),
+                label: self.label.clone(),
+                entries,
+                id_to_index,
+            },
+            insert_idx,
+        ))
+    }
+
+    /// Resolves `id` or an exact native filename match from `path` in this snapshot.
+    pub fn entry_id_matching_path(&self, id: &EntryId, path: &Path) -> Option<EntryId> {
+        if self.id_to_index.contains_key(id) {
+            return Some(id.clone());
+        }
+        let file_name = path.file_name()?;
+        self.entries
+            .iter()
+            .find(|e| e.path.file_name() == Some(file_name))
+            .map(|e| e.id.clone())
     }
     /// Opens `path` (a file or directory) and returns the folder source plus the initial entry index.
     pub fn open(path: &Path) -> Result<(Self, usize), String> {
@@ -126,7 +220,8 @@ impl FolderSource {
         let active_index = match target_file.as_deref() {
             Some(target) => entries
                 .iter()
-                .position(|e| paths_match(&e.path, target))
+                .position(|e| e.path == target)
+                .or_else(|| entries.iter().position(|e| paths_match(&e.path, target)))
                 .ok_or_else(|| format!("file not found: {}", target.display()))?,
             None => 0,
         };
@@ -309,5 +404,123 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn folder_source_without_entry_and_with_restored_file_preserve_order() {
+        use crate::source::ImageSource;
+
+        let unique = format!(
+            "quicklime_folder_snapshot_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        let dir = std::env::temp_dir().join(unique);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let a_path = dir.join("img2.png");
+        let b_path = dir.join("img10.png");
+        let c_path = dir.join("img100.png");
+        std::fs::write(&a_path, b"a").expect("write a");
+        std::fs::write(&b_path, b"b").expect("write b");
+        std::fs::write(&c_path, b"c").expect("write c");
+
+        let (src, _) = FolderSource::open(&a_path).expect("open folder");
+        assert_eq!(src.len(), 3);
+        let b_id = src.entry_id(1).expect("b id");
+
+        let removed = src.without_entry(&b_id);
+        assert_eq!(removed.len(), 2);
+        assert_eq!(removed.index_of(&b_id), None);
+        assert_eq!(removed.entry_meta(1).unwrap().display_name, "img100.png");
+
+        // Deleting down to zero produces a valid empty snapshot.
+        let a_id = removed.entry_id(0).unwrap();
+        let c_id = removed.entry_id(1).unwrap();
+        let empty = removed.without_entry(&a_id).without_entry(&c_id);
+        assert_eq!(empty.len(), 0);
+
+        // Restoring b_path puts it back at index 1 in natural order.
+        let (restored, idx) = removed.with_restored_file(&b_path).expect("restore b");
+        assert_eq!(idx, 1);
+        assert_eq!(restored.len(), 3);
+        assert_eq!(restored.index_of(&b_id), Some(1));
+        assert_eq!(restored.entry_meta(1).unwrap().display_name, "img10.png");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn folder_source_keeps_case_sensitive_siblings_distinct() {
+        use std::collections::HashMap;
+        use std::path::PathBuf;
+
+        use super::{FolderEntry, normalized_path_id};
+        use crate::source::ImageSource;
+
+        let dir = PathBuf::from(r"C:\case_sensitive_dir");
+        let upper_path = dir.join("Photo.png");
+        let lower_path = dir.join("photo.png");
+
+        let upper_id = normalized_path_id(&upper_path);
+        let lower_id = normalized_path_id(&lower_path);
+        assert_ne!(upper_id, lower_id);
+
+        let entries = vec![
+            FolderEntry {
+                id: upper_id.clone(),
+                path: upper_path.clone(),
+                name: "Photo.png".to_owned(),
+                extension: Some("png".to_owned()),
+                byte_size: Some(1024),
+                modified: None,
+            },
+            FolderEntry {
+                id: lower_id.clone(),
+                path: lower_path.clone(),
+                name: "photo.png".to_owned(),
+                extension: Some("png".to_owned()),
+                byte_size: Some(1024),
+                modified: None,
+            },
+        ];
+        let id_to_index = entries
+            .iter()
+            .enumerate()
+            .map(|(i, e)| (e.id.clone(), i))
+            .collect::<HashMap<_, _>>();
+        let src = FolderSource {
+            dir,
+            label: r"C:\case_sensitive_dir".to_owned(),
+            entries,
+            id_to_index,
+        };
+
+        assert_eq!(src.index_of(&upper_id), Some(0));
+        assert_eq!(src.index_of(&lower_id), Some(1));
+        assert_eq!(
+            src.entry_id_matching_path(&upper_id, &upper_path),
+            Some(upper_id.clone())
+        );
+        assert_eq!(
+            src.entry_id_matching_path(&lower_id, &lower_path),
+            Some(lower_id.clone())
+        );
+
+        let without_upper = src.without_entry(&upper_id);
+        assert_eq!(without_upper.len(), 1);
+        assert_eq!(without_upper.index_of(&upper_id), None);
+        assert_eq!(without_upper.index_of(&lower_id), Some(0));
+        assert_eq!(
+            without_upper.entry_meta(0).unwrap().display_name,
+            "photo.png"
+        );
+        // Removing Photo.png must not fall back to matching photo.png by case-insensitive name.
+        assert_eq!(
+            without_upper.entry_id_matching_path(&upper_id, &upper_path),
+            None
+        );
     }
 }

@@ -1,6 +1,7 @@
 mod app;
 mod cache;
 mod codec;
+mod ops;
 mod platform;
 mod render;
 mod source;
