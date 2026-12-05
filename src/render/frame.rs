@@ -220,6 +220,25 @@ mod tests {
         sample_image: Option<(u32, u32, &[u8])>,
         transform: ViewportTransform,
     ) -> (Vec<u8>, crate::render::ViewportRect) {
+        let (rgba, rect, _) = render_offscreen_frame_with_max_dim(
+            width,
+            height,
+            ui_state,
+            sample_image,
+            transform,
+            None,
+        );
+        (rgba, rect)
+    }
+
+    fn render_offscreen_frame_with_max_dim(
+        width: u32,
+        height: u32,
+        ui_state: &mut UiState,
+        sample_image: Option<(u32, u32, &[u8])>,
+        transform: ViewportTransform,
+        max_dim_override: Option<u32>,
+    ) -> (Vec<u8>, crate::render::ViewportRect, usize) {
         let (device, queue) = create_headless_device();
         let format = wgpu::TextureFormat::Rgba8UnormSrgb;
 
@@ -243,12 +262,18 @@ mod tests {
         ui::apply_theme(&egui_ctx);
 
         let mut renderer = FrameRenderer::new(&device, &queue, format);
+        if max_dim_override.is_some() {
+            renderer
+                .viewport_mut()
+                .set_max_texture_dim_override(max_dim_override);
+        }
         if let Some((img_w, img_h, rgba)) = sample_image {
             renderer
                 .viewport_mut()
                 .set_image(&device, &queue, img_w, img_h, rgba)
                 .expect("offscreen sample image upload failed");
         }
+        let tile_count = renderer.viewport_mut().tile_count();
 
         let mut last_rect = crate::render::ViewportRect::default();
         for _ in 0..2 {
@@ -346,7 +371,7 @@ mod tests {
         drop(mapped);
         readback.unmap();
 
-        (rgba, last_rect)
+        (rgba, last_rect, tile_count)
     }
 
     fn maybe_dump_png(name: &str, width: u32, height: u32, rgba: &[u8]) {
@@ -1463,5 +1488,131 @@ mod tests {
             lumas[0] > lumas[3] + 50,
             "expected distinct quadrant luminances, got {lumas:?}"
         );
+    }
+
+    #[test]
+    fn headless_tiled_viewport_matches_single_texture_seamlessly() {
+        use crate::render::ZoomMode;
+
+        let vp_w = 320u32;
+        let vp_h = 240u32;
+        let img_w = 160u32;
+        let img_h = 96u32;
+
+        let mut rgba_img = Vec::with_capacity((img_w * img_h * 4) as usize);
+        for y in 0..img_h {
+            for x in 0..img_w {
+                let on_seam_col = x == 47 || x == 48 || x == 95 || x == 96 || x == 143 || x == 144;
+                let on_seam_row = y == 47 || y == 48;
+                let (r, g, b) = if on_seam_col || on_seam_row {
+                    (245, 220, 40)
+                } else {
+                    (
+                        ((x * 255) / img_w) as u8,
+                        ((y * 255) / img_h) as u8,
+                        (((x + y) * 180) / (img_w + img_h)) as u8,
+                    )
+                };
+                let a = if y >= 72 && (80..128).contains(&x) {
+                    160
+                } else {
+                    255
+                };
+                rgba_img.extend_from_slice(&[r, g, b, a]);
+            }
+        }
+
+        let cases = [
+            ("1to1_panned", 1.0f32, [-24.0f32, -10.0], true, 0u8),
+            ("bilinear_zoomed_in", 2.5f32, [15.0f32, -12.0], true, 1u8),
+            ("catmull_zoomed_out", 0.6f32, [0.0f32, 0.0], true, 2u8),
+        ];
+
+        for (label, zoom, pan_offset, smooth, max_tol) in cases {
+            let mut single_state = UiState {
+                fullscreen: true,
+                active_path: Some(PathBuf::from("huge_panorama.png")),
+                image_dimensions: Some((img_w, img_h)),
+                zoom_mode: ZoomMode::Manual(zoom),
+                viewport_pan_offset: pan_offset,
+                ..Default::default()
+            };
+            let mut tiled_state = UiState {
+                fullscreen: true,
+                active_path: Some(PathBuf::from("huge_panorama.png")),
+                image_dimensions: Some((img_w, img_h)),
+                zoom_mode: ZoomMode::Manual(zoom),
+                viewport_pan_offset: pan_offset,
+                ..Default::default()
+            };
+
+            let xform = ViewportTransform {
+                zoom,
+                pan_offset,
+                smooth,
+                monochrome: false,
+            };
+            let (single_rgba, _, single_tiles) = render_offscreen_frame_with_max_dim(
+                vp_w,
+                vp_h,
+                &mut single_state,
+                Some((img_w, img_h, &rgba_img)),
+                xform,
+                None,
+            );
+            let (tiled_rgba, _, tiled_tiles) = render_offscreen_frame_with_max_dim(
+                vp_w,
+                vp_h,
+                &mut tiled_state,
+                Some((img_w, img_h, &rgba_img)),
+                xform,
+                Some(64),
+            );
+            assert_eq!(single_tiles, 0);
+            assert_eq!(
+                tiled_tiles, 8,
+                "expected 4x2 tile grid for 160x96 at limit 64"
+            );
+
+            let max_diff = single_rgba
+                .iter()
+                .zip(tiled_rgba.iter())
+                .map(|(&a, &b)| a.abs_diff(b))
+                .max()
+                .unwrap_or(0);
+            assert!(
+                max_diff <= max_tol,
+                "{label}: tiled max_diff={max_diff} exceeded tolerance {max_tol}"
+            );
+
+            if label == "bilinear_zoomed_in" {
+                maybe_dump_png("tiled_viewport", vp_w, vp_h, &tiled_rgba);
+            }
+        }
+
+        // Overview zoom (zoom = 0.25 <= overview_scale 0.4) falls back cleanly to overview texture.
+        let mut ov_state = UiState {
+            fullscreen: true,
+            active_path: Some(PathBuf::from("huge_panorama.png")),
+            image_dimensions: Some((img_w, img_h)),
+            zoom_mode: ZoomMode::Manual(0.25),
+            ..Default::default()
+        };
+        let (ov_rgba, _, ov_tiles) = render_offscreen_frame_with_max_dim(
+            vp_w,
+            vp_h,
+            &mut ov_state,
+            Some((img_w, img_h, &rgba_img)),
+            ViewportTransform {
+                zoom: 0.25,
+                pan_offset: [0.0, 0.0],
+                smooth: true,
+                monochrome: false,
+            },
+            Some(64),
+        );
+        assert_eq!(ov_tiles, 8);
+        let center_idx = ((vp_h as usize / 2) * vp_w as usize + (vp_w as usize / 2)) * 4;
+        assert!(ov_rgba[center_idx] > 20 || ov_rgba[center_idx + 1] > 20);
     }
 }

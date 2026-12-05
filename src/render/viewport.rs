@@ -335,8 +335,21 @@ struct ViewportUniforms {
     image_size: [f32; 2],
     pan_offset: [f32; 2],
     zoom: f32,
-    /// Bit 0 = has_image, Bit 1 = smooth scaling, Bit 2 = monochrome Rec.709 luma.
+    /// Bit 0 = has_image, Bit 1 = smooth scaling, Bit 2 = monochrome Rec.709 luma, Bit 3 = tiled detail.
     flags: u32,
+    tile_origin: [f32; 2],
+    tile_size: [f32; 2],
+    tile_apron: [f32; 2],
+    _pad: [f32; 2],
+}
+
+struct GpuTile {
+    origin: [u32; 2],
+    size: [u32; 2],
+    apron: [u32; 2],
+    _texture: wgpu::Texture,
+    uniform_buffer: wgpu::Buffer,
+    bind_group: wgpu::BindGroup,
 }
 
 /// Renders the active image inside the unobstructed central viewport rectangle.
@@ -351,6 +364,10 @@ pub struct ViewportRenderer {
     texture_size: [u32; 2],
     image_size: [u32; 2],
     has_image: bool,
+    tiles: Vec<GpuTile>,
+    overview_scale: f32,
+    #[cfg(test)]
+    max_texture_dim_override: Option<u32>,
 }
 
 impl ViewportRenderer {
@@ -479,11 +496,37 @@ impl ViewportRenderer {
             texture_size: [1, 1],
             image_size: [1, 1],
             has_image: false,
+            tiles: Vec::new(),
+            overview_scale: 1.0,
+            #[cfg(test)]
+            max_texture_dim_override: None,
         }
     }
 
-    /// Uploads a new RGBA8 image texture to the GPU, downscaling if larger than the device texture limit.
-    /// Returns `Some((tex_w, tex_h))` if the GPU texture had to be downscaled.
+    #[cfg(test)]
+    pub fn set_max_texture_dim_override(&mut self, limit: Option<u32>) {
+        self.max_texture_dim_override = limit;
+    }
+
+    #[cfg(test)]
+    pub fn tile_count(&self) -> usize {
+        self.tiles.len()
+    }
+
+    fn effective_max_dim(&self, device: &wgpu::Device) -> u32 {
+        let hw = device.limits().max_texture_dimension_2d;
+        #[cfg(test)]
+        {
+            self.max_texture_dim_override.map_or(hw, |lim| lim.min(hw))
+        }
+        #[cfg(not(test))]
+        {
+            hw
+        }
+    }
+
+    /// Uploads a new RGBA8 image to the GPU, using full-resolution apron-padded GPU tiles when
+    /// dimensions exceed the hardware texture limit so zooming in keeps full native detail.
     pub fn set_image(
         &mut self,
         device: &wgpu::Device,
@@ -497,17 +540,152 @@ impl ViewportRenderer {
             return Ok(None);
         }
 
-        let max_dim = device.limits().max_texture_dimension_2d;
-        let (tex_w, tex_h, pixels) = prepare_texture_pixels(width, height, rgba, max_dim)?;
+        let max_dim = self.effective_max_dim(device);
+        if width <= max_dim && height <= max_dim {
+            let (tex_w, tex_h, pixels) = prepare_texture_pixels(width, height, rgba, max_dim)?;
+            let mip_level_count = tex_w.max(tex_h).ilog2() + 1;
+            let texture = Self::create_rgba_texture(
+                device,
+                queue,
+                "viewport_image_texture",
+                tex_w,
+                tex_h,
+                mip_level_count,
+                &pixels,
+            );
+            let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+            self.bind_group = Self::create_bind_group(
+                device,
+                &self.bind_group_layout,
+                &self.uniform_buffer,
+                &view,
+                &self.linear_sampler,
+                &self.nearest_sampler,
+            );
+            self.active_texture = Some(texture);
+            self.texture_size = [tex_w, tex_h];
+            self.image_size = [width, height];
+            self.has_image = true;
+            self.tiles.clear();
+            self.overview_scale = 1.0;
+            return Ok(None);
+        }
 
-        let mip_level_count = tex_w.max(tex_h).ilog2() + 1;
+        // Oversized image: upload an overview proxy plus a grid of full-res apron-padded tiles.
+        let overview_limit = max_dim.min(4096);
+        let (ov_w, ov_h, ov_pixels) = prepare_texture_pixels(width, height, rgba, overview_limit)?;
+        let ov_mips = ov_w.max(ov_h).ilog2() + 1;
+        let ov_texture = Self::create_rgba_texture(
+            device,
+            queue,
+            "viewport_overview_texture",
+            ov_w,
+            ov_h,
+            ov_mips,
+            &ov_pixels,
+        );
+        let ov_view = ov_texture.create_view(&wgpu::TextureViewDescriptor::default());
+        self.bind_group = Self::create_bind_group(
+            device,
+            &self.bind_group_layout,
+            &self.uniform_buffer,
+            &ov_view,
+            &self.linear_sampler,
+            &self.nearest_sampler,
+        );
+        self.active_texture = Some(ov_texture);
+        self.texture_size = [ov_w, ov_h];
+        self.overview_scale = (ov_w as f32 / width as f32).max(ov_h as f32 / height as f32);
+
+        let apron = if max_dim >= 64 { 8 } else { 4 };
+        let tile_step = ((max_dim.saturating_sub(apron * 2)) & !7).clamp(16, 2048);
+        let max_tile_mips = if apron >= 8 { 4u32 } else { 3u32 };
+
+        let mut new_tiles = Vec::new();
+        let src_w = width as usize;
+        let mut ty = 0u32;
+        while ty < height {
+            let tile_h = (height - ty).min(tile_step);
+            let apron_t = ty.min(apron);
+            let apron_b = (height - (ty + tile_h)).min(apron);
+            let copy_y0 = (ty - apron_t) as usize;
+            let copy_h = (apron_t + tile_h + apron_b) as usize;
+
+            let mut tx = 0u32;
+            while tx < width {
+                let tile_w = (width - tx).min(tile_step);
+                let apron_l = tx.min(apron);
+                let apron_r = (width - (tx + tile_w)).min(apron);
+                let copy_x0 = (tx - apron_l) as usize;
+                let copy_w = (apron_l + tile_w + apron_r) as usize;
+
+                let mut tile_rgba = Vec::with_capacity(copy_w * copy_h * 4);
+                for row in copy_y0..(copy_y0 + copy_h) {
+                    let row_start = (row * src_w + copy_x0) * 4;
+                    tile_rgba.extend_from_slice(&rgba[row_start..row_start + copy_w * 4]);
+                }
+
+                let mips = ((copy_w as u32).min(copy_h as u32).ilog2() + 1).min(max_tile_mips);
+                let tile_tex = Self::create_rgba_texture(
+                    device,
+                    queue,
+                    "viewport_tile_texture",
+                    copy_w as u32,
+                    copy_h as u32,
+                    mips,
+                    &tile_rgba,
+                );
+                let tile_view = tile_tex.create_view(&wgpu::TextureViewDescriptor::default());
+                let tile_uniform = device.create_buffer(&wgpu::BufferDescriptor {
+                    label: Some("viewport_tile_uniforms"),
+                    size: std::mem::size_of::<ViewportUniforms>() as u64,
+                    usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                    mapped_at_creation: false,
+                });
+                let tile_bg = Self::create_bind_group(
+                    device,
+                    &self.bind_group_layout,
+                    &tile_uniform,
+                    &tile_view,
+                    &self.linear_sampler,
+                    &self.nearest_sampler,
+                );
+                new_tiles.push(GpuTile {
+                    origin: [tx, ty],
+                    size: [tile_w, tile_h],
+                    apron: [apron_l, apron_t],
+                    _texture: tile_tex,
+                    uniform_buffer: tile_uniform,
+                    bind_group: tile_bg,
+                });
+
+                tx += tile_step;
+            }
+            ty += tile_step;
+        }
+
+        self.tiles = new_tiles;
+        self.image_size = [width, height];
+        self.has_image = true;
+        Ok(None)
+    }
+
+    fn create_rgba_texture(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        label: &str,
+        tex_w: u32,
+        tex_h: u32,
+        mip_level_count: u32,
+        pixels: &[u8],
+    ) -> wgpu::Texture {
         let size = wgpu::Extent3d {
             width: tex_w,
             height: tex_h,
             depth_or_array_layers: 1,
         };
         let texture = device.create_texture(&wgpu::TextureDescriptor {
-            label: Some("viewport_image_texture"),
+            label: Some(label),
             size,
             mip_level_count,
             sample_count: 1,
@@ -516,24 +694,8 @@ impl ViewportRenderer {
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
         });
-
-        Self::write_rgba_mips(queue, &texture, tex_w, tex_h, &pixels);
-
-        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        self.bind_group = Self::create_bind_group(
-            device,
-            &self.bind_group_layout,
-            &self.uniform_buffer,
-            &view,
-            &self.linear_sampler,
-            &self.nearest_sampler,
-        );
-        self.active_texture = Some(texture);
-        self.texture_size = [tex_w, tex_h];
-        self.image_size = [width, height];
-        self.has_image = true;
-
-        Ok(((tex_w, tex_h) != (width, height)).then_some((tex_w, tex_h)))
+        Self::write_rgba_mips(queue, &texture, tex_w, tex_h, mip_level_count, pixels);
+        texture
     }
 
     /// Reuses the existing GPU texture when dimensions match, or allocates a new one otherwise.
@@ -545,16 +707,20 @@ impl ViewportRenderer {
         height: u32,
         rgba: &[u8],
     ) -> Result<Option<(u32, u32)>, String> {
-        let max_dim = device.limits().max_texture_dimension_2d;
-        let (tex_w, tex_h, pixels) = prepare_texture_pixels(width, height, rgba, max_dim)?;
+        let max_dim = self.effective_max_dim(device);
+        if !self.tiles.is_empty() || width > max_dim || height > max_dim {
+            return self.set_image(device, queue, width, height, rgba);
+        }
 
+        let (tex_w, tex_h, pixels) = prepare_texture_pixels(width, height, rgba, max_dim)?;
         if self.has_image
             && self.texture_size == [tex_w, tex_h]
             && let Some(texture) = &self.active_texture
         {
-            Self::write_rgba_mips(queue, texture, tex_w, tex_h, &pixels);
+            let mip_count = tex_w.max(tex_h).ilog2() + 1;
+            Self::write_rgba_mips(queue, texture, tex_w, tex_h, mip_count, &pixels);
             self.image_size = [width, height];
-            return Ok(((tex_w, tex_h) != (width, height)).then_some((tex_w, tex_h)));
+            return Ok(None);
         }
 
         self.set_image(device, queue, width, height, rgba)
@@ -563,6 +729,7 @@ impl ViewportRenderer {
     /// Marks the viewport as empty so only the backdrop is rendered.
     pub fn clear_image(&mut self) {
         self.has_image = false;
+        self.tiles.clear();
     }
 
     fn write_rgba_mips(
@@ -570,10 +737,10 @@ impl ViewportRenderer {
         texture: &wgpu::Texture,
         width: u32,
         height: u32,
+        mip_count: u32,
         rgba: &[u8],
     ) {
         Self::write_mip_level(queue, texture, 0, width, height, rgba);
-        let mip_count = width.max(height).ilog2() + 1;
         if mip_count <= 1 {
             return;
         }
@@ -635,16 +802,80 @@ impl ViewportRenderer {
             return;
         }
 
-        let uniforms = ViewportUniforms {
+        let base_flags = u32::from(self.has_image)
+            | (u32::from(transform.smooth) << 1)
+            | (u32::from(transform.monochrome) << 2);
+
+        let overview_uniforms = ViewportUniforms {
             viewport_size: [rect.width as f32, rect.height as f32],
             image_size: [self.image_size[0] as f32, self.image_size[1] as f32],
             pan_offset: transform.pan_offset,
             zoom: transform.zoom,
-            flags: u32::from(self.has_image)
-                | (u32::from(transform.smooth) << 1)
-                | (u32::from(transform.monochrome) << 2),
+            flags: base_flags,
+            tile_origin: [0.0, 0.0],
+            tile_size: [self.image_size[0] as f32, self.image_size[1] as f32],
+            tile_apron: [0.0, 0.0],
+            _pad: [0.0, 0.0],
         };
-        queue.write_buffer(&self.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
+        queue.write_buffer(
+            &self.uniform_buffer,
+            0,
+            bytemuck::bytes_of(&overview_uniforms),
+        );
+
+        let use_tiles =
+            self.has_image && !self.tiles.is_empty() && transform.zoom > self.overview_scale;
+
+        let mut visible_tiles: Vec<(usize, [u32; 4])> = Vec::new();
+        if use_tiles {
+            let vp_w = rect.width as f32;
+            let vp_h = rect.height as f32;
+            let scaled_w = self.image_size[0] as f32 * transform.zoom;
+            let scaled_h = self.image_size[1] as f32 * transform.zoom;
+            let is_one_to_one = (transform.zoom - 1.0).abs() < 0.0001;
+            let raw_tl_x = vp_w * 0.5 + transform.pan_offset[0] - scaled_w * 0.5;
+            let raw_tl_y = vp_h * 0.5 + transform.pan_offset[1] - scaled_h * 0.5;
+            let (tl_x, tl_y) = if is_one_to_one || !transform.smooth {
+                ((raw_tl_x + 0.5).floor(), (raw_tl_y + 0.5).floor())
+            } else {
+                (raw_tl_x, raw_tl_y)
+            };
+
+            for (idx, tile) in self.tiles.iter().enumerate() {
+                let s_min_x = tl_x + tile.origin[0] as f32 * transform.zoom;
+                let s_min_y = tl_y + tile.origin[1] as f32 * transform.zoom;
+                let s_max_x = tl_x + (tile.origin[0] + tile.size[0]) as f32 * transform.zoom;
+                let s_max_y = tl_y + (tile.origin[1] + tile.size[1]) as f32 * transform.zoom;
+
+                let sc_x0 = s_min_x.floor().max(0.0);
+                let sc_y0 = s_min_y.floor().max(0.0);
+                let sc_x1 = s_max_x.ceil().min(vp_w);
+                let sc_y1 = s_max_y.ceil().min(vp_h);
+                if sc_x1 <= sc_x0 || sc_y1 <= sc_y0 {
+                    continue;
+                }
+
+                let tile_uniforms = ViewportUniforms {
+                    viewport_size: [vp_w, vp_h],
+                    image_size: [self.image_size[0] as f32, self.image_size[1] as f32],
+                    pan_offset: transform.pan_offset,
+                    zoom: transform.zoom,
+                    flags: base_flags | 8u32,
+                    tile_origin: [tile.origin[0] as f32, tile.origin[1] as f32],
+                    tile_size: [tile.size[0] as f32, tile.size[1] as f32],
+                    tile_apron: [tile.apron[0] as f32, tile.apron[1] as f32],
+                    _pad: [0.0, 0.0],
+                };
+                queue.write_buffer(&tile.uniform_buffer, 0, bytemuck::bytes_of(&tile_uniforms));
+                let scissor = [
+                    rect.x + sc_x0 as u32,
+                    rect.y + sc_y0 as u32,
+                    (sc_x1 as u32 - sc_x0 as u32).max(1),
+                    (sc_y1 as u32 - sc_y0 as u32).max(1),
+                ];
+                visible_tiles.push((idx, scissor));
+            }
+        }
 
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("viewport_render_pass"),
@@ -675,6 +906,13 @@ impl ViewportRenderer {
         pass.set_pipeline(&self.pipeline);
         pass.set_bind_group(0, &self.bind_group, &[]);
         pass.draw(0..3, 0..1);
+
+        for (idx, scissor) in visible_tiles {
+            let [sx, sy, sw, sh] = scissor;
+            pass.set_scissor_rect(sx, sy, sw, sh);
+            pass.set_bind_group(0, &self.tiles[idx].bind_group, &[]);
+            pass.draw(0..3, 0..1);
+        }
     }
 
     fn create_placeholder_texture(device: &wgpu::Device, queue: &wgpu::Queue) -> wgpu::TextureView {
