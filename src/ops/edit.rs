@@ -11,6 +11,34 @@ pub const MAX_EDIT_DIMENSION: u32 = 16_384;
 const MAX_EDIT_UNDO_BYTES: usize = 256 * 1024 * 1024;
 const MAX_EDIT_UNDO_STEPS: usize = 20;
 
+/// Orientation edit whose pixel mapping also transforms an active crop selection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CropTransform {
+    RotateCw,
+    RotateCcw,
+    Rotate180,
+    FlipHorizontal,
+    FlipVertical,
+}
+
+impl CropTransform {
+    /// Returns the inverse transform applied when undoing this step.
+    pub fn inverse(self) -> Self {
+        match self {
+            Self::RotateCw => Self::RotateCcw,
+            Self::RotateCcw => Self::RotateCw,
+            Self::Rotate180 => Self::Rotate180,
+            Self::FlipHorizontal => Self::FlipHorizontal,
+            Self::FlipVertical => Self::FlipVertical,
+        }
+    }
+
+    /// Returns true when width and height swap axes.
+    pub fn swaps_axes(self) -> bool {
+        matches!(self, Self::RotateCw | Self::RotateCcw)
+    }
+}
+
 /// Pixel-exact rectangle within image coordinates (`0..width`, `0..height`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CropRect {
@@ -44,6 +72,50 @@ impl CropRect {
             y,
             width,
             height,
+        }
+    }
+
+    /// Returns the matching crop rectangle after applying `op` to an `img_w x img_h` image.
+    pub fn transformed(self, op: CropTransform, img_w: u32, img_h: u32) -> Self {
+        let w = img_w.max(1);
+        let h = img_h.max(1);
+        let r = self.clamped(w, h);
+        match op {
+            CropTransform::RotateCw => Self {
+                x: h - (r.y + r.height),
+                y: r.x,
+                width: r.height,
+                height: r.width,
+            }
+            .clamped(h, w),
+            CropTransform::RotateCcw => Self {
+                x: r.y,
+                y: w - (r.x + r.width),
+                width: r.height,
+                height: r.width,
+            }
+            .clamped(h, w),
+            CropTransform::Rotate180 => Self {
+                x: w - (r.x + r.width),
+                y: h - (r.y + r.height),
+                width: r.width,
+                height: r.height,
+            }
+            .clamped(w, h),
+            CropTransform::FlipHorizontal => Self {
+                x: w - (r.x + r.width),
+                y: r.y,
+                width: r.width,
+                height: r.height,
+            }
+            .clamped(w, h),
+            CropTransform::FlipVertical => Self {
+                x: r.x,
+                y: h - (r.y + r.height),
+                width: r.width,
+                height: r.height,
+            }
+            .clamped(w, h),
         }
     }
 }
@@ -97,6 +169,11 @@ impl CropAspectPreset {
         } else {
             Some(base)
         }
+    }
+
+    /// Returns true when rotating 90 degrees should swap `swapped` so visual selection keeps its orientation.
+    pub fn is_fixed_non_square(self) -> bool {
+        matches!(self, Self::Ratio4x3 | Self::Ratio3x2 | Self::Ratio16x9)
     }
 }
 
@@ -675,8 +752,8 @@ pub struct EditSession {
     current_rev: u64,
     saved_rev: u64,
     next_rev: u64,
-    undo_stack: Vec<(u64, Arc<DecodedFrame>)>,
-    redo_stack: Vec<(u64, Arc<DecodedFrame>)>,
+    undo_stack: Vec<(u64, Arc<DecodedFrame>, Option<CropTransform>)>,
+    redo_stack: Vec<(u64, Arc<DecodedFrame>, Option<CropTransform>)>,
     pub source_was_multiframe: bool,
 }
 
@@ -715,9 +792,9 @@ impl EditSession {
     }
 
     /// Records `next` as the new active frame, clearing redo history and enforcing memory caps.
-    pub fn push_edit(&mut self, next: Arc<DecodedFrame>) {
+    pub fn push_edit(&mut self, next: Arc<DecodedFrame>, crop_op: Option<CropTransform>) {
         self.undo_stack
-            .push((self.current_rev, Arc::clone(&self.current)));
+            .push((self.current_rev, Arc::clone(&self.current), crop_op));
         self.redo_stack.clear();
         self.current = next;
         self.current_rev = self.next_rev;
@@ -725,25 +802,28 @@ impl EditSession {
         self.trim_history();
     }
 
-    /// Undoes the most recent edit and returns the restored frame.
-    pub fn undo(&mut self) -> Option<Arc<DecodedFrame>> {
-        let (prev_rev, prev_frame) = self.undo_stack.pop()?;
+    /// Undoes the most recent edit and returns the restored frame and inverse crop transform.
+    pub fn undo(&mut self) -> Option<(Arc<DecodedFrame>, Option<CropTransform>)> {
+        let (prev_rev, prev_frame, crop_op) = self.undo_stack.pop()?;
         self.redo_stack
-            .push((self.current_rev, Arc::clone(&self.current)));
+            .push((self.current_rev, Arc::clone(&self.current), crop_op));
         self.current = prev_frame;
         self.current_rev = prev_rev;
-        Some(Arc::clone(&self.current))
+        Some((
+            Arc::clone(&self.current),
+            crop_op.map(CropTransform::inverse),
+        ))
     }
 
-    /// Redoes the most recently undone edit and returns the restored frame.
-    pub fn redo(&mut self) -> Option<Arc<DecodedFrame>> {
-        let (next_rev, next_frame) = self.redo_stack.pop()?;
+    /// Redoes the most recently undone edit and returns the restored frame and crop transform.
+    pub fn redo(&mut self) -> Option<(Arc<DecodedFrame>, Option<CropTransform>)> {
+        let (next_rev, next_frame, crop_op) = self.redo_stack.pop()?;
         self.undo_stack
-            .push((self.current_rev, Arc::clone(&self.current)));
+            .push((self.current_rev, Arc::clone(&self.current), crop_op));
         self.current = next_frame;
         self.current_rev = next_rev;
         self.trim_history();
-        Some(Arc::clone(&self.current))
+        Some((Arc::clone(&self.current), crop_op))
     }
 
     /// Marks the active frame revision as saved to disk.
@@ -759,15 +839,15 @@ impl EditSession {
             .undo_stack
             .iter()
             .chain(self.redo_stack.iter())
-            .map(|(_, f)| f.rgba.len())
+            .map(|(_, f, _)| f.rgba.len())
             .sum();
         while total_bytes > MAX_EDIT_UNDO_BYTES {
             // Preserve at least the most recent undo entry whenever undo history is non-empty.
             if !self.redo_stack.is_empty() {
-                let (_, removed) = self.redo_stack.remove(0);
+                let (_, removed, _) = self.redo_stack.remove(0);
                 total_bytes = total_bytes.saturating_sub(removed.rgba.len());
             } else if self.undo_stack.len() > 1 {
-                let (_, removed) = self.undo_stack.remove(0);
+                let (_, removed, _) = self.undo_stack.remove(0);
                 total_bytes = total_bytes.saturating_sub(removed.rgba.len());
             } else {
                 break;
@@ -782,7 +862,7 @@ mod tests {
     use std::time::Duration;
 
     use super::{
-        CropHandle, CropRect, EditSession, ResizeFilter, apply_crop_drag, crop_rgba,
+        CropHandle, CropRect, CropTransform, EditSession, ResizeFilter, apply_crop_drag, crop_rgba,
         fit_crop_to_aspect, flip_horizontal, flip_vertical, nudge_crop_rect, resize_rgba,
         rotate_90_ccw, rotate_90_cw, rotate_180,
     };
@@ -982,31 +1062,99 @@ mod tests {
         assert!(!session.can_undo());
         assert!(!session.can_redo());
 
-        session.push_edit(Arc::clone(&f1));
+        session.push_edit(Arc::clone(&f1), Some(CropTransform::RotateCw));
         assert!(session.is_dirty());
         assert!(session.can_undo());
 
-        session.push_edit(Arc::clone(&f2));
-        let u1 = session.undo().expect("undo 1");
+        session.push_edit(Arc::clone(&f2), Some(CropTransform::FlipHorizontal));
+        let (u1, u1_op) = session.undo().expect("undo 1");
         assert_eq!((u1.width, u1.height), (f1.width, f1.height));
+        assert_eq!(u1_op, Some(CropTransform::FlipHorizontal));
         assert!(session.is_dirty());
         assert!(session.can_redo());
 
-        // Undoing all the way back to saved_rev clears the dirty flag.
-        let u0 = session.undo().expect("undo 2");
+        // Undoing all the way back to saved_rev clears the dirty flag and inverts RotateCw -> RotateCcw.
+        let (u0, u0_op) = session.undo().expect("undo 2");
         assert_eq!((u0.width, u0.height), (f0.width, f0.height));
+        assert_eq!(u0_op, Some(CropTransform::RotateCcw));
         assert!(!session.is_dirty());
         assert!(!session.can_undo());
         assert!(session.can_redo());
 
-        let r1 = session.redo().expect("redo 1");
+        let (r1, r1_op) = session.redo().expect("redo 1");
         assert_eq!((r1.width, r1.height), (f1.width, f1.height));
+        assert_eq!(r1_op, Some(CropTransform::RotateCw));
         session.mark_saved();
         assert!(!session.is_dirty());
 
         // New edit clears redo stack.
-        session.push_edit(Arc::clone(&f2));
+        session.push_edit(Arc::clone(&f2), None);
         assert!(!session.can_redo());
         assert!(session.is_dirty());
+    }
+
+    #[test]
+    fn crop_rect_transform_commutes_byte_for_byte_with_all_orientations() {
+        let (w, h) = (5u32, 4u32);
+        let mut rgba = Vec::with_capacity((w * h * 4) as usize);
+        for idx in 0..(w * h) {
+            let v = (idx * 11 + 5) as u8;
+            rgba.extend_from_slice(&[v, v.wrapping_add(1), v.wrapping_add(2), 255]);
+        }
+        let frame = DecodedFrame {
+            width: w,
+            height: h,
+            rgba,
+            delay: Duration::from_millis(40),
+        };
+        let rect = CropRect {
+            x: 1,
+            y: 1,
+            width: 3,
+            height: 2,
+        };
+        let cropped = crop_rgba(&frame, rect).expect("base crop");
+
+        let cases = [
+            (
+                CropTransform::RotateCw,
+                rotate_90_cw(&frame),
+                rotate_90_cw(&cropped),
+            ),
+            (
+                CropTransform::RotateCcw,
+                rotate_90_ccw(&frame),
+                rotate_90_ccw(&cropped),
+            ),
+            (
+                CropTransform::Rotate180,
+                rotate_180(&frame),
+                rotate_180(&cropped),
+            ),
+            (
+                CropTransform::FlipHorizontal,
+                flip_horizontal(&frame),
+                flip_horizontal(&cropped),
+            ),
+            (
+                CropTransform::FlipVertical,
+                flip_vertical(&frame),
+                flip_vertical(&cropped),
+            ),
+        ];
+
+        for (op, transformed_frame, expected_cropped) in cases {
+            let new_rect = rect.transformed(op, w, h);
+            let actual_cropped = crop_rgba(&transformed_frame, new_rect).expect("commuted crop");
+            assert_eq!(
+                (actual_cropped.width, actual_cropped.height),
+                (expected_cropped.width, expected_cropped.height),
+                "dimension mismatch for {op:?}"
+            );
+            assert_eq!(
+                actual_cropped.rgba, expected_cropped.rgba,
+                "pixel mismatch for {op:?}"
+            );
+        }
     }
 }

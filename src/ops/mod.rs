@@ -3,8 +3,8 @@ pub mod edit;
 use std::path::{Path, PathBuf};
 
 pub use edit::{
-    CropAspectPreset, CropHandle, CropRect, EditSession, MAX_EDIT_DIMENSION, ResizeFilter,
-    apply_crop_drag, crop_rgba, fit_crop_to_aspect, flip_horizontal, flip_vertical,
+    CropAspectPreset, CropHandle, CropRect, CropTransform, EditSession, MAX_EDIT_DIMENSION,
+    ResizeFilter, apply_crop_drag, crop_rgba, fit_crop_to_aspect, flip_horizontal, flip_vertical,
     nudge_crop_rect, resize_rgba, rotate_90_ccw, rotate_90_cw, rotate_180,
 };
 

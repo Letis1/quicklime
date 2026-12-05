@@ -22,9 +22,9 @@ use crate::codec::{
     encode_rgba_to_format, write_file_atomic,
 };
 use crate::ops::{
-    DeletedFileRecord, EditSession, FileUndoStack, ResizeFilter, crop_rgba, dirs_match,
-    flip_horizontal, flip_vertical, next_index_after_delete, nudge_crop_rect, resize_rgba,
-    rotate_90_ccw, rotate_90_cw, rotate_180, validate_rename_filename,
+    CropTransform, DeletedFileRecord, EditSession, FileUndoStack, ResizeFilter, crop_rgba,
+    dirs_match, flip_horizontal, flip_vertical, next_index_after_delete, nudge_crop_rect,
+    resize_rgba, rotate_90_ccw, rotate_90_cw, rotate_180, validate_rename_filename,
 };
 use crate::platform::{
     self, ClipboardContent, DragOutOutcome, FolderWatcher, RecycleOutcome, RestoreError,
@@ -1464,7 +1464,12 @@ impl QuicklimeApp {
             .map(Arc::new)
     }
 
-    fn activate_edited_frame(&mut self, frame: Arc<DecodedFrame>) {
+    fn activate_edited_frame(
+        &mut self,
+        frame: Arc<DecodedFrame>,
+        prev_dims: (u32, u32),
+        crop_op: Option<CropTransform>,
+    ) {
         // Pause and detach multi-frame streaming when pixel edits alter the active frame.
         self.anim_stream = None;
         self.anim_waiting_frame = None;
@@ -1497,8 +1502,17 @@ impl QuicklimeApp {
 
         self.ui_state.image_dimensions = Some((frame.width, frame.height));
         if let Some(crop) = &mut self.ui_state.crop {
-            crop.rect = None;
             crop.drag = None;
+            if let Some(op) = crop_op {
+                if let Some(rect) = crop.rect {
+                    crop.rect = Some(rect.transformed(op, prev_dims.0, prev_dims.1));
+                }
+                if op.swaps_axes() && crop.preset.is_fixed_non_square() {
+                    crop.swapped = !crop.swapped;
+                }
+            } else {
+                crop.rect = None;
+            }
         }
         self.active_displayed_frame = Some(frame);
         self.sync_edit_ui_state();
@@ -1513,14 +1527,28 @@ impl QuicklimeApp {
         self.request_redraw();
     }
 
+    fn apply_orientation_edit(&mut self, toast_label: &str, op: CropTransform) {
+        self.apply_pixel_transform(toast_label, Some(op), |f| {
+            Ok(match op {
+                CropTransform::RotateCw => rotate_90_cw(f),
+                CropTransform::RotateCcw => rotate_90_ccw(f),
+                CropTransform::Rotate180 => rotate_180(f),
+                CropTransform::FlipHorizontal => flip_horizontal(f),
+                CropTransform::FlipVertical => flip_vertical(f),
+            })
+        });
+    }
+
     fn apply_pixel_transform(
         &mut self,
         toast_label: &str,
+        crop_op: Option<CropTransform>,
         transform: impl FnOnce(&DecodedFrame) -> Result<DecodedFrame, String>,
     ) {
         let Some(base_frame) = self.active_frame_for_edit() else {
             return;
         };
+        let prev_dims = (base_frame.width, base_frame.height);
         let was_multiframe = self
             .edit_session
             .as_ref()
@@ -1541,8 +1569,8 @@ impl QuicklimeApp {
         let session = self
             .edit_session
             .get_or_insert_with(|| EditSession::new(base_frame, was_multiframe));
-        session.push_edit(Arc::clone(&next_frame));
-        self.activate_edited_frame(next_frame);
+        session.push_edit(Arc::clone(&next_frame), crop_op);
+        self.activate_edited_frame(next_frame, prev_dims, crop_op);
 
         if first_edit && was_multiframe {
             self.ui_state.show_toast(
@@ -1588,9 +1616,11 @@ impl QuicklimeApp {
         };
         self.ui_state.crop = None;
         let dims = (rect.width, rect.height);
-        self.apply_pixel_transform(&format!("Cropped to {}×{}", dims.0, dims.1), |frame| {
-            crop_rgba(frame, rect)
-        });
+        self.apply_pixel_transform(
+            &format!("Cropped to {}×{}", dims.0, dims.1),
+            None,
+            |frame| crop_rgba(frame, rect),
+        );
     }
 
     fn crop_to_clipboard(&mut self) {
@@ -1666,25 +1696,27 @@ impl QuicklimeApp {
 
     fn apply_resize(&mut self, width: u32, height: u32, filter: ResizeFilter) {
         self.ui_state.resize_modal = None;
-        self.apply_pixel_transform(&format!("Resized to {width}×{height}"), |frame| {
+        self.apply_pixel_transform(&format!("Resized to {width}×{height}"), None, |frame| {
             resize_rgba(frame, width, height, filter)
         });
     }
 
     fn undo_edit(&mut self) {
-        let Some(next) = self.edit_session.as_mut().and_then(EditSession::undo) else {
+        let prev_dims = self.ui_state.image_dimensions.unwrap_or((1, 1));
+        let Some((next, crop_op)) = self.edit_session.as_mut().and_then(EditSession::undo) else {
             return;
         };
-        self.activate_edited_frame(next);
+        self.activate_edited_frame(next, prev_dims, crop_op);
         self.ui_state
             .show_toast("Undid edit", Duration::from_secs(2));
     }
 
     fn redo_edit(&mut self) {
-        let Some(next) = self.edit_session.as_mut().and_then(EditSession::redo) else {
+        let prev_dims = self.ui_state.image_dimensions.unwrap_or((1, 1));
+        let Some((next, crop_op)) = self.edit_session.as_mut().and_then(EditSession::redo) else {
             return;
         };
-        self.activate_edited_frame(next);
+        self.activate_edited_frame(next, prev_dims, crop_op);
         self.ui_state
             .show_toast("Redid edit", Duration::from_secs(2));
     }
@@ -3899,19 +3931,22 @@ impl QuicklimeApp {
                 UiAction::CropToFile => self.crop_to_file(),
                 UiAction::CancelCrop => self.cancel_crop_mode(),
                 UiAction::RotateCw => {
-                    self.apply_pixel_transform("Rotated 90° Right", |f| Ok(rotate_90_cw(f)));
+                    self.apply_orientation_edit("Rotated 90° Right", CropTransform::RotateCw);
                 }
                 UiAction::RotateCcw => {
-                    self.apply_pixel_transform("Rotated 90° Left", |f| Ok(rotate_90_ccw(f)));
+                    self.apply_orientation_edit("Rotated 90° Left", CropTransform::RotateCcw);
                 }
                 UiAction::Rotate180 => {
-                    self.apply_pixel_transform("Rotated 180°", |f| Ok(rotate_180(f)));
+                    self.apply_orientation_edit("Rotated 180°", CropTransform::Rotate180);
                 }
                 UiAction::FlipHorizontal => {
-                    self.apply_pixel_transform("Flipped Horizontal", |f| Ok(flip_horizontal(f)));
+                    self.apply_orientation_edit(
+                        "Flipped Horizontal",
+                        CropTransform::FlipHorizontal,
+                    );
                 }
                 UiAction::FlipVertical => {
-                    self.apply_pixel_transform("Flipped Vertical", |f| Ok(flip_vertical(f)));
+                    self.apply_orientation_edit("Flipped Vertical", CropTransform::FlipVertical);
                 }
                 UiAction::OpenResizeDialog => self.open_resize_dialog(),
                 UiAction::ApplyResize {
@@ -4168,19 +4203,19 @@ impl QuicklimeApp {
                 true
             }
             'r' if !key_event.repeat && !ctrl && !alt && !shift => {
-                self.apply_pixel_transform("Rotated 90° Right", |f| Ok(rotate_90_cw(f)));
+                self.apply_orientation_edit("Rotated 90° Right", CropTransform::RotateCw);
                 true
             }
             'l' if !key_event.repeat && !ctrl && !alt && !shift => {
-                self.apply_pixel_transform("Rotated 90° Left", |f| Ok(rotate_90_ccw(f)));
+                self.apply_orientation_edit("Rotated 90° Left", CropTransform::RotateCcw);
                 true
             }
             'h' if !key_event.repeat && !ctrl && !alt && !shift => {
-                self.apply_pixel_transform("Flipped Horizontal", |f| Ok(flip_horizontal(f)));
+                self.apply_orientation_edit("Flipped Horizontal", CropTransform::FlipHorizontal);
                 true
             }
             'v' if !key_event.repeat && !ctrl && !alt && !shift => {
-                self.apply_pixel_transform("Flipped Vertical", |f| Ok(flip_vertical(f)));
+                self.apply_orientation_edit("Flipped Vertical", CropTransform::FlipVertical);
                 true
             }
             'p' if !key_event.repeat && !ctrl && !alt => {
