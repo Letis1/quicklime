@@ -1058,7 +1058,9 @@ fn build_top_bar(
             let btn_h = 28.0;
             let icon_btn = Vec2::splat(btn_h);
 
-            // Left zone: Files drawer + Open
+            let has_image_top = state.image_dimensions.is_some();
+
+            // Left zone: Files drawer + Open + Save (when dirty)
             let left_content_rect = ui
                 .scope_builder(egui::UiBuilder::new().max_rect(bar_rect), |ui| {
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
@@ -1090,6 +1092,27 @@ fn build_top_bar(
                         {
                             actions.push(UiAction::OpenFileDialog);
                         }
+
+                        if state.edit_dirty {
+                            let save_tip = if state.can_save_in_place {
+                                "Save edited image (Ctrl+S)"
+                            } else {
+                                "Save edited image as... (Ctrl+Shift+S)"
+                            };
+                            if pill_toggle_button(
+                                ui,
+                                Icon::Save,
+                                wide_labels.then_some("Save"),
+                                btn_h,
+                                false,
+                                has_image_top,
+                                save_tip,
+                            )
+                            .clicked()
+                            {
+                                actions.push(UiAction::SaveImage);
+                            }
+                        }
                     })
                     .response
                     .rect
@@ -1097,12 +1120,11 @@ fn build_top_bar(
                 .inner;
             let left_end_x = left_content_rect.max.x;
 
-            // Right zone: Info + Fullscreen + Options (⋯)
+            // Right zone: Crop + Info + Fullscreen + Options (⋯)
             let right_bounds = Rect::from_min_max(
                 Pos2::new((left_end_x + 8.0).min(bar_rect.max.x), bar_rect.min.y),
                 bar_rect.max,
             );
-            let has_image_top = state.image_dimensions.is_some();
             let right_content_rect = ui
                 .scope_builder(egui::UiBuilder::new().max_rect(right_bounds), |ui| {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1172,27 +1194,6 @@ fn build_top_bar(
                         .clicked()
                         {
                             actions.push(UiAction::ToggleCropMode);
-                        }
-
-                        if state.edit_dirty {
-                            let save_tip = if state.can_save_in_place {
-                                "Save edited image (Ctrl+S)"
-                            } else {
-                                "Save edited image as... (Ctrl+Shift+S)"
-                            };
-                            if pill_toggle_button(
-                                ui,
-                                Icon::Save,
-                                wide_labels.then_some("Save"),
-                                btn_h,
-                                false,
-                                has_image_top,
-                                save_tip,
-                            )
-                            .clicked()
-                            {
-                                actions.push(UiAction::SaveImage);
-                            }
                         }
                     })
                     .response
