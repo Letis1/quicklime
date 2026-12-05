@@ -29,6 +29,7 @@ use crate::ops::{
 };
 use crate::platform::{
     self, ClipboardContent, DragOutOutcome, FolderWatcher, RecycleOutcome, RestoreError,
+    WallpaperStyle,
 };
 use crate::render::{
     CROP_VIEWPORT_PADDING_LOGICAL, FrameRenderer, MAX_ZOOM, MIN_ZOOM, ViewportRect,
@@ -63,6 +64,7 @@ pub enum AppEvent {
     StartDragOut,
     ClipboardEncoded,
     AnimEncoded,
+    WallpaperFinished,
     FileOpFinished,
     FolderWatchDirty(SourceId),
     FolderRescanned,
@@ -431,6 +433,7 @@ pub struct QuicklimeApp {
     open_results: Arc<Mutex<Vec<OpenOutcome>>>,
     pending_clipboard: Arc<Mutex<Option<ClipboardEncodedResult>>>,
     copy_seq: Arc<AtomicU64>,
+    wallpaper_results: Arc<Mutex<Vec<Result<WallpaperStyle, String>>>>,
     file_undo_stack: FileUndoStack,
     next_file_op_id: u64,
     active_file_op_id: Option<u64>,
@@ -550,6 +553,7 @@ impl QuicklimeApp {
             open_results: Arc::new(Mutex::new(Vec::new())),
             pending_clipboard: Arc::new(Mutex::new(None)),
             copy_seq: Arc::new(AtomicU64::new(0)),
+            wallpaper_results: Arc::new(Mutex::new(Vec::new())),
             file_undo_stack: FileUndoStack::default(),
             next_file_op_id: 0,
             active_file_op_id: None,
@@ -3150,6 +3154,83 @@ impl QuicklimeApp {
         window_hwnd(self.window.as_ref()?)
     }
 
+    fn set_active_as_wallpaper(&mut self, style: WallpaperStyle) {
+        let Some((width, height, rgba)) = self.export_active_rgba() else {
+            self.ui_state
+                .show_toast("No image loaded", Duration::from_secs(2));
+            self.request_redraw();
+            return;
+        };
+        let Some(dest) = settings::default_wallpaper_path() else {
+            self.ui_state.show_toast(
+                "Wallpaper failed: unable to resolve settings folder",
+                Duration::from_secs(3),
+            );
+            self.request_redraw();
+            return;
+        };
+
+        self.ui_state.show_toast(
+            format!("Setting wallpaper ({})...", style.label()),
+            Duration::from_secs(2),
+        );
+        self.request_redraw();
+
+        let results = Arc::clone(&self.wallpaper_results);
+        let proxy = self.proxy.clone();
+        if let Err(err) = std::thread::Builder::new()
+            .name("quicklime-wallpaper".to_owned())
+            .spawn(move || {
+                let outcome = (|| -> Result<WallpaperStyle, String> {
+                    if let Some(parent) = dest.parent() {
+                        std::fs::create_dir_all(parent)
+                            .map_err(|e| format!("failed to create wallpaper directory: {e}"))?;
+                    }
+                    let encoded = encode_rgba_to_format(
+                        width,
+                        height,
+                        &rgba,
+                        SaveFormat::Png,
+                        DEFAULT_JPEG_QUALITY,
+                    )?;
+                    write_file_atomic(&dest, &encoded)?;
+                    platform::set_desktop_wallpaper(&dest, style)?;
+                    Ok(style)
+                })();
+                if let Ok(mut guard) = results.lock() {
+                    guard.push(outcome);
+                }
+                let _ = proxy.send_event(AppEvent::WallpaperFinished);
+            })
+        {
+            self.ui_state
+                .show_toast(format!("Wallpaper failed: {err}"), Duration::from_secs(3));
+            self.request_redraw();
+        }
+    }
+
+    fn handle_wallpaper_finished(&mut self) {
+        let outcomes: Vec<Result<WallpaperStyle, String>> = match self.wallpaper_results.lock() {
+            Ok(mut guard) => std::mem::take(&mut *guard),
+            Err(_) => return,
+        };
+        for outcome in outcomes {
+            match outcome {
+                Ok(style) => {
+                    self.ui_state.show_toast(
+                        format!("Wallpaper set ({})", style.label()),
+                        Duration::from_secs(2),
+                    );
+                }
+                Err(err) => {
+                    self.ui_state
+                        .show_toast(format!("Wallpaper failed: {err}"), Duration::from_secs(3));
+                }
+            }
+        }
+        self.request_redraw();
+    }
+
     fn copy_active_image_to_clipboard(&mut self) {
         let Some((width, height, rgba)) = self.export_active_rgba() else {
             self.ui_state
@@ -4456,6 +4537,7 @@ impl QuicklimeApp {
                 UiAction::ZoomActual => self.set_zoom_mode(ZoomMode::ActualSize),
                 UiAction::ToggleSmooth => self.toggle_smooth(),
                 UiAction::ToggleMonochrome => self.toggle_monochrome(),
+                UiAction::SetWallpaper(style) => self.set_active_as_wallpaper(style),
                 UiAction::CopyImage => self.copy_active_image_to_clipboard(),
                 UiAction::PasteImage => self.paste_from_clipboard(),
                 UiAction::StartDragOut => self.request_drag_out(),
@@ -5243,6 +5325,7 @@ impl ApplicationHandler<AppEvent> for QuicklimeApp {
             AppEvent::StartDragOut => self.run_drag_out(),
             AppEvent::ClipboardEncoded => self.handle_clipboard_encoded(),
             AppEvent::AnimEncoded => self.handle_anim_encoded(),
+            AppEvent::WallpaperFinished => self.handle_wallpaper_finished(),
             AppEvent::FileOpFinished => self.handle_file_op_finished(),
             AppEvent::FolderWatchDirty(source_id) => self.schedule_folder_rescan(source_id),
             AppEvent::FolderRescanned => self.handle_folder_rescanned(),

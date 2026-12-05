@@ -68,6 +68,61 @@ pub enum ClipboardContent {
     Files(Vec<PathBuf>),
 }
 
+/// Windows desktop wallpaper scaling and tiling styles.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WallpaperStyle {
+    Fill,
+    Fit,
+    Stretch,
+    Tile,
+    Center,
+}
+
+impl WallpaperStyle {
+    pub const ALL: [Self; 5] = [
+        Self::Fill,
+        Self::Fit,
+        Self::Stretch,
+        Self::Tile,
+        Self::Center,
+    ];
+
+    /// Human-readable label shown in menus and toast confirmations.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Fill => "Fill",
+            Self::Fit => "Fit",
+            Self::Stretch => "Stretch",
+            Self::Tile => "Tile",
+            Self::Center => "Center",
+        }
+    }
+
+    /// Registry `(WallpaperStyle, TileWallpaper)` strings under `HKCU\Control Panel\Desktop`.
+    pub fn registry_values(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Fill => ("10", "0"),
+            Self::Fit => ("6", "0"),
+            Self::Stretch => ("2", "0"),
+            Self::Tile => ("0", "1"),
+            Self::Center => ("0", "0"),
+        }
+    }
+}
+
+/// Applies an image file on disk as the current user's desktop wallpaper.
+pub fn set_desktop_wallpaper(image_path: &Path, style: WallpaperStyle) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        windows::set_desktop_wallpaper(image_path, style)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (image_path, style);
+        Err("desktop wallpaper is only supported on Windows".to_string())
+    }
+}
+
 /// Result of a native OS drag-out operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DragOutOutcome {
@@ -879,5 +934,16 @@ mod tests {
             sanitize_drag_filename("image.webp. ", "fallback.png"),
             "image.webp"
         );
+    }
+
+    #[test]
+    fn wallpaper_style_registry_mappings_match_windows_values() {
+        use super::WallpaperStyle;
+
+        assert_eq!(WallpaperStyle::Fill.registry_values(), ("10", "0"));
+        assert_eq!(WallpaperStyle::Fit.registry_values(), ("6", "0"));
+        assert_eq!(WallpaperStyle::Stretch.registry_values(), ("2", "0"));
+        assert_eq!(WallpaperStyle::Tile.registry_values(), ("0", "1"));
+        assert_eq!(WallpaperStyle::Center.registry_values(), ("0", "0"));
     }
 }

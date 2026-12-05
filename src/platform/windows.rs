@@ -60,14 +60,15 @@ use windows::Win32::UI::Shell::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreatePopupMenu, DestroyMenu, GA_ROOT, GetAncestor, GetForegroundWindow, HMENU, MB_ICONERROR,
-    MB_OK, MessageBoxW, SW_SHOWNORMAL,
+    MB_OK, MessageBoxW, SPI_SETDESKWALLPAPER, SPIF_SENDCHANGE, SPIF_UPDATEINIFILE, SW_SHOWNORMAL,
+    SystemParametersInfoW,
 };
 use windows::core::{
     BOOL, GUID, HRESULT, HSTRING, Interface, PCSTR, PCWSTR, PWSTR, Ref, implement, s, w,
 };
 
 use super::{
-    ClipboardContent, DragOutOutcome, RecycleOutcome, RecycledItem, RestoreError,
+    ClipboardContent, DragOutOutcome, RecycleOutcome, RecycledItem, RestoreError, WallpaperStyle,
     WindowsIntegrationStatus, dib_to_rgba,
 };
 use crate::source::{
@@ -1261,6 +1262,36 @@ pub fn icon_resource_id_for_extension(ext: &str) -> u16 {
 /// Formats a Windows `DefaultIcon` registry value pointing to an explicit resource ID (`,-<id>`).
 pub fn format_icon_resource_location(exe: &Path, resource_id: u16) -> String {
     format!("{},-{resource_id}", exe.display())
+}
+
+/// Sets `HKCU\Control Panel\Desktop` scaling values and applies `image_path` as wallpaper.
+pub fn set_desktop_wallpaper(image_path: &Path, style: WallpaperStyle) -> Result<(), String> {
+    if !image_path.is_file() {
+        return Err(format!(
+            "wallpaper image not found: {}",
+            image_path.display()
+        ));
+    }
+    let clean_path = strip_verbatim_prefix(image_path);
+    let wide_path: Vec<u16> = clean_path
+        .as_os_str()
+        .encode_wide()
+        .chain(Some(0))
+        .collect();
+
+    let (style_val, tile_val) = style.registry_values();
+    reg_write_hkcu_sz(r"Control Panel\Desktop", Some("WallpaperStyle"), style_val)?;
+    reg_write_hkcu_sz(r"Control Panel\Desktop", Some("TileWallpaper"), tile_val)?;
+
+    unsafe {
+        SystemParametersInfoW(
+            SPI_SETDESKWALLPAPER,
+            0,
+            Some(wide_path.as_ptr() as *mut c_void),
+            SPIF_UPDATEINIFILE | SPIF_SENDCHANGE,
+        )
+    }
+    .map_err(|err| format!("SystemParametersInfoW(SPI_SETDESKWALLPAPER) failed: {err}"))
 }
 
 struct RegKeyGuard(HKEY);

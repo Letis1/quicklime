@@ -18,6 +18,7 @@ pub const INFO_PANEL_MIN_WIDTH: f32 = 200.0;
 pub const INFO_PANEL_MAX_WIDTH: f32 = 380.0;
 
 const SETTINGS_FILENAME: &str = "quicklime.toml";
+const WALLPAPER_FILENAME: &str = "wallpaper.png";
 
 /// Saved outer window position and inner physical pixel dimensions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -69,21 +70,29 @@ impl Default for Settings {
     }
 }
 
+fn resolve_sibling_or_appdata_path(
+    filename: &str,
+    exe_dir: Option<&Path>,
+    appdata_dir: Option<&Path>,
+) -> Option<PathBuf> {
+    if let Some(dir) = exe_dir {
+        let portable_settings = dir.join(SETTINGS_FILENAME);
+        if portable_settings.is_file() {
+            return Some(dir.join(filename));
+        }
+    }
+    if let Some(dir) = appdata_dir {
+        return Some(dir.join("Quicklime").join(filename));
+    }
+    exe_dir.map(|d| d.join(filename))
+}
+
 /// Resolves the active `quicklime.toml` path, preferring portable mode beside `quicklime.exe`.
 pub fn resolve_settings_path(
     exe_dir: Option<&Path>,
     appdata_dir: Option<&Path>,
 ) -> Option<PathBuf> {
-    if let Some(dir) = exe_dir {
-        let portable = dir.join(SETTINGS_FILENAME);
-        if portable.is_file() {
-            return Some(portable);
-        }
-    }
-    if let Some(dir) = appdata_dir {
-        return Some(dir.join("Quicklime").join(SETTINGS_FILENAME));
-    }
-    exe_dir.map(|d| d.join(SETTINGS_FILENAME))
+    resolve_sibling_or_appdata_path(SETTINGS_FILENAME, exe_dir, appdata_dir)
 }
 
 /// Resolves the settings path using the running executable directory and OS config root.
@@ -93,6 +102,23 @@ pub fn default_settings_path() -> Option<PathBuf> {
         .and_then(|p| p.parent().map(Path::to_path_buf));
     let appdata_dir = config_root_dir();
     resolve_settings_path(exe_dir.as_deref(), appdata_dir.as_deref())
+}
+
+/// Resolves the persistent wallpaper file path, matching portable vs AppData storage.
+pub fn resolve_wallpaper_path(
+    exe_dir: Option<&Path>,
+    appdata_dir: Option<&Path>,
+) -> Option<PathBuf> {
+    resolve_sibling_or_appdata_path(WALLPAPER_FILENAME, exe_dir, appdata_dir)
+}
+
+/// Resolves the persistent wallpaper path using the running executable directory and OS config root.
+pub fn default_wallpaper_path() -> Option<PathBuf> {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf));
+    let appdata_dir = config_root_dir();
+    resolve_wallpaper_path(exe_dir.as_deref(), appdata_dir.as_deref())
 }
 
 fn config_root_dir() -> Option<PathBuf> {
@@ -446,7 +472,7 @@ mod tests {
     use super::{
         FILES_SIDEBAR_MAX_WIDTH, FILES_SIDEBAR_MIN_WIDTH, INFO_PANEL_MAX_WIDTH, MonitorRect,
         Settings, WindowRect, clamp_window_rect_to_monitors, load_from_path, parse_toml,
-        resolve_settings_path, save_to_path,
+        resolve_settings_path, resolve_wallpaper_path, save_to_path,
     };
     use crate::render::ZoomMode;
     use crate::source::{FolderSortOrder, SortDirection, SortKey};
@@ -677,6 +703,29 @@ direction = \"sideways\"
             .map(|e| e.file_name().to_string_lossy().into_owned())
             .collect();
         assert_eq!(entries, vec!["quicklime.toml".to_string()]);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn resolve_wallpaper_path_matches_portable_vs_appdata_mode() {
+        let root = unique_temp_dir("quicklime_wallpaper_path");
+        let exe_dir = root.join("bin");
+        let appdata_dir = root.join("appdata");
+        std::fs::create_dir_all(&exe_dir).expect("create exe dir");
+
+        // Without portable quicklime.toml, wallpaper lives under AppData\Quicklime.
+        assert_eq!(
+            resolve_wallpaper_path(Some(&exe_dir), Some(&appdata_dir)),
+            Some(appdata_dir.join("Quicklime").join("wallpaper.png"))
+        );
+
+        // With portable quicklime.toml beside the executable, wallpaper stays portable.
+        std::fs::write(exe_dir.join("quicklime.toml"), "version = 1\n").expect("write portable");
+        assert_eq!(
+            resolve_wallpaper_path(Some(&exe_dir), Some(&appdata_dir)),
+            Some(exe_dir.join("wallpaper.png"))
+        );
 
         let _ = std::fs::remove_dir_all(&root);
     }
