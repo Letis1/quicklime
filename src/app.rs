@@ -18,13 +18,14 @@ use crate::cache::{
 };
 use crate::codec::stream::AnimationStreamPlayer;
 use crate::codec::{
-    DEFAULT_JPEG_QUALITY, DecodedFrame, DecodedImage, ImageMetadata, LoopCount, SaveFormat,
-    encode_rgba_to_format, write_file_atomic,
+    AnimatedFormat, DEFAULT_JPEG_QUALITY, DecodedFrame, DecodedImage, ImageMetadata, LoopCount,
+    SaveFormat, encode_rgba_to_format, transform_animation, write_file_atomic,
 };
 use crate::ops::{
-    CropTransform, DeletedFileRecord, EditSession, FileUndoStack, ResizeFilter, crop_rgba,
-    dirs_match, flip_horizontal, flip_vertical, next_index_after_delete, nudge_crop_rect,
-    resize_rgba, rotate_90_ccw, rotate_90_cw, rotate_180, validate_rename_filename,
+    AnimEditSession, CropTransform, DeletedFileRecord, EditSession, FileUndoStack, Orientation,
+    ResizeFilter, crop_rgba, dirs_match, flip_horizontal, flip_vertical, next_index_after_delete,
+    nudge_crop_rect, resize_rgba, rotate_90_ccw, rotate_90_cw, rotate_180,
+    validate_rename_filename,
 };
 use crate::platform::{
     self, ClipboardContent, DragOutOutcome, FolderWatcher, RecycleOutcome, RestoreError,
@@ -61,6 +62,7 @@ pub enum AppEvent {
     OpenFileDialog,
     StartDragOut,
     ClipboardEncoded,
+    AnimEncoded,
     FileOpFinished,
     FolderWatchDirty(SourceId),
     FolderRescanned,
@@ -128,14 +130,30 @@ enum PendingUnsavedAction {
 enum DragOutFile {
     Existing(PathBuf),
     Staged { file: PathBuf, stage_dir: PathBuf },
+    CachedAnim(PathBuf),
 }
 
 impl DragOutFile {
     fn path(&self) -> &Path {
         match self {
-            Self::Existing(path) | Self::Staged { file: path, .. } => path,
+            Self::Existing(path) | Self::Staged { file: path, .. } | Self::CachedAnim(path) => path,
         }
     }
+}
+
+struct AnimStagedResult {
+    orientation: Orientation,
+    format: AnimatedFormat,
+    bytes: Arc<[u8]>,
+    staged_file: PathBuf,
+    stage_dir: PathBuf,
+}
+
+struct AnimEncodeOutcome {
+    generation: u64,
+    orientation: Orientation,
+    format: AnimatedFormat,
+    result: Result<(Arc<[u8]>, PathBuf, PathBuf), String>,
 }
 
 struct OpenOutcome {
@@ -432,6 +450,14 @@ pub struct QuicklimeApp {
     active_image: Option<Arc<DecodedImage>>,
     active_displayed_frame: Option<Arc<DecodedFrame>>,
     edit_session: Option<EditSession>,
+    anim_edit: Option<(AnimatedFormat, AnimEditSession)>,
+    anim_source_bytes: Option<Arc<[u8]>>,
+    anim_encode_generation: u64,
+    anim_encode_cancel: Option<Arc<AtomicBool>>,
+    anim_encode_at: Option<Instant>,
+    anim_encode_in_flight: Option<(u64, Orientation)>,
+    anim_encode_shared: Arc<(Mutex<Option<AnimEncodeOutcome>>, Condvar)>,
+    anim_staged: Option<AnimStagedResult>,
     pending_unsaved_action: Option<PendingUnsavedAction>,
     last_self_save: Option<(PathBuf, Instant)>,
     jpeg_quality: u8,
@@ -541,6 +567,14 @@ impl QuicklimeApp {
             active_image: None,
             active_displayed_frame: None,
             edit_session: None,
+            anim_edit: None,
+            anim_source_bytes: None,
+            anim_encode_generation: 0,
+            anim_encode_cancel: None,
+            anim_encode_at: None,
+            anim_encode_in_flight: None,
+            anim_encode_shared: Arc::new((Mutex::new(None), Condvar::new())),
+            anim_staged: None,
             pending_unsaved_action: None,
             last_self_save: None,
             jpeg_quality: DEFAULT_JPEG_QUALITY,
@@ -1237,6 +1271,7 @@ impl QuicklimeApp {
         self.active_image = None;
         self.active_displayed_frame = None;
         self.edit_session = None;
+        self.clear_anim_edit_state();
         self.anim_stream = None;
         self.anim_waiting_frame = None;
         self.anim = AnimPlayback::default();
@@ -1272,6 +1307,8 @@ impl QuicklimeApp {
         self.anim_stream = None;
         self.anim_waiting_frame = None;
         self.edit_session = None;
+        self.clear_anim_edit_state();
+        self.anim_source_bytes = img.stream.as_ref().map(|s| Arc::clone(&s.bytes));
         self.ui_state.crop = None;
         self.ui_state.resize_modal = None;
         self.sync_anim_seeking_ui();
@@ -1417,36 +1454,120 @@ impl QuicklimeApp {
         self.select_entry_immediate(next);
     }
 
+    fn has_unsaved_edits(&self) -> bool {
+        self.edit_session
+            .as_ref()
+            .is_some_and(EditSession::is_dirty)
+            || self.anim_edit.as_ref().is_some_and(|(_, s)| s.is_dirty())
+    }
+
+    fn can_undo_edit(&self) -> bool {
+        self.edit_session
+            .as_ref()
+            .is_some_and(EditSession::can_undo)
+            || self.anim_edit.as_ref().is_some_and(|(_, s)| s.can_undo())
+    }
+
+    fn can_redo_edit(&self) -> bool {
+        self.edit_session
+            .as_ref()
+            .is_some_and(EditSession::can_redo)
+            || self.anim_edit.as_ref().is_some_and(|(_, s)| s.can_redo())
+    }
+
+    fn active_anim_orientation(&self) -> Orientation {
+        self.anim_edit
+            .as_ref()
+            .map_or(Orientation::IDENTITY, |(_, s)| s.current())
+    }
+
+    fn orient_frame(&self, frame: Arc<DecodedFrame>) -> Arc<DecodedFrame> {
+        let ori = self.active_anim_orientation();
+        if ori.is_identity() {
+            frame
+        } else {
+            Arc::new(ori.apply_to_frame(frame.as_ref()))
+        }
+    }
+
+    fn remove_staged_dir_if_unused(&self, file: &Path, stage_dir: &Path) {
+        let recently_dragged = self
+            .last_drag_out
+            .as_ref()
+            .is_some_and(|(p, t)| p == file && t.elapsed() < Duration::from_secs(5));
+        if !recently_dragged {
+            let _ = std::fs::remove_dir_all(stage_dir);
+        }
+    }
+
+    fn cancel_anim_pre_encode(&mut self) {
+        self.anim_encode_at = None;
+        self.anim_encode_in_flight = None;
+        self.anim_encode_generation = self.anim_encode_generation.wrapping_add(1);
+        if let Some(cancel) = self.anim_encode_cancel.take() {
+            cancel.store(true, Ordering::Relaxed);
+        }
+        if let Ok(mut slot) = self.anim_encode_shared.0.lock() {
+            if let Some(outcome) = slot.take()
+                && let Ok((_, file, dir)) = outcome.result
+            {
+                self.remove_staged_dir_if_unused(&file, &dir);
+            }
+            self.anim_encode_shared.1.notify_all();
+        }
+    }
+
+    fn clear_anim_staged(&mut self) {
+        if let Some(staged) = self.anim_staged.take() {
+            self.remove_staged_dir_if_unused(&staged.staged_file, &staged.stage_dir);
+        }
+    }
+
+    fn clear_anim_edit_state(&mut self) {
+        self.cancel_anim_pre_encode();
+        self.clear_anim_staged();
+        self.anim_edit = None;
+        self.anim_source_bytes = None;
+    }
+
     fn sync_edit_ui_state(&mut self) {
-        let dirty = self
-            .edit_session
-            .as_ref()
-            .is_some_and(EditSession::is_dirty);
-        let can_undo = self
-            .edit_session
-            .as_ref()
-            .is_some_and(EditSession::can_undo);
-        let can_redo = self
-            .edit_session
-            .as_ref()
-            .is_some_and(EditSession::can_redo);
-        let multi_frame_source = self
-            .edit_session
-            .as_ref()
-            .is_some_and(|s| s.source_was_multiframe)
-            || self.ui_state.anim_frame_count > 1;
-        let writable_disk_path = self.active_folder.is_some()
-            && self
-                .ui_state
-                .active_path
-                .as_deref()
-                .and_then(SaveFormat::from_path)
-                .is_some();
+        let dirty = self.has_unsaved_edits();
+        let can_undo = self.can_undo_edit();
+        let can_redo = self.can_redo_edit();
+        let can_save_in_place = if self.active_folder.is_some()
+            && let Some(path) = self.ui_state.active_path.as_deref()
+        {
+            if let Some(session) = &self.edit_session {
+                !session.source_was_multiframe && SaveFormat::from_path(path).is_some()
+            } else if let Some((anim_fmt, _)) = self.anim_edit {
+                anim_fmt.matches_path(path)
+            } else {
+                self.ui_state.anim_frame_count <= 1 && SaveFormat::from_path(path).is_some()
+            }
+        } else {
+            false
+        };
 
         self.ui_state.edit_dirty = dirty;
         self.ui_state.can_edit_undo = can_undo;
         self.ui_state.can_edit_redo = can_redo;
-        self.ui_state.can_save_in_place = writable_disk_path && !multi_frame_source;
+        self.ui_state.can_save_in_place = can_save_in_place;
+    }
+
+    fn apply_crop_op_to_ui(&mut self, prev_dims: (u32, u32), crop_op: Option<CropTransform>) {
+        if let Some(crop) = &mut self.ui_state.crop {
+            crop.drag = None;
+            if let Some(op) = crop_op {
+                if let Some(rect) = crop.rect {
+                    crop.rect = Some(rect.transformed(op, prev_dims.0, prev_dims.1));
+                }
+                if op.swaps_axes() && crop.preset.is_fixed_non_square() {
+                    crop.swapped = !crop.swapped;
+                }
+            } else {
+                crop.rect = None;
+            }
+        }
     }
 
     fn active_frame_for_edit(&self) -> Option<Arc<DecodedFrame>> {
@@ -1501,19 +1622,7 @@ impl QuicklimeApp {
         }
 
         self.ui_state.image_dimensions = Some((frame.width, frame.height));
-        if let Some(crop) = &mut self.ui_state.crop {
-            crop.drag = None;
-            if let Some(op) = crop_op {
-                if let Some(rect) = crop.rect {
-                    crop.rect = Some(rect.transformed(op, prev_dims.0, prev_dims.1));
-                }
-                if op.swaps_axes() && crop.preset.is_fixed_non_square() {
-                    crop.swapped = !crop.swapped;
-                }
-            } else {
-                crop.rect = None;
-            }
-        }
+        self.apply_crop_op_to_ui(prev_dims, crop_op);
         self.active_displayed_frame = Some(frame);
         self.sync_edit_ui_state();
         self.sync_camera_transform();
@@ -1528,6 +1637,30 @@ impl QuicklimeApp {
     }
 
     fn apply_orientation_edit(&mut self, toast_label: &str, op: CropTransform) {
+        if self.edit_session.is_none()
+            && let Some(img) = self.active_image.as_ref()
+            && let Some(anim_fmt) = AnimatedFormat::from_decoded(img)
+        {
+            if let Err(err) = self.ensure_anim_source_bytes() {
+                self.ui_state.show_toast(
+                    format!("Animation edit failed: {err}"),
+                    Duration::from_secs(3),
+                );
+                self.request_redraw();
+                return;
+            }
+            let prev_dims = self.ui_state.image_dimensions.unwrap_or((1, 1));
+            let (_, session) = self
+                .anim_edit
+                .get_or_insert_with(|| (anim_fmt, AnimEditSession::new()));
+            let next_ori = session.push(op);
+            self.refresh_oriented_anim_frame(prev_dims, Some(op));
+            self.schedule_anim_pre_encode(anim_fmt, next_ori);
+            self.ui_state
+                .show_toast(toast_label.to_owned(), Duration::from_secs(2));
+            return;
+        }
+
         self.apply_pixel_transform(toast_label, Some(op), |f| {
             Ok(match op {
                 CropTransform::RotateCw => rotate_90_cw(f),
@@ -1566,6 +1699,7 @@ impl QuicklimeApp {
             }
         };
 
+        self.clear_anim_edit_state();
         let session = self
             .edit_session
             .get_or_insert_with(|| EditSession::new(base_frame, was_multiframe));
@@ -1701,24 +1835,330 @@ impl QuicklimeApp {
         });
     }
 
-    fn undo_edit(&mut self) {
-        let prev_dims = self.ui_state.image_dimensions.unwrap_or((1, 1));
-        let Some((next, crop_op)) = self.edit_session.as_mut().and_then(EditSession::undo) else {
+    fn ensure_anim_source_bytes(&mut self) -> Result<Arc<[u8]>, String> {
+        if let Some(bytes) = &self.anim_source_bytes {
+            return Ok(Arc::clone(bytes));
+        }
+        if let Some(img) = &self.active_image
+            && let Some(spec) = &img.stream
+        {
+            let bytes = Arc::clone(&spec.bytes);
+            self.anim_source_bytes = Some(Arc::clone(&bytes));
+            return Ok(bytes);
+        }
+        let source = self
+            .source
+            .as_ref()
+            .ok_or_else(|| "no active image source".to_owned())?;
+        let raw = source
+            .read_bytes(self.active_index)
+            .map_err(|err| format!("failed to read animation bytes: {err}"))?;
+        let bytes: Arc<[u8]> = Arc::from(raw);
+        self.anim_source_bytes = Some(Arc::clone(&bytes));
+        Ok(bytes)
+    }
+
+    fn anim_stage_filename(&self, format: AnimatedFormat) -> String {
+        let ext = format.extension();
+        let fallback = format!("quicklime_anim.{ext}");
+        self.ui_state
+            .display_name
+            .as_deref()
+            .and_then(|n| Path::new(n).file_stem()?.to_str())
+            .map(|stem| platform::sanitize_drag_filename(&format!("{stem}.{ext}"), &fallback))
+            .unwrap_or(fallback)
+    }
+
+    fn refresh_oriented_anim_frame(
+        &mut self,
+        prev_dims: (u32, u32),
+        crop_op: Option<CropTransform>,
+    ) {
+        let idx = self.anim.frame_index;
+        let raw_frame = if let Some(stream) = &self.anim_stream {
+            stream.get_frame(idx)
+        } else if let Some(img) = &self.active_image {
+            img.frames.get(idx).cloned().map(Arc::new)
+        } else {
+            None
+        };
+
+        if let Some(frame) = raw_frame {
+            self.upload_frame_to_gpu(frame, idx);
+        } else if let (Some(displayed), Some(op)) = (self.active_displayed_frame.clone(), crop_op) {
+            let next = Arc::new(match op {
+                CropTransform::RotateCw => rotate_90_cw(&displayed),
+                CropTransform::RotateCcw => rotate_90_ccw(&displayed),
+                CropTransform::Rotate180 => rotate_180(&displayed),
+                CropTransform::FlipHorizontal => flip_horizontal(&displayed),
+                CropTransform::FlipVertical => flip_vertical(&displayed),
+            });
+            self.upload_raw_frame_to_gpu(next, idx);
+        }
+
+        self.apply_crop_op_to_ui(prev_dims, crop_op);
+        self.sync_edit_ui_state();
+        self.update_window_title();
+        self.request_redraw();
+    }
+
+    fn schedule_anim_pre_encode(&mut self, format: AnimatedFormat, orientation: Orientation) {
+        self.cancel_anim_pre_encode();
+        if let Some(staged) = &self.anim_staged
+            && staged.format == format
+            && staged.orientation == orientation
+        {
+            return;
+        }
+        self.clear_anim_staged();
+        if orientation.is_identity() {
+            return;
+        }
+        let auto_cap = match format {
+            AnimatedFormat::Gif => 2000,
+            AnimatedFormat::Apng | AnimatedFormat::WebP => 300,
+        };
+        if self.ui_state.anim_frame_count > auto_cap {
+            return;
+        }
+        self.anim_encode_at = Some(Instant::now() + Duration::from_millis(250));
+    }
+
+    fn start_anim_pre_encode(&mut self) {
+        self.anim_encode_at = None;
+        let Some((format, session)) = &self.anim_edit else {
             return;
         };
-        self.activate_edited_frame(next, prev_dims, crop_op);
-        self.ui_state
-            .show_toast("Undid edit", Duration::from_secs(2));
+        let format = *format;
+        let orientation = session.current();
+        if orientation.is_identity() {
+            return;
+        }
+        if let Some(staged) = &self.anim_staged
+            && staged.format == format
+            && staged.orientation == orientation
+        {
+            return;
+        }
+        let Ok(raw_bytes) = self.ensure_anim_source_bytes() else {
+            return;
+        };
+        let stage_name = self.anim_stage_filename(format);
+        let Ok((staged_file, stage_dir)) = self.allocate_drag_stage_path(&stage_name) else {
+            return;
+        };
+
+        self.anim_encode_generation = self.anim_encode_generation.wrapping_add(1);
+        let generation = self.anim_encode_generation;
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_worker = Arc::clone(&cancel);
+        self.anim_encode_cancel = Some(cancel);
+        self.anim_encode_in_flight = Some((generation, orientation));
+
+        let shared = Arc::clone(&self.anim_encode_shared);
+        let proxy = self.proxy.clone();
+        let stage_dir_cleanup = stage_dir.clone();
+        let spawn_res = std::thread::Builder::new()
+            .name("quicklime-anim-encode".to_owned())
+            .spawn(move || {
+                let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    let encoded =
+                        transform_animation(&raw_bytes, format, orientation, &cancel_worker)?;
+                    if cancel_worker.load(Ordering::Relaxed) {
+                        return Err("cancelled".to_owned());
+                    }
+                    std::fs::write(&staged_file, &encoded)
+                        .map_err(|err| format!("failed to stage animated output: {err}"))?;
+                    Ok((Arc::from(encoded), staged_file.clone(), stage_dir.clone()))
+                }))
+                .unwrap_or_else(|_| Err("unexpected panic while encoding animation".to_owned()));
+
+                if result.is_err() {
+                    let _ = std::fs::remove_dir_all(&stage_dir);
+                }
+
+                let outcome = AnimEncodeOutcome {
+                    generation,
+                    orientation,
+                    format,
+                    result,
+                };
+                {
+                    let mut guard = shared.0.lock().unwrap_or_else(|e| e.into_inner());
+                    if guard
+                        .as_ref()
+                        .is_none_or(|cur| cur.generation <= generation)
+                    {
+                        *guard = Some(outcome);
+                    } else if let Ok((_, _, old_dir)) = outcome.result {
+                        let _ = std::fs::remove_dir_all(old_dir);
+                    }
+                    shared.1.notify_all();
+                }
+                let _ = proxy.send_event(AppEvent::AnimEncoded);
+            });
+
+        if spawn_res.is_err() {
+            let _ = std::fs::remove_dir_all(&stage_dir_cleanup);
+            self.anim_encode_in_flight = None;
+            self.anim_encode_cancel = None;
+        }
+    }
+
+    fn absorb_anim_encode_outcome(&mut self, outcome: AnimEncodeOutcome) -> Result<(), String> {
+        if outcome.generation != self.anim_encode_generation {
+            if let Ok((_, file, dir)) = outcome.result {
+                self.remove_staged_dir_if_unused(&file, &dir);
+            }
+            return Err("stale animation encode discarded".to_owned());
+        }
+        self.anim_encode_in_flight = None;
+        match outcome.result {
+            Ok((bytes, staged_file, stage_dir)) => {
+                self.clear_anim_staged();
+                self.anim_staged = Some(AnimStagedResult {
+                    orientation: outcome.orientation,
+                    format: outcome.format,
+                    bytes,
+                    staged_file,
+                    stage_dir,
+                });
+                Ok(())
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    fn handle_anim_encoded(&mut self) {
+        let maybe_outcome = self
+            .anim_encode_shared
+            .0
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        let Some(outcome) = maybe_outcome else {
+            return;
+        };
+        let _ = self.absorb_anim_encode_outcome(outcome);
+    }
+
+    fn resolve_edited_anim_staged(&mut self) -> Result<(Arc<[u8]>, PathBuf), String> {
+        let (format, orientation) = self
+            .anim_edit
+            .as_ref()
+            .map(|(f, s)| (*f, s.current()))
+            .ok_or_else(|| "no active animation edit session".to_owned())?;
+
+        if let Some(staged) = &self.anim_staged
+            && staged.format == format
+            && staged.orientation == orientation
+        {
+            return Ok((Arc::clone(&staged.bytes), staged.staged_file.clone()));
+        }
+
+        if let Some((in_flight_gen, in_flight_ori)) = self.anim_encode_in_flight
+            && in_flight_gen == self.anim_encode_generation
+            && in_flight_ori == orientation
+        {
+            let outcome = {
+                let (lock, cvar) = &*self.anim_encode_shared;
+                let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                loop {
+                    if let Some(existing) = guard.as_ref()
+                        && existing.generation == in_flight_gen
+                    {
+                        break guard.take().expect("checked matching generation");
+                    }
+                    guard = cvar.wait(guard).unwrap_or_else(|e| e.into_inner());
+                }
+            };
+            if self.absorb_anim_encode_outcome(outcome).is_ok()
+                && let Some(staged) = &self.anim_staged
+                && staged.format == format
+                && staged.orientation == orientation
+            {
+                return Ok((Arc::clone(&staged.bytes), staged.staged_file.clone()));
+            }
+        }
+
+        self.cancel_anim_pre_encode();
+        let raw_bytes = self.ensure_anim_source_bytes()?;
+        let bytes: Arc<[u8]> = if orientation.is_identity() {
+            raw_bytes
+        } else {
+            Arc::from(transform_animation(
+                &raw_bytes,
+                format,
+                orientation,
+                &AtomicBool::new(false),
+            )?)
+        };
+        let stage_name = self.anim_stage_filename(format);
+        let (staged_file, stage_dir) = self.allocate_drag_stage_path(&stage_name)?;
+        if let Err(err) = std::fs::write(&staged_file, &bytes) {
+            let _ = std::fs::remove_dir_all(&stage_dir);
+            return Err(format!("failed to stage animated file: {err}"));
+        }
+        self.clear_anim_staged();
+        self.anim_staged = Some(AnimStagedResult {
+            orientation,
+            format,
+            bytes: Arc::clone(&bytes),
+            staged_file: staged_file.clone(),
+            stage_dir,
+        });
+        Ok((bytes, staged_file))
+    }
+
+    fn resolve_anim_bytes_for_save(&mut self) -> Result<Arc<[u8]>, String> {
+        let Some((_, session)) = &self.anim_edit else {
+            return Err("no active animation edit session".to_owned());
+        };
+        if session.current().is_identity() {
+            self.ensure_anim_source_bytes()
+        } else {
+            self.resolve_edited_anim_staged().map(|(bytes, _)| bytes)
+        }
+    }
+
+    fn undo_edit(&mut self) {
+        if let Some((next, crop_op)) = self.edit_session.as_mut().and_then(EditSession::undo) {
+            let prev_dims = self.ui_state.image_dimensions.unwrap_or((1, 1));
+            self.activate_edited_frame(next, prev_dims, crop_op);
+            self.ui_state
+                .show_toast("Undid edit", Duration::from_secs(2));
+            return;
+        }
+        if let Some((anim_fmt, session)) = self.anim_edit.as_mut()
+            && let Some((next_ori, crop_op)) = session.undo()
+        {
+            let anim_fmt = *anim_fmt;
+            let prev_dims = self.ui_state.image_dimensions.unwrap_or((1, 1));
+            self.refresh_oriented_anim_frame(prev_dims, Some(crop_op));
+            self.schedule_anim_pre_encode(anim_fmt, next_ori);
+            self.ui_state
+                .show_toast("Undid edit", Duration::from_secs(2));
+        }
     }
 
     fn redo_edit(&mut self) {
-        let prev_dims = self.ui_state.image_dimensions.unwrap_or((1, 1));
-        let Some((next, crop_op)) = self.edit_session.as_mut().and_then(EditSession::redo) else {
+        if let Some((next, crop_op)) = self.edit_session.as_mut().and_then(EditSession::redo) {
+            let prev_dims = self.ui_state.image_dimensions.unwrap_or((1, 1));
+            self.activate_edited_frame(next, prev_dims, crop_op);
+            self.ui_state
+                .show_toast("Redid edit", Duration::from_secs(2));
             return;
-        };
-        self.activate_edited_frame(next, prev_dims, crop_op);
-        self.ui_state
-            .show_toast("Redid edit", Duration::from_secs(2));
+        }
+        if let Some((anim_fmt, session)) = self.anim_edit.as_mut()
+            && let Some((next_ori, crop_op)) = session.redo()
+        {
+            let anim_fmt = *anim_fmt;
+            let prev_dims = self.ui_state.image_dimensions.unwrap_or((1, 1));
+            self.refresh_oriented_anim_frame(prev_dims, Some(crop_op));
+            self.schedule_anim_pre_encode(anim_fmt, next_ori);
+            self.ui_state
+                .show_toast("Redid edit", Duration::from_secs(2));
+        }
     }
 
     fn default_save_location(&self, stem_suffix: &str) -> (String, Option<PathBuf>, String) {
@@ -1750,7 +2190,29 @@ impl QuicklimeApp {
         (format!("{stem}{stem_suffix}"), default_dir, default_ext)
     }
 
+    fn record_saved_active_path(&mut self, saved_path: &Path, byte_len: u64) {
+        if self
+            .ui_state
+            .active_path
+            .as_ref()
+            .is_some_and(|p| normalized_path_id(p) == normalized_path_id(saved_path))
+        {
+            self.last_self_save = Some((saved_path.to_path_buf(), Instant::now()));
+            if let Some(entry_id) = &self.active_entry_id {
+                self.cache.remove_entry(self.source_id, entry_id);
+            }
+            self.ui_state.file_size = Some(byte_len);
+            self.refresh_fs_metadata();
+        }
+    }
+
     fn save_active_image(&mut self, force_save_as: bool) -> bool {
+        if self.edit_session.is_none()
+            && let Some((anim_fmt, _)) = self.anim_edit
+        {
+            return self.save_edited_animation(anim_fmt, force_save_as);
+        }
+
         let Some(frame) = self.active_frame_for_edit() else {
             self.ui_state
                 .show_toast("No image loaded to save", Duration::from_secs(2));
@@ -1785,9 +2247,7 @@ impl QuicklimeApp {
                 self.request_redraw();
                 return false;
             }
-            self.last_self_save = Some((target_path, Instant::now()));
-            self.ui_state.file_size = Some(byte_len);
-            self.refresh_fs_metadata();
+            self.record_saved_active_path(&target_path, byte_len);
             if let Some(session) = &mut self.edit_session {
                 session.mark_saved();
             }
@@ -1816,22 +2276,155 @@ impl QuicklimeApp {
         if let Some(session) = &mut self.edit_session {
             session.mark_saved();
         }
-        if self
-            .ui_state
-            .active_path
-            .as_ref()
-            .is_some_and(|p| normalized_path_id(p) == normalized_path_id(&saved_path))
-        {
-            self.last_self_save = Some((saved_path.clone(), Instant::now()));
-            self.ui_state.file_size = Some(byte_len as u64);
-            self.refresh_fs_metadata();
-        }
+        self.record_saved_active_path(&saved_path, byte_len as u64);
         self.sync_edit_ui_state();
         self.update_window_title();
         let name = saved_path
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("image");
+        self.ui_state
+            .show_toast(format!("Saved {name}"), Duration::from_secs(2));
+        self.request_redraw();
+        true
+    }
+
+    fn save_edited_animation(&mut self, anim_fmt: AnimatedFormat, force_save_as: bool) -> bool {
+        if !force_save_as
+            && self.ui_state.can_save_in_place
+            && let Some(target_path) = self.ui_state.active_path.clone()
+            && anim_fmt.matches_path(&target_path)
+        {
+            let encoded = match self.resolve_anim_bytes_for_save() {
+                Ok(bytes) => bytes,
+                Err(err) => {
+                    self.ui_state
+                        .show_toast(format!("Save failed: {err}"), Duration::from_secs(4));
+                    self.request_redraw();
+                    return false;
+                }
+            };
+            let byte_len = encoded.len() as u64;
+            if let Err(err) = write_file_atomic(&target_path, &encoded) {
+                self.ui_state
+                    .show_toast(format!("Save failed: {err}"), Duration::from_secs(4));
+                self.request_redraw();
+                return false;
+            }
+            self.record_saved_active_path(&target_path, byte_len);
+            if let Some((_, session)) = &mut self.anim_edit {
+                session.mark_saved();
+            }
+            self.sync_edit_ui_state();
+            self.update_window_title();
+            let name = self.ui_state.display_name.as_deref().unwrap_or("animation");
+            self.ui_state
+                .show_toast(format!("Saved {name}"), Duration::from_secs(2));
+            self.request_redraw();
+            return true;
+        }
+
+        let (default_stem, default_dir, _) = self.default_save_location("");
+        let default_ext = anim_fmt.extension();
+        let mut dialog = rfd::FileDialog::new()
+            .set_title("Save Animation As")
+            .set_file_name(format!("{default_stem}.{default_ext}"));
+        dialog = match anim_fmt {
+            AnimatedFormat::Gif => dialog.add_filter("Animated GIF (*.gif)", &["gif"]),
+            AnimatedFormat::Apng => {
+                dialog.add_filter("Animated PNG (*.png;*.apng)", &["png", "apng"])
+            }
+            AnimatedFormat::WebP => dialog.add_filter("Animated WebP (*.webp)", &["webp"]),
+        };
+        dialog = dialog
+            .add_filter("PNG Image (*.png)", &["png"])
+            .add_filter("JPEG Image (*.jpg;*.jpeg)", &["jpg", "jpeg"])
+            .add_filter("WebP Image (*.webp)", &["webp"])
+            .add_filter("TIFF Image (*.tif;*.tiff)", &["tif", "tiff"])
+            .add_filter("BMP Image (*.bmp)", &["bmp"])
+            .add_filter("TGA Image (*.tga)", &["tga"])
+            .add_filter("QOI Image (*.qoi)", &["qoi"]);
+        if let Some(dir) = default_dir
+            && dir.is_dir()
+        {
+            dialog = dialog.set_directory(dir);
+        }
+        if let Some(window) = &self.window {
+            dialog = dialog.set_parent(window.as_ref());
+        }
+        let Some(mut target_path) = dialog.save_file() else {
+            return false;
+        };
+        if target_path.extension().is_none() {
+            target_path.set_extension(default_ext);
+        }
+
+        let byte_len = if anim_fmt.matches_path(&target_path) {
+            let encoded = match self.resolve_anim_bytes_for_save() {
+                Ok(bytes) => bytes,
+                Err(err) => {
+                    self.ui_state
+                        .show_toast(format!("Save failed: {err}"), Duration::from_secs(4));
+                    self.request_redraw();
+                    return false;
+                }
+            };
+            if let Err(err) = write_file_atomic(&target_path, &encoded) {
+                self.ui_state
+                    .show_toast(format!("Save failed: {err}"), Duration::from_secs(4));
+                self.request_redraw();
+                return false;
+            }
+            encoded.len() as u64
+        } else {
+            let Some(static_fmt) = SaveFormat::from_path(&target_path) else {
+                self.ui_state.show_toast(
+                    format!(
+                        "Unsupported save format (use {} or PNG/JPEG/WebP/TIFF/BMP/TGA/QOI)",
+                        anim_fmt.display_name()
+                    ),
+                    Duration::from_secs(4),
+                );
+                self.request_redraw();
+                return false;
+            };
+            let Some(frame) = self.active_frame_for_edit() else {
+                return false;
+            };
+            let encoded = match encode_rgba_to_format(
+                frame.width,
+                frame.height,
+                &frame.rgba,
+                static_fmt,
+                self.jpeg_quality,
+            ) {
+                Ok(bytes) => bytes,
+                Err(err) => {
+                    self.ui_state
+                        .show_toast(format!("Save failed: {err}"), Duration::from_secs(4));
+                    self.request_redraw();
+                    return false;
+                }
+            };
+            if let Err(err) = write_file_atomic(&target_path, &encoded) {
+                self.ui_state
+                    .show_toast(format!("Save failed: {err}"), Duration::from_secs(4));
+                self.request_redraw();
+                return false;
+            }
+            encoded.len() as u64
+        };
+
+        if let Some((_, session)) = &mut self.anim_edit {
+            session.mark_saved();
+        }
+        self.record_saved_active_path(&target_path, byte_len);
+        self.sync_edit_ui_state();
+        self.update_window_title();
+        let name = target_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("animation");
         self.ui_state
             .show_toast(format!("Saved {name}"), Duration::from_secs(2));
         self.request_redraw();
@@ -1900,11 +2493,7 @@ impl QuicklimeApp {
     }
 
     fn guard_unsaved(&mut self, action: PendingUnsavedAction) -> bool {
-        if !self
-            .edit_session
-            .as_ref()
-            .is_some_and(EditSession::is_dirty)
-        {
+        if !self.has_unsaved_edits() {
             self.ui_state.crop = None;
             return true;
         }
@@ -2146,6 +2735,11 @@ impl QuicklimeApp {
     }
 
     fn upload_frame_to_gpu(&mut self, frame: Arc<DecodedFrame>, frame_index: usize) {
+        let frame = self.orient_frame(frame);
+        self.upload_raw_frame_to_gpu(frame, frame_index);
+    }
+
+    fn upload_raw_frame_to_gpu(&mut self, frame: Arc<DecodedFrame>, frame_index: usize) {
         if let Some(gpu) = &mut self.gpu
             && let Err(err) = gpu.frame_renderer.viewport_mut().update_image_pixels(
                 &gpu.device,
@@ -2702,10 +3296,17 @@ impl QuicklimeApp {
     }
 
     fn prepare_drag_out_file(&mut self) -> Result<DragOutFile, String> {
-        let is_edited = self
-            .edit_session
-            .as_ref()
-            .is_some_and(EditSession::is_dirty);
+        if self.edit_session.is_none()
+            && self
+                .anim_edit
+                .as_ref()
+                .is_some_and(|(_, s)| !s.current().is_identity())
+        {
+            let (_, staged_file) = self.resolve_edited_anim_staged()?;
+            return Ok(DragOutFile::CachedAnim(staged_file));
+        }
+
+        let is_edited = self.has_unsaved_edits();
         if !is_edited && let Some(source) = &self.source {
             if let Some(path) = source.entry_path(self.active_index)
                 && path.is_file()
@@ -3693,10 +4294,7 @@ impl QuicklimeApp {
                                 normalized_path_id(saved_path) == normalized_path_id(cur_path)
                                     && saved_at.elapsed() <= Duration::from_secs(3)
                             });
-                        let is_edit_dirty = self
-                            .edit_session
-                            .as_ref()
-                            .is_some_and(EditSession::is_dirty);
+                        let is_edit_dirty = self.has_unsaved_edits();
 
                         if is_self_save || is_edit_dirty {
                             if is_self_save {
@@ -3985,6 +4583,7 @@ impl QuicklimeApp {
                 UiAction::UnsavedDiscard => {
                     self.ui_state.unsaved_modal = None;
                     self.edit_session = None;
+                    self.clear_anim_edit_state();
                     self.ui_state.crop = None;
                     self.sync_edit_ui_state();
                     self.update_window_title();
@@ -4261,11 +4860,7 @@ impl QuicklimeApp {
             'z' if !key_event.repeat && ctrl && !alt => {
                 if shift {
                     self.redo_edit();
-                } else if self
-                    .edit_session
-                    .as_ref()
-                    .is_some_and(EditSession::can_undo)
-                {
+                } else if self.can_undo_edit() {
                     self.undo_edit();
                 } else {
                     self.request_restore_last_deleted();
@@ -4413,6 +5008,7 @@ impl QuicklimeApp {
 
 impl Drop for QuicklimeApp {
     fn drop(&mut self) {
+        self.cancel_anim_pre_encode();
         self.folder_watcher = None;
         self.sync_settings_from_runtime();
         self.flush_settings_if_dirty();
@@ -4560,6 +5156,7 @@ impl ApplicationHandler<AppEvent> for QuicklimeApp {
             AppEvent::OpenFileDialog => self.open_file_dialog(),
             AppEvent::StartDragOut => self.run_drag_out(),
             AppEvent::ClipboardEncoded => self.handle_clipboard_encoded(),
+            AppEvent::AnimEncoded => self.handle_anim_encoded(),
             AppEvent::FileOpFinished => self.handle_file_op_finished(),
             AppEvent::FolderWatchDirty(source_id) => self.schedule_folder_rescan(source_id),
             AppEvent::FolderRescanned => self.handle_folder_rescanned(),
@@ -4695,6 +5292,11 @@ impl ApplicationHandler<AppEvent> for QuicklimeApp {
         {
             self.start_folder_rescan_if_ready();
         }
+        if let Some(encode_at) = self.anim_encode_at
+            && now >= encode_at
+        {
+            self.start_anim_pre_encode();
+        }
 
         let tick = self.advance_animation_if_due(now);
         if tick.frame_changed || tick.playback_changed {
@@ -4718,6 +5320,12 @@ impl ApplicationHandler<AppEvent> for QuicklimeApp {
             soonest_deadline = Some(match soonest_deadline {
                 Some(d) => d.min(rescan_at),
                 None => rescan_at,
+            });
+        }
+        if let Some(encode_at) = self.anim_encode_at {
+            soonest_deadline = Some(match soonest_deadline {
+                Some(d) => d.min(encode_at),
+                None => encode_at,
             });
         }
 

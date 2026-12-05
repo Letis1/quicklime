@@ -1,0 +1,704 @@
+use std::borrow::Cow;
+use std::io::Cursor;
+use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use image::AnimationDecoder;
+use image::metadata::LoopCount as ImageLoopCount;
+use zenwebp::decoder::LoopCount as WebpLoopCount;
+use zenwebp::mux::{AnimationConfig, AnimationEncoder};
+use zenwebp::{EncoderConfig, PixelLayout};
+
+use super::{DecodedFrame, DecodedImage};
+use crate::ops::{CropRect, Orientation};
+
+/// Animated container formats that support live orientation transforms and full re-encoding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AnimatedFormat {
+    Gif,
+    Apng,
+    WebP,
+}
+
+impl AnimatedFormat {
+    /// Returns the editable animation format if `img` is a supported multi-frame animation.
+    pub fn from_decoded(img: &DecodedImage) -> Option<Self> {
+        if img.frame_count() <= 1 || img.is_multi_page {
+            return None;
+        }
+        match img.format_name {
+            "GIF" => Some(Self::Gif),
+            "APNG" => Some(Self::Apng),
+            "WebP" => Some(Self::WebP),
+            _ => None,
+        }
+    }
+
+    /// Canonical lowercase file extension without leading dot.
+    pub fn extension(self) -> &'static str {
+        match self {
+            Self::Gif => "gif",
+            Self::Apng => "png",
+            Self::WebP => "webp",
+        }
+    }
+
+    /// Human-readable container label for UI dialogs and status messages.
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::Gif => "GIF",
+            Self::Apng => "APNG",
+            Self::WebP => "WebP",
+        }
+    }
+
+    /// Returns true if `path` uses a file extension compatible with this animation format.
+    pub fn matches_path(self, path: &Path) -> bool {
+        let Some(ext) = path.extension().and_then(|e| e.to_str()) else {
+            return false;
+        };
+        match self {
+            Self::Gif => ext.eq_ignore_ascii_case("gif"),
+            Self::Apng => ext.eq_ignore_ascii_case("png") || ext.eq_ignore_ascii_case("apng"),
+            Self::WebP => ext.eq_ignore_ascii_case("webp"),
+        }
+    }
+}
+
+/// Re-encodes an animated GIF, APNG, or WebP with `orientation` applied to every frame.
+pub fn transform_animation(
+    raw_bytes: &[u8],
+    format: AnimatedFormat,
+    orientation: Orientation,
+    cancel: &AtomicBool,
+) -> Result<Vec<u8>, String> {
+    if orientation.is_identity() {
+        return Ok(raw_bytes.to_vec());
+    }
+    if cancel.load(Ordering::Relaxed) {
+        return Err("cancelled".to_owned());
+    }
+
+    match format {
+        AnimatedFormat::Gif => transform_gif_lossless(raw_bytes, orientation, cancel),
+        AnimatedFormat::Apng => transform_apng_lossless(raw_bytes, orientation, cancel),
+        AnimatedFormat::WebP => transform_webp_animated(raw_bytes, orientation, cancel),
+    }
+}
+
+fn check_cancelled(cancel: &AtomicBool) -> Result<(), String> {
+    if cancel.load(Ordering::Relaxed) {
+        Err("cancelled".to_owned())
+    } else {
+        Ok(())
+    }
+}
+
+fn transform_gif_lossless(
+    raw_bytes: &[u8],
+    orientation: Orientation,
+    cancel: &AtomicBool,
+) -> Result<Vec<u8>, String> {
+    let mut opts = gif::DecodeOptions::new();
+    opts.set_color_output(gif::ColorOutput::Indexed);
+    let mut decoder = opts
+        .read_info(Cursor::new(raw_bytes))
+        .map_err(|err| format!("GIF header read failed: {err}"))?;
+
+    let screen_w = u32::from(decoder.width()).max(1);
+    let screen_h = u32::from(decoder.height()).max(1);
+    let (out_w, out_h) = orientation.transformed_dimensions(screen_w, screen_h);
+    let out_w_u16 = u16::try_from(out_w).map_err(|_| "GIF width exceeds 65535".to_owned())?;
+    let out_h_u16 = u16::try_from(out_h).map_err(|_| "GIF height exceeds 65535".to_owned())?;
+
+    let global_palette = decoder
+        .global_palette()
+        .map(<[u8]>::to_vec)
+        .unwrap_or_default();
+    let repeat = decoder.repeat();
+
+    let mut out = Vec::new();
+    let mut encoder = gif::Encoder::new(&mut out, out_w_u16, out_h_u16, &global_palette)
+        .map_err(|err| format!("GIF encoder init failed: {err}"))?;
+    encoder
+        .set_repeat(repeat)
+        .map_err(|err| format!("GIF repeat write failed: {err}"))?;
+
+    let mut frame_count = 0usize;
+    while let Some(src_frame) = decoder
+        .read_next_frame()
+        .map_err(|err| format!("GIF frame decode failed: {err}"))?
+    {
+        check_cancelled(cancel)?;
+        frame_count += 1;
+
+        let fw = u32::from(src_frame.width);
+        let fh = u32::from(src_frame.height);
+        if fw == 0 || fh == 0 {
+            continue;
+        }
+        let expected_len = (fw as usize)
+            .checked_mul(fh as usize)
+            .ok_or_else(|| "GIF frame dimensions overflow".to_owned())?;
+        if src_frame.buffer.len() < expected_len {
+            return Err("GIF indexed frame buffer is truncated".to_owned());
+        }
+
+        let fl = u32::from(src_frame.left);
+        let ft = u32::from(src_frame.top);
+        // Clip any malformed frame whose declared rectangle spills past the logical screen.
+        let (clip_w, clip_h, clipped_indices) =
+            if fl < screen_w && ft < screen_h && fl + fw <= screen_w && ft + fh <= screen_h {
+                (fw, fh, Cow::Borrowed(&src_frame.buffer[..expected_len]))
+            } else if fl >= screen_w || ft >= screen_h {
+                continue;
+            } else {
+                let cw = fw.min(screen_w - fl);
+                let ch = fh.min(screen_h - ft);
+                let mut buf = Vec::with_capacity((cw as usize) * (ch as usize));
+                for row in 0..(ch as usize) {
+                    let start = row * (fw as usize);
+                    buf.extend_from_slice(&src_frame.buffer[start..start + (cw as usize)]);
+                }
+                (cw, ch, Cow::Owned(buf))
+            };
+
+        let src_rect = CropRect {
+            x: fl,
+            y: ft,
+            width: clip_w,
+            height: clip_h,
+        };
+        let dst_rect = orientation.apply_to_crop_rect(src_rect, screen_w, screen_h);
+        let (new_w, new_h, transformed_indices) =
+            orientation.apply_to_indexed(clip_w, clip_h, &clipped_indices);
+
+        let out_frame = gif::Frame {
+            delay: src_frame.delay,
+            dispose: src_frame.dispose,
+            transparent: src_frame.transparent,
+            needs_user_input: src_frame.needs_user_input,
+            top: dst_rect.y as u16,
+            left: dst_rect.x as u16,
+            width: new_w as u16,
+            height: new_h as u16,
+            // Decoder already de-interlaces frame.buffer; encoding must mark rows linear.
+            interlaced: false,
+            palette: src_frame.palette.clone(),
+            buffer: Cow::Owned(transformed_indices),
+        };
+        encoder
+            .write_frame(&out_frame)
+            .map_err(|err| format!("GIF frame write failed: {err}"))?;
+    }
+
+    if frame_count == 0 {
+        return Err("GIF contains zero frames".to_owned());
+    }
+
+    encoder
+        .into_inner()
+        .map_err(|err| format!("GIF finalize failed: {err}"))?;
+    Ok(out)
+}
+
+fn delay_ms_from_image_frame(frame: &image::Frame) -> u32 {
+    let (num, den) = frame.delay().numer_denom_ms();
+    if den == 0 {
+        100
+    } else {
+        u32::try_from(u64::from(num) / u64::from(den)).unwrap_or(u32::MAX)
+    }
+}
+
+fn delay_fraction_for_apng(delay_ms: u32) -> (u16, u16) {
+    if delay_ms <= u32::from(u16::MAX) {
+        (delay_ms as u16, 1000)
+    } else {
+        let cs = (delay_ms / 10).min(u32::from(u16::MAX)) as u16;
+        (cs, 100)
+    }
+}
+
+fn transform_apng_lossless(
+    raw_bytes: &[u8],
+    orientation: Orientation,
+    cancel: &AtomicBool,
+) -> Result<Vec<u8>, String> {
+    let num_frames = crate::codec::stream::count_apng_frames(raw_bytes)
+        .ok_or_else(|| "APNG acTL chunk is missing or has zero frames".to_owned())?;
+    let num_frames_u32 =
+        u32::try_from(num_frames).map_err(|_| "APNG frame count exceeds u32 range".to_owned())?;
+
+    let decoder = image::codecs::png::PngDecoder::new(Cursor::new(raw_bytes))
+        .map_err(|err| format!("PNG decode failed: {err}"))?;
+    let apng = decoder
+        .apng()
+        .map_err(|err| format!("APNG decode failed: {err}"))?;
+    let num_plays = match apng.loop_count() {
+        ImageLoopCount::Infinite => 0,
+        ImageLoopCount::Finite(n) => n.get(),
+    };
+
+    let mut frames = apng.into_frames();
+    let Some(first_res) = frames.next() else {
+        return Err("APNG contains zero frames".to_owned());
+    };
+    check_cancelled(cancel)?;
+    let first_frame = first_res.map_err(|err| format!("APNG frame 0 decode failed: {err}"))?;
+    let first_delay_ms = delay_ms_from_image_frame(&first_frame);
+    let first_rgba_buf = first_frame.into_buffer();
+    let (fw0, fh0) = first_rgba_buf.dimensions();
+    let first_transformed = orientation.apply_to_frame(&DecodedFrame {
+        width: fw0,
+        height: fh0,
+        rgba: first_rgba_buf.into_raw(),
+        delay: Duration::from_millis(u64::from(first_delay_ms)),
+    });
+
+    let mut out = Vec::new();
+    let mut written = 0usize;
+    {
+        let mut encoder =
+            png::Encoder::new(&mut out, first_transformed.width, first_transformed.height);
+        encoder.set_color(png::ColorType::Rgba);
+        encoder.set_depth(png::BitDepth::Eight);
+        encoder.set_compression(png::Compression::Fast);
+        encoder
+            .set_animated(num_frames_u32, num_plays)
+            .map_err(|err| format!("APNG animated setup failed: {err}"))?;
+        encoder
+            .set_dispose_op(png::DisposeOp::Background)
+            .map_err(|err| format!("APNG dispose setup failed: {err}"))?;
+        encoder
+            .set_blend_op(png::BlendOp::Source)
+            .map_err(|err| format!("APNG blend setup failed: {err}"))?;
+        let mut writer = encoder
+            .write_header()
+            .map_err(|err| format!("APNG header write failed: {err}"))?;
+
+        let (num0, den0) = delay_fraction_for_apng(first_delay_ms);
+        writer
+            .set_frame_delay(num0, den0)
+            .map_err(|err| format!("APNG frame delay set failed: {err}"))?;
+        writer
+            .write_image_data(&first_transformed.rgba)
+            .map_err(|err| format!("APNG frame write failed: {err}"))?;
+        written += 1;
+
+        while written < num_frames {
+            let Some(frame_res) = frames.next() else {
+                break;
+            };
+            check_cancelled(cancel)?;
+            let frame =
+                frame_res.map_err(|err| format!("APNG frame {written} decode failed: {err}"))?;
+            let delay_ms = delay_ms_from_image_frame(&frame);
+            let rgba_buf = frame.into_buffer();
+            let (width, height) = rgba_buf.dimensions();
+            let transformed = orientation.apply_to_frame(&DecodedFrame {
+                width,
+                height,
+                rgba: rgba_buf.into_raw(),
+                delay: Duration::from_millis(u64::from(delay_ms)),
+            });
+
+            let (delay_num, delay_den) = delay_fraction_for_apng(delay_ms);
+            writer
+                .set_frame_delay(delay_num, delay_den)
+                .map_err(|err| format!("APNG frame delay set failed: {err}"))?;
+            writer
+                .write_image_data(&transformed.rgba)
+                .map_err(|err| format!("APNG frame write failed: {err}"))?;
+            written += 1;
+        }
+
+        if written != num_frames {
+            return Err(format!(
+                "APNG frame count mismatch: expected {num_frames}, decoded {written}"
+            ));
+        }
+        writer
+            .finish()
+            .map_err(|err| format!("APNG finalize failed: {err}"))?;
+    }
+
+    Ok(out)
+}
+
+fn detect_webp_animation_lossless(raw_bytes: &[u8]) -> bool {
+    if raw_bytes.len() < 12 || &raw_bytes[0..4] != b"RIFF" || &raw_bytes[8..12] != b"WEBP" {
+        return false;
+    }
+    let mut saw_vp8l = false;
+    let mut pos = 12usize;
+    while pos + 8 <= raw_bytes.len() {
+        let fourcc = &raw_bytes[pos..pos + 4];
+        let size =
+            u32::from_le_bytes(raw_bytes[pos + 4..pos + 8].try_into().unwrap_or([0; 4])) as usize;
+        pos += 8;
+        let Some(padded) = size.checked_add(size & 1) else {
+            break;
+        };
+        let Some(end) = pos.checked_add(padded) else {
+            break;
+        };
+        if end > raw_bytes.len() {
+            break;
+        }
+        if fourcc == b"ANMF" && size >= 16 {
+            let mut sub_pos = pos + 16;
+            let frame_end = pos + size;
+            while sub_pos + 8 <= frame_end {
+                let sub_cc = &raw_bytes[sub_pos..sub_pos + 4];
+                let sub_size = u32::from_le_bytes(
+                    raw_bytes[sub_pos + 4..sub_pos + 8]
+                        .try_into()
+                        .unwrap_or([0; 4]),
+                ) as usize;
+                sub_pos += 8;
+                let Some(sub_pad) = sub_size.checked_add(sub_size & 1) else {
+                    break;
+                };
+                if sub_cc == b"VP8 " {
+                    return false;
+                }
+                if sub_cc == b"VP8L" {
+                    saw_vp8l = true;
+                }
+                let Some(next_sub) = sub_pos.checked_add(sub_pad) else {
+                    break;
+                };
+                sub_pos = next_sub;
+            }
+        }
+        pos = end;
+    }
+    saw_vp8l
+}
+
+fn transform_webp_animated(
+    raw_bytes: &[u8],
+    orientation: Orientation,
+    cancel: &AtomicBool,
+) -> Result<Vec<u8>, String> {
+    let decoder = image::codecs::webp::WebPDecoder::new(Cursor::new(raw_bytes))
+        .map_err(|err| format!("WebP decode failed: {err}"))?;
+    if !decoder.has_animation() {
+        return Err("WebP image is not animated".to_owned());
+    }
+
+    let loop_count = match decoder.loop_count() {
+        ImageLoopCount::Infinite => WebpLoopCount::Forever,
+        ImageLoopCount::Finite(n) => {
+            let clamped = n.get().min(u32::from(u16::MAX)) as u16;
+            WebpLoopCount::Times(
+                std::num::NonZeroU16::new(clamped).unwrap_or(std::num::NonZeroU16::MIN),
+            )
+        }
+    };
+    let is_lossless = detect_webp_animation_lossless(raw_bytes);
+    let frame_cfg = if is_lossless {
+        EncoderConfig::new_lossless().with_method(2)
+    } else {
+        EncoderConfig::new_lossy().with_quality(88.0).with_method(2)
+    };
+    let anim_cfg = AnimationConfig {
+        loop_count,
+        ..Default::default()
+    };
+
+    let frames = decoder.into_frames();
+    let mut encoder: Option<(AnimationEncoder, u32, u32)> = None;
+
+    for (idx, frame_res) in frames.enumerate() {
+        check_cancelled(cancel)?;
+        let frame = frame_res.map_err(|err| format!("WebP frame {idx} decode failed: {err}"))?;
+        let delay_ms = delay_ms_from_image_frame(&frame);
+        let rgba_buf = frame.into_buffer();
+        let (width, height) = rgba_buf.dimensions();
+        let src_frame = DecodedFrame {
+            width,
+            height,
+            rgba: rgba_buf.into_raw(),
+            delay: Duration::from_millis(u64::from(delay_ms)),
+        };
+        let transformed = orientation.apply_to_frame(&src_frame);
+
+        match encoder.as_mut() {
+            None => {
+                let mut enc =
+                    AnimationEncoder::new(transformed.width, transformed.height, anim_cfg.clone())
+                        .map_err(|err| format!("WebP anim encoder init failed: {err}"))?;
+                enc.add_frame(&transformed.rgba, PixelLayout::Rgba8, 0, &frame_cfg)
+                    .map_err(|err| format!("WebP frame {idx} encode failed: {err}"))?;
+                encoder = Some((enc, delay_ms, delay_ms));
+            }
+            Some((enc, timestamp_ms, last_dur_ms)) => {
+                enc.add_frame(
+                    &transformed.rgba,
+                    PixelLayout::Rgba8,
+                    *timestamp_ms,
+                    &frame_cfg,
+                )
+                .map_err(|err| format!("WebP frame {idx} encode failed: {err}"))?;
+                *timestamp_ms = timestamp_ms.saturating_add(delay_ms);
+                *last_dur_ms = delay_ms;
+            }
+        }
+    }
+
+    let Some((enc, _, last_dur_ms)) = encoder else {
+        return Err("WebP animation contains zero frames".to_owned());
+    };
+    enc.finalize(last_dur_ms)
+        .map_err(|err| format!("WebP anim finalize failed: {err}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use std::borrow::Cow;
+    use std::path::Path;
+    use std::sync::atomic::AtomicBool;
+    use std::time::Duration;
+
+    use super::{AnimatedFormat, transform_animation};
+    use crate::codec::decode_bytes;
+    use crate::ops::{CropTransform, Orientation};
+
+    fn sample_gif_with_subrect() -> Vec<u8> {
+        let global_palette = [
+            10, 20, 30, // 0: bg / dark
+            200, 40, 40, // 1: red
+            40, 200, 40, // 2: green
+            40, 40, 220, // 3: blue
+        ];
+        let local_palette = [
+            0, 0, 0, // 0: transparent
+            250, 220, 30, // 1: yellow
+        ];
+        let mut out = Vec::new();
+        {
+            let mut enc = gif::Encoder::new(&mut out, 4, 3, &global_palette).expect("gif enc");
+            enc.set_repeat(gif::Repeat::Infinite).expect("repeat");
+
+            // Frame 0: full 4x3 with distinct corner colors
+            let mut f0 = gif::Frame {
+                width: 4,
+                height: 3,
+                delay: 6, // 60 ms
+                dispose: gif::DisposalMethod::Keep,
+                buffer: Cow::Owned(vec![
+                    1, 2, 3, 0, // row 0
+                    0, 1, 2, 3, // row 1
+                    3, 2, 1, 0, // row 2
+                ]),
+                ..Default::default()
+            };
+            f0.interlaced = false;
+            enc.write_frame(&f0).expect("write f0");
+
+            // Frame 1: 2x1 sub-rect at (2, 1) with local palette + transparency
+            let f1 = gif::Frame {
+                left: 2,
+                top: 1,
+                width: 2,
+                height: 1,
+                delay: 14, // 140 ms
+                dispose: gif::DisposalMethod::Keep,
+                transparent: Some(0),
+                palette: Some(local_palette.to_vec()),
+                buffer: Cow::Owned(vec![0, 1]),
+                ..Default::default()
+            };
+            enc.write_frame(&f1).expect("write f1");
+        }
+        out
+    }
+
+    fn sample_apng_bytes() -> Vec<u8> {
+        let mut out = Vec::new();
+        {
+            let mut enc = png::Encoder::new(&mut out, 3, 2);
+            enc.set_color(png::ColorType::Rgba);
+            enc.set_depth(png::BitDepth::Eight);
+            enc.set_animated(2, 0).expect("animated");
+            enc.set_dispose_op(png::DisposeOp::Background)
+                .expect("dispose");
+            enc.set_blend_op(png::BlendOp::Source).expect("blend");
+            let mut w = enc.write_header().expect("header");
+
+            let frame0: Vec<u8> = vec![
+                255, 0, 0, 255, 0, 255, 0, 200, 0, 0, 255, 255, 50, 50, 50, 255, 100, 150, 200,
+                128, 250, 240, 230, 255,
+            ];
+            let frame1: Vec<u8> = vec![
+                10, 20, 30, 255, 40, 50, 60, 0, 70, 80, 90, 255, 110, 120, 130, 255, 140, 150, 160,
+                255, 170, 180, 190, 255,
+            ];
+
+            w.set_frame_delay(45, 1000).expect("delay 0");
+            w.write_image_data(&frame0).expect("f0");
+            w.set_frame_delay(120, 1000).expect("delay 1");
+            w.write_image_data(&frame1).expect("f1");
+            w.finish().expect("finish");
+        }
+        out
+    }
+
+    fn sample_webp_anim_bytes(lossless: bool) -> Vec<u8> {
+        use zenwebp::decoder::LoopCount as WebpLoopCount;
+        use zenwebp::mux::{AnimationConfig, AnimationEncoder};
+        use zenwebp::{EncoderConfig, PixelLayout};
+
+        let anim_cfg = AnimationConfig {
+            loop_count: WebpLoopCount::Forever,
+            minimize_size: false,
+            ..Default::default()
+        };
+        let frame_cfg = if lossless {
+            EncoderConfig::new_lossless()
+        } else {
+            EncoderConfig::new_lossy().with_quality(95.0)
+        };
+        let mut enc = AnimationEncoder::new(4, 3, anim_cfg).expect("webp anim");
+        let f0: Vec<u8> = (0..(4 * 3))
+            .flat_map(|i| {
+                let v = (i * 20) as u8;
+                [v, 255 - v, (v / 2).wrapping_add(30), 255]
+            })
+            .collect();
+        let mut f1 = f0.clone();
+        f1[0] = 250;
+        f1[1] = 10;
+        f1[2] = 10;
+        f1[3] = 180;
+
+        enc.add_frame(&f0, PixelLayout::Rgba8, 0, &frame_cfg)
+            .expect("f0");
+        enc.add_frame(&f1, PixelLayout::Rgba8, 70, &frame_cfg)
+            .expect("f1");
+        enc.finalize(130).expect("finalize")
+    }
+
+    #[test]
+    fn gif_lossless_transform_round_trips_subrects_palettes_and_delays() {
+        let raw = sample_gif_with_subrect();
+        let orig = decode_bytes(&raw, Some("gif")).expect("orig gif");
+        assert_eq!(orig.frame_count(), 2);
+
+        let cancel = AtomicBool::new(false);
+        let composite = Orientation::IDENTITY
+            .compose(CropTransform::RotateCw)
+            .compose(CropTransform::FlipHorizontal);
+        for ori in [
+            Orientation::IDENTITY.compose(CropTransform::RotateCw),
+            Orientation::IDENTITY.compose(CropTransform::FlipHorizontal),
+            composite,
+        ] {
+            let transformed_bytes = transform_animation(&raw, AnimatedFormat::Gif, ori, &cancel)
+                .expect("gif transform");
+            let decoded = decode_bytes(&transformed_bytes, Some("gif")).expect("re-decode gif");
+            assert_eq!(decoded.frame_count(), orig.frame_count());
+            for (i, (orig_f, new_f)) in orig.frames.iter().zip(decoded.frames.iter()).enumerate() {
+                let expected = ori.apply_to_frame(orig_f);
+                assert_eq!(
+                    (new_f.width, new_f.height),
+                    (expected.width, expected.height),
+                    "GIF dims mismatch frame {i} for {ori:?}"
+                );
+                assert_eq!(new_f.delay, orig_f.delay, "GIF delay mismatch frame {i}");
+                assert_eq!(
+                    new_f.rgba, expected.rgba,
+                    "GIF pixel mismatch frame {i} for {ori:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn apng_lossless_transform_round_trips_pixels_alpha_and_delays() {
+        let raw = sample_apng_bytes();
+        let orig = decode_bytes(&raw, Some("png")).expect("orig apng");
+        assert_eq!(orig.format_name, "APNG");
+        assert_eq!(orig.frame_count(), 2);
+
+        let cancel = AtomicBool::new(false);
+        for ori in [
+            Orientation::IDENTITY.compose(CropTransform::RotateCw),
+            Orientation::IDENTITY.compose(CropTransform::FlipVertical),
+        ] {
+            let transformed_bytes = transform_animation(&raw, AnimatedFormat::Apng, ori, &cancel)
+                .expect("apng transform");
+            let decoded = decode_bytes(&transformed_bytes, Some("png")).expect("re-decode apng");
+            assert_eq!(decoded.format_name, "APNG");
+            assert_eq!(decoded.frame_count(), orig.frame_count());
+            for (i, (orig_f, new_f)) in orig.frames.iter().zip(decoded.frames.iter()).enumerate() {
+                let expected = ori.apply_to_frame(orig_f);
+                assert_eq!(
+                    (new_f.width, new_f.height),
+                    (expected.width, expected.height),
+                    "APNG dims mismatch frame {i}"
+                );
+                assert_eq!(new_f.delay, orig_f.delay, "APNG delay mismatch frame {i}");
+                assert_eq!(
+                    new_f.rgba, expected.rgba,
+                    "APNG pixel mismatch frame {i} for {ori:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn webp_animated_transform_round_trips_lossless_and_lossy() {
+        let cancel = AtomicBool::new(false);
+        let raw_lossless = sample_webp_anim_bytes(true);
+        let orig_ll = decode_bytes(&raw_lossless, Some("webp")).expect("orig lossless webp");
+        assert_eq!(orig_ll.frame_count(), 2);
+
+        for ori in [
+            Orientation::IDENTITY.compose(CropTransform::RotateCw),
+            Orientation::IDENTITY.compose(CropTransform::FlipHorizontal),
+        ] {
+            let encoded = transform_animation(&raw_lossless, AnimatedFormat::WebP, ori, &cancel)
+                .expect("webp lossless transform");
+            let decoded = decode_bytes(&encoded, Some("webp")).expect("re-decode lossless webp");
+            assert_eq!(decoded.format_name, "WebP");
+            assert_eq!(decoded.frame_count(), 2);
+            for (i, (orig_f, new_f)) in orig_ll.frames.iter().zip(decoded.frames.iter()).enumerate()
+            {
+                let expected = ori.apply_to_frame(orig_f);
+                assert_eq!(
+                    (new_f.width, new_f.height),
+                    (expected.width, expected.height)
+                );
+                assert_eq!(new_f.delay, orig_f.delay);
+                assert_eq!(
+                    new_f.rgba, expected.rgba,
+                    "WebP lossless pixel mismatch frame {i} for {ori:?}"
+                );
+            }
+        }
+
+        let raw_lossy = sample_webp_anim_bytes(false);
+        let ori = Orientation::IDENTITY.compose(CropTransform::RotateCcw);
+        let encoded_lossy = transform_animation(&raw_lossy, AnimatedFormat::WebP, ori, &cancel)
+            .expect("webp lossy transform");
+        let decoded_lossy =
+            decode_bytes(&encoded_lossy, Some("webp")).expect("re-decode lossy webp");
+        assert_eq!(decoded_lossy.dimensions(), (3, 4));
+        assert_eq!(decoded_lossy.frame_count(), 2);
+        assert_eq!(decoded_lossy.frames[0].delay, Duration::from_millis(70));
+        assert_eq!(decoded_lossy.frames[1].delay, Duration::from_millis(130));
+    }
+
+    #[test]
+    fn animated_format_extension_matching_handles_apng_and_aliases() {
+        assert!(AnimatedFormat::Gif.matches_path(Path::new("loop.GIF")));
+        assert!(!AnimatedFormat::Gif.matches_path(Path::new("loop.png")));
+        assert!(AnimatedFormat::Apng.matches_path(Path::new("anim.png")));
+        assert!(AnimatedFormat::Apng.matches_path(Path::new("anim.apng")));
+        assert!(AnimatedFormat::WebP.matches_path(Path::new("clip.WEBP")));
+    }
+}

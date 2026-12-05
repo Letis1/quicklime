@@ -9,6 +9,7 @@ egui = "0.38"
 egui-wgpu = "0.38"
 egui-winit = "0.38"
 encoding_rs = "0.8"
+gif = "0.14"
 image = { version = "0.25", default-features = false, features = [
     "bmp",
     "dds",
@@ -38,6 +39,7 @@ toml_edit = "0.25"
 unrar = "0.5"
 wgpu = "30"
 winit = "0.30"
+zenwebp = "0.4"
 zip = { version = "9", default-features = false, features = ["aes-crypto", "deflate", "bzip2", "zstd"] }
 
 [target.'cfg(windows)'.dependencies]

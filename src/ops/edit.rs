@@ -39,6 +39,186 @@ impl CropTransform {
     }
 }
 
+/// Net dihedral ($D_4$) orientation state: horizontal flip followed by `rot_cw * 90` degrees CW.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct Orientation {
+    pub flip_h: bool,
+    pub rot_cw: u8,
+}
+
+impl Orientation {
+    pub const IDENTITY: Self = Self {
+        flip_h: false,
+        rot_cw: 0,
+    };
+
+    /// Returns true when this orientation is the identity transform.
+    pub fn is_identity(self) -> bool {
+        !self.flip_h && self.rot_cw.is_multiple_of(4)
+    }
+
+    /// Returns true when image width and height swap axes.
+    pub fn swaps_axes(self) -> bool {
+        self.rot_cw % 2 == 1
+    }
+
+    /// Returns `(out_width, out_height)` for a source grid of size `(width, height)`.
+    pub fn transformed_dimensions(self, width: u32, height: u32) -> (u32, u32) {
+        if self.swaps_axes() {
+            (height, width)
+        } else {
+            (width, height)
+        }
+    }
+
+    /// Returns the composed orientation obtained by applying `op` after `self`.
+    pub fn compose(self, op: CropTransform) -> Self {
+        let r = self.rot_cw % 4;
+        match op {
+            CropTransform::RotateCw => Self {
+                flip_h: self.flip_h,
+                rot_cw: (r + 1) % 4,
+            },
+            CropTransform::RotateCcw => Self {
+                flip_h: self.flip_h,
+                rot_cw: (r + 3) % 4,
+            },
+            CropTransform::Rotate180 => Self {
+                flip_h: self.flip_h,
+                rot_cw: (r + 2) % 4,
+            },
+            CropTransform::FlipHorizontal => Self {
+                flip_h: !self.flip_h,
+                rot_cw: (4 - r) % 4,
+            },
+            CropTransform::FlipVertical => Self {
+                flip_h: !self.flip_h,
+                rot_cw: (6 - r) % 4,
+            },
+        }
+    }
+
+    /// Applies this net orientation directly to an RGBA8 frame in a single pass.
+    pub fn apply_to_frame(self, frame: &DecodedFrame) -> DecodedFrame {
+        let (width, height, rgba) =
+            transform_grid::<4>(frame.width, frame.height, &frame.rgba, self);
+        DecodedFrame {
+            width,
+            height,
+            rgba,
+            delay: frame.delay,
+        }
+    }
+
+    /// Applies this net orientation directly to a 1-byte-per-pixel indexed grid.
+    pub fn apply_to_indexed(self, width: u32, height: u32, indices: &[u8]) -> (u32, u32, Vec<u8>) {
+        transform_grid::<1>(width, height, indices, self)
+    }
+
+    /// Transforms a crop or sub-frame rectangle inside `(img_w, img_h)` by `self`.
+    pub fn apply_to_crop_rect(self, rect: CropRect, img_w: u32, img_h: u32) -> CropRect {
+        let w = img_w.max(1);
+        let h = img_h.max(1);
+        let mut out = rect.clamped(w, h);
+        if self.flip_h {
+            out = out.transformed(CropTransform::FlipHorizontal, w, h);
+        }
+        match self.rot_cw % 4 {
+            0 => out,
+            1 => out.transformed(CropTransform::RotateCw, w, h),
+            2 => out.transformed(CropTransform::Rotate180, w, h),
+            3 => out.transformed(CropTransform::RotateCcw, w, h),
+            _ => unreachable!(),
+        }
+    }
+}
+
+fn transform_grid<const BPP: usize>(
+    width: u32,
+    height: u32,
+    src: &[u8],
+    orientation: Orientation,
+) -> (u32, u32, Vec<u8>) {
+    let rot = orientation.rot_cw % 4;
+    let (out_w, out_h) = orientation.transformed_dimensions(width, height);
+    let w = width as usize;
+    let h = height as usize;
+    let ow = out_w as usize;
+    let expected = w.saturating_mul(h).saturating_mul(BPP);
+    if src.len() != expected || (!orientation.flip_h && rot == 0) {
+        return (out_w, out_h, src.to_vec());
+    }
+
+    let mut out = vec![0u8; expected];
+    match (orientation.flip_h, rot) {
+        (false, 0) => unreachable!(),
+        (false, 1) => {
+            for y in 0..h {
+                for x in 0..w {
+                    let s = (y * w + x) * BPP;
+                    let d = (x * ow + (h - 1 - y)) * BPP;
+                    out[d..d + BPP].copy_from_slice(&src[s..s + BPP]);
+                }
+            }
+        }
+        (false, 2) => {
+            let total_px = w * h;
+            for px in 0..total_px {
+                let s = px * BPP;
+                let d = (total_px - 1 - px) * BPP;
+                out[d..d + BPP].copy_from_slice(&src[s..s + BPP]);
+            }
+        }
+        (false, 3) => {
+            for y in 0..h {
+                for x in 0..w {
+                    let s = (y * w + x) * BPP;
+                    let d = ((w - 1 - x) * ow + y) * BPP;
+                    out[d..d + BPP].copy_from_slice(&src[s..s + BPP]);
+                }
+            }
+        }
+        (true, 0) => {
+            for y in 0..h {
+                for x in 0..w {
+                    let s = (y * w + x) * BPP;
+                    let d = (y * ow + (w - 1 - x)) * BPP;
+                    out[d..d + BPP].copy_from_slice(&src[s..s + BPP]);
+                }
+            }
+        }
+        (true, 1) => {
+            for y in 0..h {
+                for x in 0..w {
+                    let s = (y * w + x) * BPP;
+                    let d = ((w - 1 - x) * ow + (h - 1 - y)) * BPP;
+                    out[d..d + BPP].copy_from_slice(&src[s..s + BPP]);
+                }
+            }
+        }
+        (true, 2) => {
+            let row_bytes = w * BPP;
+            for y in 0..h {
+                let s = y * row_bytes;
+                let d = (h - 1 - y) * row_bytes;
+                out[d..d + row_bytes].copy_from_slice(&src[s..s + row_bytes]);
+            }
+        }
+        (true, 3) => {
+            for y in 0..h {
+                for x in 0..w {
+                    let s = (y * w + x) * BPP;
+                    let d = (x * ow + y) * BPP;
+                    out[d..d + BPP].copy_from_slice(&src[s..s + BPP]);
+                }
+            }
+        }
+        _ => unreachable!(),
+    }
+
+    (out_w, out_h, out)
+}
+
 /// Pixel-exact rectangle within image coordinates (`0..width`, `0..height`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CropRect {
@@ -856,15 +1036,91 @@ impl EditSession {
     }
 }
 
+const MAX_ANIM_EDIT_UNDO_STEPS: usize = 64;
+
+/// Non-destructive orientation edit history for an active animation.
+#[derive(Debug, Clone, Default)]
+pub struct AnimEditSession {
+    current: Orientation,
+    saved: Orientation,
+    undo_stack: Vec<(Orientation, CropTransform)>,
+    redo_stack: Vec<(Orientation, CropTransform)>,
+}
+
+impl AnimEditSession {
+    /// Starts an unmodified animation edit session anchored at `Orientation::IDENTITY`.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Returns the active net orientation.
+    pub fn current(&self) -> Orientation {
+        self.current
+    }
+
+    /// Returns true when the current orientation differs from the last saved orientation.
+    pub fn is_dirty(&self) -> bool {
+        self.current != self.saved
+    }
+
+    /// Returns true when at least one orientation step can be undone.
+    pub fn can_undo(&self) -> bool {
+        !self.undo_stack.is_empty()
+    }
+
+    /// Returns true when at least one undone orientation step can be redone.
+    pub fn can_redo(&self) -> bool {
+        !self.redo_stack.is_empty()
+    }
+
+    /// Composes `op` onto the active orientation, clears redo history, and returns the result.
+    pub fn push(&mut self, op: CropTransform) -> Orientation {
+        self.undo_stack.push((self.current, op));
+        if self.undo_stack.len() > MAX_ANIM_EDIT_UNDO_STEPS {
+            self.undo_stack.remove(0);
+        }
+        self.redo_stack.clear();
+        self.current = self.current.compose(op);
+        self.current
+    }
+
+    /// Undoes the most recent orientation edit, returning `(new_orientation, inverse_op)`.
+    pub fn undo(&mut self) -> Option<(Orientation, CropTransform)> {
+        let (prev, op) = self.undo_stack.pop()?;
+        self.redo_stack.push((self.current, op));
+        if self.redo_stack.len() > MAX_ANIM_EDIT_UNDO_STEPS {
+            self.redo_stack.remove(0);
+        }
+        self.current = prev;
+        Some((prev, op.inverse()))
+    }
+
+    /// Redoes the most recently undone orientation edit, returning `(new_orientation, op)`.
+    pub fn redo(&mut self) -> Option<(Orientation, CropTransform)> {
+        let (next, op) = self.redo_stack.pop()?;
+        self.undo_stack.push((self.current, op));
+        if self.undo_stack.len() > MAX_ANIM_EDIT_UNDO_STEPS {
+            self.undo_stack.remove(0);
+        }
+        self.current = next;
+        Some((next, op))
+    }
+
+    /// Records the active orientation as saved to disk.
+    pub fn mark_saved(&mut self) {
+        self.saved = self.current;
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
     use std::time::Duration;
 
     use super::{
-        CropHandle, CropRect, CropTransform, EditSession, ResizeFilter, apply_crop_drag, crop_rgba,
-        fit_crop_to_aspect, flip_horizontal, flip_vertical, nudge_crop_rect, resize_rgba,
-        rotate_90_ccw, rotate_90_cw, rotate_180,
+        AnimEditSession, CropHandle, CropRect, CropTransform, EditSession, Orientation,
+        ResizeFilter, apply_crop_drag, crop_rgba, fit_crop_to_aspect, flip_horizontal,
+        flip_vertical, nudge_crop_rect, resize_rgba, rotate_90_ccw, rotate_90_cw, rotate_180,
     };
     use crate::codec::DecodedFrame;
 
@@ -1156,5 +1412,108 @@ mod tests {
                 "pixel mismatch for {op:?}"
             );
         }
+    }
+
+    #[test]
+    fn orientation_d4_composition_matches_sequential_pixel_and_rect_transforms() {
+        let src = sample_3x2_frame();
+        let rect = CropRect {
+            x: 1,
+            y: 0,
+            width: 2,
+            height: 1,
+        };
+        let all_ops = [
+            CropTransform::RotateCw,
+            CropTransform::RotateCcw,
+            CropTransform::Rotate180,
+            CropTransform::FlipHorizontal,
+            CropTransform::FlipVertical,
+        ];
+
+        // Generate all 8 D4 states and compare composed op against step-by-step transforms.
+        let mut queue = vec![(
+            Orientation::IDENTITY,
+            src.clone(),
+            rect,
+            src.width,
+            src.height,
+        )];
+        let mut seen = Vec::new();
+        while let Some((ori, frame, cur_rect, cw, ch)) = queue.pop() {
+            if seen.contains(&ori) {
+                continue;
+            }
+            seen.push(ori);
+
+            let direct = ori.apply_to_frame(&src);
+            assert_eq!(
+                (direct.width, direct.height),
+                (frame.width, frame.height),
+                "dimension mismatch for {ori:?}"
+            );
+            assert_eq!(direct.rgba, frame.rgba, "RGBA mismatch for {ori:?}");
+
+            let (iw, ih, idx_out) = ori.apply_to_indexed(src.width, src.height, &pixel_ids(&src));
+            assert_eq!((iw, ih), (frame.width, frame.height));
+            assert_eq!(idx_out, pixel_ids(&frame), "indexed mismatch for {ori:?}");
+
+            let mapped_rect = ori.apply_to_crop_rect(rect, src.width, src.height);
+            assert_eq!(mapped_rect, cur_rect, "rect mismatch for {ori:?}");
+            let direct_crop = crop_rgba(&direct, mapped_rect).expect("crop after ori");
+            let ori_cropped = ori.apply_to_frame(&crop_rgba(&src, rect).expect("base crop"));
+            assert_eq!(direct_crop.rgba, ori_cropped.rgba);
+
+            for op in all_ops {
+                let next_ori = ori.compose(op);
+                let next_frame = match op {
+                    CropTransform::RotateCw => rotate_90_cw(&frame),
+                    CropTransform::RotateCcw => rotate_90_ccw(&frame),
+                    CropTransform::Rotate180 => rotate_180(&frame),
+                    CropTransform::FlipHorizontal => flip_horizontal(&frame),
+                    CropTransform::FlipVertical => flip_vertical(&frame),
+                };
+                let next_rect = cur_rect.transformed(op, cw, ch);
+                let (next_w, next_h) = (next_frame.width, next_frame.height);
+                queue.push((next_ori, next_frame, next_rect, next_w, next_h));
+            }
+        }
+        assert_eq!(seen.len(), 8);
+    }
+
+    #[test]
+    fn anim_edit_session_tracks_dirty_undo_redo_and_full_rotation() {
+        let mut session = AnimEditSession::new();
+        assert!(!session.is_dirty());
+        assert!(!session.can_undo());
+        assert!(!session.can_redo());
+
+        for _ in 0..3 {
+            session.push(CropTransform::RotateCw);
+            assert!(session.is_dirty());
+        }
+        // Completing a 360-degree rotation returns cleanly to identity (not dirty) while staying undoable.
+        let net = session.push(CropTransform::RotateCw);
+        assert!(net.is_identity());
+        assert!(!session.is_dirty());
+        assert!(session.can_undo());
+
+        let (prev, inv_op) = session.undo().expect("undo 4th rotate");
+        assert_eq!(inv_op, CropTransform::RotateCcw);
+        assert_eq!(prev.rot_cw, 3);
+        assert!(session.is_dirty());
+        assert!(session.can_redo());
+
+        let (redone, redo_op) = session.redo().expect("redo 4th rotate");
+        assert_eq!(redo_op, CropTransform::RotateCw);
+        assert!(redone.is_identity());
+
+        session.push(CropTransform::FlipHorizontal);
+        session.mark_saved();
+        assert!(!session.is_dirty());
+
+        let (undone_to_id, _) = session.undo().expect("undo back from saved");
+        assert!(undone_to_id.is_identity());
+        assert!(session.is_dirty());
     }
 }
