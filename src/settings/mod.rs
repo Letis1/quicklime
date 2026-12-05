@@ -1,0 +1,614 @@
+use std::fs::OpenOptions;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use toml_edit::{DocumentMut, Item, Table, value};
+
+use crate::render::ZoomMode;
+
+pub const SETTINGS_VERSION: i64 = 1;
+pub const FILES_SIDEBAR_DEFAULT_WIDTH: f32 = 260.0;
+pub const FILES_SIDEBAR_MIN_WIDTH: f32 = 200.0;
+pub const FILES_SIDEBAR_MAX_WIDTH: f32 = 420.0;
+pub const INFO_PANEL_DEFAULT_WIDTH: f32 = 250.0;
+pub const INFO_PANEL_MIN_WIDTH: f32 = 200.0;
+pub const INFO_PANEL_MAX_WIDTH: f32 = 380.0;
+
+const SETTINGS_FILENAME: &str = "quicklime.toml";
+
+/// Saved outer window position and inner physical pixel dimensions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WindowRect {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Physical bounds of an attached display monitor.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MonitorRect {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
+/// Persistent user preferences and remembered window/panel layout.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Settings {
+    pub window_rect: Option<WindowRect>,
+    pub window_maximized: bool,
+    pub zoom_mode: ZoomMode,
+    pub smooth_scaling: bool,
+    pub files_sidebar_open: bool,
+    pub files_sidebar_width: f32,
+    pub info_panel_open: bool,
+    pub info_panel_width: f32,
+}
+
+impl Default for Settings {
+    fn default() -> Self {
+        Self {
+            window_rect: None,
+            window_maximized: false,
+            zoom_mode: ZoomMode::ShrinkToFit,
+            smooth_scaling: true,
+            files_sidebar_open: false,
+            files_sidebar_width: FILES_SIDEBAR_DEFAULT_WIDTH,
+            info_panel_open: false,
+            info_panel_width: INFO_PANEL_DEFAULT_WIDTH,
+        }
+    }
+}
+
+/// Resolves the active `quicklime.toml` path, preferring portable mode beside `quicklime.exe`.
+pub fn resolve_settings_path(
+    exe_dir: Option<&Path>,
+    appdata_dir: Option<&Path>,
+) -> Option<PathBuf> {
+    if let Some(dir) = exe_dir {
+        let portable = dir.join(SETTINGS_FILENAME);
+        if portable.is_file() {
+            return Some(portable);
+        }
+    }
+    if let Some(dir) = appdata_dir {
+        return Some(dir.join("Quicklime").join(SETTINGS_FILENAME));
+    }
+    exe_dir.map(|d| d.join(SETTINGS_FILENAME))
+}
+
+/// Resolves the settings path using the running executable directory and OS config root.
+pub fn default_settings_path() -> Option<PathBuf> {
+    let exe_dir = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf));
+    let appdata_dir = config_root_dir();
+    resolve_settings_path(exe_dir.as_deref(), appdata_dir.as_deref())
+}
+
+fn config_root_dir() -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        std::env::var_os("APPDATA").map(PathBuf::from)
+    }
+    #[cfg(not(windows))]
+    {
+        std::env::var_os("XDG_CONFIG_HOME")
+            .map(PathBuf::from)
+            .or_else(|| std::env::var_os("HOME").map(|h| PathBuf::from(h).join(".config")))
+    }
+}
+
+/// Parses `quicklime.toml` text into `Settings`, falling back per-field on invalid values.
+pub fn parse_toml(text: &str) -> Result<Settings, String> {
+    let doc: DocumentMut = text
+        .parse()
+        .map_err(|err| format!("invalid TOML syntax in {SETTINGS_FILENAME}: {err}"))?;
+
+    let mut settings = Settings::default();
+
+    if let Some(window) = doc.get("window").and_then(Item::as_table_like) {
+        if let Some(maximized) = window.get("maximized").and_then(Item::as_bool) {
+            settings.window_maximized = maximized;
+        }
+        let x = window
+            .get("x")
+            .and_then(Item::as_integer)
+            .and_then(|v| i32::try_from(v).ok());
+        let y = window
+            .get("y")
+            .and_then(Item::as_integer)
+            .and_then(|v| i32::try_from(v).ok());
+        let width = window
+            .get("width")
+            .and_then(Item::as_integer)
+            .and_then(|v| u32::try_from(v).ok())
+            .filter(|&w| w > 0);
+        let height = window
+            .get("height")
+            .and_then(Item::as_integer)
+            .and_then(|v| u32::try_from(v).ok())
+            .filter(|&h| h > 0);
+        if let (Some(x), Some(y), Some(width), Some(height)) = (x, y, width, height) {
+            settings.window_rect = Some(WindowRect {
+                x,
+                y,
+                width,
+                height,
+            });
+        }
+    }
+
+    if let Some(view) = doc.get("view").and_then(Item::as_table_like) {
+        if let Some(mode_str) = view.get("zoom_mode").and_then(Item::as_str) {
+            settings.zoom_mode = match mode_str {
+                "shrink_to_fit" => ZoomMode::ShrinkToFit,
+                "fit_to_window" => ZoomMode::FitToWindow,
+                "actual_size" => ZoomMode::ActualSize,
+                _ => settings.zoom_mode,
+            };
+        }
+        if let Some(smooth) = view.get("smooth_scaling").and_then(Item::as_bool) {
+            settings.smooth_scaling = smooth;
+        }
+    }
+
+    if let Some(panels) = doc.get("panels").and_then(Item::as_table_like) {
+        if let Some(open) = panels.get("files_sidebar_open").and_then(Item::as_bool) {
+            settings.files_sidebar_open = open;
+        }
+        if let Some(w) = panels.get("files_sidebar_width").and_then(as_f32_num)
+            && w.is_finite()
+        {
+            settings.files_sidebar_width =
+                w.clamp(FILES_SIDEBAR_MIN_WIDTH, FILES_SIDEBAR_MAX_WIDTH);
+        }
+        if let Some(open) = panels.get("info_panel_open").and_then(Item::as_bool) {
+            settings.info_panel_open = open;
+        }
+        if let Some(w) = panels.get("info_panel_width").and_then(as_f32_num)
+            && w.is_finite()
+        {
+            settings.info_panel_width = w.clamp(INFO_PANEL_MIN_WIDTH, INFO_PANEL_MAX_WIDTH);
+        }
+    }
+
+    Ok(settings)
+}
+
+fn as_f32_num(item: &Item) -> Option<f32> {
+    item.as_float()
+        .map(|v| v as f32)
+        .or_else(|| item.as_integer().map(|v| v as f32))
+}
+
+fn ensure_table<'a>(doc: &'a mut DocumentMut, key: &str) -> &'a mut Table {
+    if !doc.get(key).is_some_and(Item::is_table) {
+        doc[key] = Item::Table(Table::new());
+    }
+    doc[key]
+        .as_table_mut()
+        .expect("inserted table must be a Table")
+}
+
+impl Settings {
+    /// Serializes `self` to TOML, preserving comments and unrecognized keys from `existing_text`.
+    pub fn to_toml_string(&self, existing_text: Option<&str>) -> String {
+        let mut doc = existing_text
+            .and_then(|t| t.parse::<DocumentMut>().ok())
+            .unwrap_or_default();
+
+        doc["version"] = value(SETTINGS_VERSION);
+
+        {
+            let window = ensure_table(&mut doc, "window");
+            if let Some(rect) = self.window_rect {
+                window["x"] = value(i64::from(rect.x));
+                window["y"] = value(i64::from(rect.y));
+                window["width"] = value(i64::from(rect.width));
+                window["height"] = value(i64::from(rect.height));
+            } else {
+                window.remove("x");
+                window.remove("y");
+                window.remove("width");
+                window.remove("height");
+            }
+            window["maximized"] = value(self.window_maximized);
+        }
+
+        {
+            let view = ensure_table(&mut doc, "view");
+            let mode_str = match self.zoom_mode {
+                ZoomMode::ShrinkToFit => "shrink_to_fit",
+                ZoomMode::FitToWindow => "fit_to_window",
+                ZoomMode::ActualSize => "actual_size",
+                ZoomMode::Manual(_) => "shrink_to_fit",
+            };
+            view["zoom_mode"] = value(mode_str);
+            view["smooth_scaling"] = value(self.smooth_scaling);
+        }
+
+        {
+            let panels = ensure_table(&mut doc, "panels");
+            panels["files_sidebar_open"] = value(self.files_sidebar_open);
+            panels["files_sidebar_width"] = value(round_tenth(
+                self.files_sidebar_width
+                    .clamp(FILES_SIDEBAR_MIN_WIDTH, FILES_SIDEBAR_MAX_WIDTH),
+            ));
+            panels["info_panel_open"] = value(self.info_panel_open);
+            panels["info_panel_width"] = value(round_tenth(
+                self.info_panel_width
+                    .clamp(INFO_PANEL_MIN_WIDTH, INFO_PANEL_MAX_WIDTH),
+            ));
+        }
+
+        doc.to_string()
+    }
+}
+
+fn round_tenth(v: f32) -> f64 {
+    f64::from((v * 10.0).round()) / 10.0
+}
+
+/// Loads settings from `path`, returning defaults plus an optional non-fatal warning on failure.
+pub fn load_from_path(path: &Path) -> (Settings, Option<String>) {
+    match std::fs::read_to_string(path) {
+        Ok(text) => match parse_toml(&text) {
+            Ok(settings) => (settings, None),
+            Err(err) => {
+                eprintln!("warning: {err}; using defaults");
+                (Settings::default(), Some(err))
+            }
+        },
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => (Settings::default(), None),
+        Err(err) => {
+            let msg = format!("failed to read {}: {err}", path.display());
+            eprintln!("warning: {msg}; using defaults");
+            (Settings::default(), Some(msg))
+        }
+    }
+}
+
+/// Atomically writes `settings` to `path` via a sibling temp file, preserving comments/unknown keys.
+pub fn save_to_path(settings: &Settings, path: &Path) -> Result<(), String> {
+    let existing = std::fs::read_to_string(path).ok();
+    let content = settings.to_toml_string(existing.as_deref());
+
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    std::fs::create_dir_all(parent)
+        .map_err(|err| format!("failed to create settings directory: {err}"))?;
+
+    let pid = std::process::id();
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let tmp_path = parent.join(format!("{SETTINGS_FILENAME}.tmp.{pid}.{nanos}"));
+
+    {
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_path)
+            .map_err(|err| format!("failed to create temp settings file: {err}"))?;
+        if let Err(err) = file
+            .write_all(content.as_bytes())
+            .and_then(|()| file.sync_all())
+        {
+            drop(file);
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(format!("failed to write temp settings file: {err}"));
+        }
+    }
+
+    let mut last_err = None;
+    for attempt in 0..5 {
+        match std::fs::rename(&tmp_path, path) {
+            Ok(()) => return Ok(()),
+            Err(err) => {
+                last_err = Some(err);
+                if attempt < 4 {
+                    thread::sleep(Duration::from_millis(15));
+                }
+            }
+        }
+    }
+
+    let _ = std::fs::remove_file(&tmp_path);
+    Err(format!(
+        "failed to replace {}: {}",
+        path.display(),
+        last_err.map_or_else(|| "unknown error".to_string(), |e| e.to_string())
+    ))
+}
+
+/// Clamps `rect` onto the best-matching monitor from `monitors` so it never opens off-screen.
+pub fn clamp_window_rect_to_monitors(
+    rect: WindowRect,
+    monitors: &[MonitorRect],
+    min_size: (u32, u32),
+) -> WindowRect {
+    let min_w = min_size.0.max(1);
+    let min_h = min_size.1.max(1);
+
+    let Some(monitor) = best_monitor_for_rect(rect, monitors) else {
+        return WindowRect {
+            x: rect.x,
+            y: rect.y,
+            width: rect.width.max(min_w),
+            height: rect.height.max(min_h),
+        };
+    };
+
+    let mon_w = monitor.width.max(1);
+    let mon_h = monitor.height.max(1);
+    let clamped_w = rect.width.clamp(min_w.min(mon_w), mon_w);
+    let clamped_h = rect.height.clamp(min_h.min(mon_h), mon_h);
+
+    let max_x = monitor.x.saturating_add((mon_w - clamped_w) as i32);
+    let max_y = monitor.y.saturating_add((mon_h - clamped_h) as i32);
+
+    WindowRect {
+        x: rect.x.clamp(monitor.x, max_x.max(monitor.x)),
+        y: rect.y.clamp(monitor.y, max_y.max(monitor.y)),
+        width: clamped_w,
+        height: clamped_h,
+    }
+}
+
+fn best_monitor_for_rect(rect: WindowRect, monitors: &[MonitorRect]) -> Option<MonitorRect> {
+    if monitors.is_empty() {
+        return None;
+    }
+
+    let r_left = i64::from(rect.x);
+    let r_top = i64::from(rect.y);
+    let r_right = r_left + i64::from(rect.width);
+    let r_bottom = r_top + i64::from(rect.height);
+
+    let mut best_area = 0i64;
+    let mut best = monitors[0];
+
+    for &mon in monitors {
+        let m_left = i64::from(mon.x);
+        let m_top = i64::from(mon.y);
+        let m_right = m_left + i64::from(mon.width);
+        let m_bottom = m_top + i64::from(mon.height);
+
+        let ix = (r_right.min(m_right) - r_left.max(m_left)).max(0);
+        let iy = (r_bottom.min(m_bottom) - r_top.max(m_top)).max(0);
+        let area = ix.saturating_mul(iy);
+        if area > best_area {
+            best_area = area;
+            best = mon;
+        }
+    }
+
+    Some(best)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use super::{
+        FILES_SIDEBAR_MAX_WIDTH, FILES_SIDEBAR_MIN_WIDTH, INFO_PANEL_MAX_WIDTH, MonitorRect,
+        Settings, WindowRect, clamp_window_rect_to_monitors, load_from_path, parse_toml,
+        resolve_settings_path, save_to_path,
+    };
+    use crate::render::ZoomMode;
+
+    fn unique_temp_dir(label: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        std::env::temp_dir().join(format!("{label}_{}_{nanos}", std::process::id()))
+    }
+
+    #[test]
+    fn resolve_settings_path_prefers_portable_sibling_over_appdata() {
+        let root = unique_temp_dir("quicklime_settings_path");
+        let exe_dir = root.join("bin");
+        let appdata = root.join("appdata");
+        std::fs::create_dir_all(&exe_dir).expect("create exe dir");
+
+        let default_path = resolve_settings_path(Some(&exe_dir), Some(&appdata))
+            .expect("resolved default settings path");
+        assert_eq!(
+            default_path,
+            appdata.join("Quicklime").join("quicklime.toml")
+        );
+
+        let portable_file = exe_dir.join("quicklime.toml");
+        std::fs::write(&portable_file, "version = 1\n").expect("create portable quicklime.toml");
+        let portable_path = resolve_settings_path(Some(&exe_dir), Some(&appdata))
+            .expect("resolved portable settings path");
+        assert_eq!(portable_path, portable_file);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn toml_round_trip_preserves_comments_unknown_keys_and_clamps_ranges() {
+        let existing = "\
+# User preferences
+version = 1
+custom_flag = true
+
+[window]
+x = 120
+y = 80
+width = 1400
+height = 900
+maximized = false
+
+[view]
+zoom_mode = \"fit_to_window\"
+smooth_scaling = false
+
+[panels]
+files_sidebar_open = true
+files_sidebar_width = 999.0
+info_panel_open = true
+info_panel_width = 310.5
+
+[future_section]
+keep_me = \"yes\"
+";
+
+        let parsed = parse_toml(existing).expect("parse valid TOML");
+        assert_eq!(
+            parsed.window_rect,
+            Some(WindowRect {
+                x: 120,
+                y: 80,
+                width: 1400,
+                height: 900,
+            })
+        );
+        assert!(!parsed.window_maximized);
+        assert_eq!(parsed.zoom_mode, ZoomMode::FitToWindow);
+        assert!(!parsed.smooth_scaling);
+        assert!(parsed.files_sidebar_open);
+        assert_eq!(parsed.files_sidebar_width, FILES_SIDEBAR_MAX_WIDTH);
+        assert!(parsed.info_panel_open);
+        assert_eq!(parsed.info_panel_width, 310.5);
+
+        let updated = Settings {
+            window_maximized: true,
+            zoom_mode: ZoomMode::ActualSize,
+            ..parsed
+        };
+        let serialized = updated.to_toml_string(Some(existing));
+        assert!(serialized.contains("# User preferences"));
+        assert!(serialized.contains("custom_flag = true"));
+        assert!(serialized.contains("[future_section]"));
+        assert!(serialized.contains("keep_me = \"yes\""));
+
+        let reparsed = parse_toml(&serialized).expect("reparse serialized TOML");
+        assert_eq!(reparsed, updated);
+
+        // Invalid individual fields fall back safely without discarding valid fields.
+        let partial = "\
+[window]
+x = 10
+y = 20
+width = 0
+height = -5
+
+[view]
+zoom_mode = \"unknown_mode\"
+
+[panels]
+files_sidebar_width = 10
+info_panel_width = 1000
+";
+        let fallback = parse_toml(partial).expect("parse partial TOML");
+        assert_eq!(fallback.window_rect, None);
+        assert_eq!(fallback.zoom_mode, ZoomMode::ShrinkToFit);
+        assert_eq!(fallback.files_sidebar_width, FILES_SIDEBAR_MIN_WIDTH);
+        assert_eq!(fallback.info_panel_width, INFO_PANEL_MAX_WIDTH);
+    }
+
+    #[test]
+    fn clamp_window_rect_handles_disconnected_and_oversized_monitors() {
+        let primary = MonitorRect {
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        };
+        let secondary = MonitorRect {
+            x: 1920,
+            y: 0,
+            width: 2560,
+            height: 1440,
+        };
+        let monitors = [primary, secondary];
+
+        // Disconnected third monitor at x = 6000 falls back to primary and clamps on-screen.
+        let disconnected = WindowRect {
+            x: 6000,
+            y: 400,
+            width: 1280,
+            height: 800,
+        };
+        assert_eq!(
+            clamp_window_rect_to_monitors(disconnected, &monitors, (480, 320)),
+            WindowRect {
+                x: 640,
+                y: 280,
+                width: 1280,
+                height: 800,
+            }
+        );
+
+        // Window primarily on secondary monitor stays on secondary and clamps oversized height.
+        let on_secondary = WindowRect {
+            x: 2000,
+            y: -100,
+            width: 1200,
+            height: 2000,
+        };
+        assert_eq!(
+            clamp_window_rect_to_monitors(on_secondary, &monitors, (480, 320)),
+            WindowRect {
+                x: 2000,
+                y: 0,
+                width: 1200,
+                height: 1440,
+            }
+        );
+    }
+
+    #[test]
+    fn atomic_save_creates_parent_and_leaves_no_temp_files() {
+        let root = unique_temp_dir("quicklime_settings_save");
+        let path = root.join("Quicklime").join("quicklime.toml");
+
+        let settings = Settings {
+            window_rect: Some(WindowRect {
+                x: 40,
+                y: 50,
+                width: 1100,
+                height: 700,
+            }),
+            window_maximized: false,
+            zoom_mode: ZoomMode::ActualSize,
+            smooth_scaling: false,
+            files_sidebar_open: true,
+            files_sidebar_width: 280.0,
+            info_panel_open: false,
+            info_panel_width: 250.0,
+        };
+        save_to_path(&settings, &path).expect("save quicklime.toml");
+
+        let (loaded, warning) = load_from_path(&path);
+        assert!(warning.is_none());
+        assert_eq!(loaded, settings);
+
+        // Overwrite cleanly and verify no leftover .tmp files exist.
+        let updated = Settings {
+            smooth_scaling: true,
+            ..settings
+        };
+        save_to_path(&updated, &path).expect("overwrite quicklime.toml");
+        let entries: Vec<String> = std::fs::read_dir(path.parent().expect("parent"))
+            .expect("read settings dir")
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(entries, vec!["quicklime.toml".to_string()]);
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

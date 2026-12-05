@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use winit::application::ApplicationHandler;
-use winit::dpi::LogicalSize;
+use winit::dpi::{LogicalSize, PhysicalPosition, PhysicalSize};
 use winit::event::{ElementState, KeyEvent, MouseScrollDelta, WindowEvent};
 use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoopProxy};
 use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
@@ -20,6 +20,7 @@ use crate::render::{
     FrameRenderer, MAX_ZOOM, MIN_ZOOM, ViewportRect, ViewportTransform, ZoomMode, clamp_pan,
     compute_effective_zoom, zoom_around_cursor,
 };
+use crate::settings::{self, MonitorRect, Settings, WindowRect, clamp_window_rect_to_monitors};
 use crate::source::archive::{self, ArchiveOpenError};
 use crate::source::{
     EntryId, EntryRevision, FolderSource, ImageSource, MemorySource, SUPPORTED_ARCHIVE_EXTENSIONS,
@@ -350,6 +351,10 @@ pub struct QuicklimeApp {
     wheel_nav_accum: f32,
     modifiers: ModifiersState,
     next_repaint_at: Option<Instant>,
+    settings_path: Option<PathBuf>,
+    settings: Settings,
+    last_saved_settings: Settings,
+    settings_dirty_at: Option<Instant>,
 }
 
 impl QuicklimeApp {
@@ -357,6 +362,22 @@ impl QuicklimeApp {
     pub fn new(initial_path: Option<PathBuf>, proxy: EventLoopProxy<AppEvent>) -> Self {
         let egui_ctx = egui::Context::default();
         ui::apply_theme(&egui_ctx);
+
+        let settings_path = settings::default_settings_path();
+        let loaded_settings = settings_path
+            .as_deref()
+            .map(|p| settings::load_from_path(p).0)
+            .unwrap_or_default();
+
+        let ui_state = UiState {
+            zoom_mode: loaded_settings.zoom_mode,
+            smooth_scaling: loaded_settings.smooth_scaling,
+            files_sidebar_open: loaded_settings.files_sidebar_open,
+            files_sidebar_width: loaded_settings.files_sidebar_width,
+            info_panel_open: loaded_settings.info_panel_open,
+            info_panel_width: loaded_settings.info_panel_width,
+            ..UiState::default()
+        };
 
         let decode_proxy = proxy.clone();
         let cache = ImageCache::new(DEFAULT_CACHE_BUDGET_BYTES, move || {
@@ -370,7 +391,7 @@ impl QuicklimeApp {
             gpu: None,
             egui_ctx,
             egui_state: None,
-            ui_state: UiState::default(),
+            ui_state,
             cache,
             source: None,
             active_folder: None,
@@ -392,9 +413,9 @@ impl QuicklimeApp {
             active_entry_id: None,
             active_image: None,
             anim: AnimPlayback::default(),
-            base_zoom_mode: ZoomMode::ShrinkToFit,
-            zoom_mode: ZoomMode::ShrinkToFit,
-            smooth_scaling: true,
+            base_zoom_mode: loaded_settings.zoom_mode,
+            zoom_mode: loaded_settings.zoom_mode,
+            smooth_scaling: loaded_settings.smooth_scaling,
             pan_offset: [0.0, 0.0],
             transform: ViewportTransform::default(),
             last_viewport_rect: ViewportRect::default(),
@@ -402,6 +423,10 @@ impl QuicklimeApp {
             wheel_nav_accum: 0.0,
             modifiers: ModifiersState::empty(),
             next_repaint_at: None,
+            settings_path,
+            last_saved_settings: loaded_settings.clone(),
+            settings: loaded_settings,
+            settings_dirty_at: None,
         }
     }
 
@@ -916,6 +941,59 @@ impl QuicklimeApp {
         self.select_entry(next);
     }
 
+    fn sync_settings_from_runtime(&mut self) {
+        self.settings.zoom_mode = self.base_zoom_mode;
+        self.settings.smooth_scaling = self.smooth_scaling;
+        self.settings.files_sidebar_open = self.ui_state.files_sidebar_open;
+        self.settings.files_sidebar_width =
+            (self.ui_state.files_sidebar_width * 10.0).round() / 10.0;
+        self.settings.info_panel_open = self.ui_state.info_panel_open;
+        self.settings.info_panel_width = (self.ui_state.info_panel_width * 10.0).round() / 10.0;
+
+        if let Some(window) = &self.window
+            && !self.ui_state.fullscreen
+            && window.is_minimized() != Some(true)
+        {
+            let maximized = window.is_maximized();
+            self.settings.window_maximized = maximized;
+            if !maximized {
+                let size = window.inner_size();
+                if size.width > 0
+                    && size.height > 0
+                    && let Ok(pos) = window.outer_position()
+                    && pos.x > -30_000
+                    && pos.y > -30_000
+                {
+                    self.settings.window_rect = Some(WindowRect {
+                        x: pos.x,
+                        y: pos.y,
+                        width: size.width,
+                        height: size.height,
+                    });
+                }
+            }
+        }
+
+        if self.settings != self.last_saved_settings && self.settings_dirty_at.is_none() {
+            self.settings_dirty_at = Some(Instant::now() + Duration::from_millis(500));
+        }
+    }
+
+    fn flush_settings_if_dirty(&mut self) {
+        self.settings_dirty_at = None;
+        if self.settings == self.last_saved_settings {
+            return;
+        }
+        let Some(path) = &self.settings_path else {
+            return;
+        };
+        if let Err(err) = settings::save_to_path(&self.settings, path) {
+            eprintln!("warning: {err}");
+        } else {
+            self.last_saved_settings = self.settings.clone();
+        }
+    }
+
     fn set_zoom_mode(&mut self, mode: ZoomMode) {
         if !matches!(mode, ZoomMode::Manual(_)) {
             self.base_zoom_mode = mode;
@@ -925,12 +1003,14 @@ impl QuicklimeApp {
             self.pan_offset = [0.0, 0.0];
         }
         self.sync_camera_transform();
+        self.sync_settings_from_runtime();
         self.request_redraw();
     }
 
     fn toggle_smooth(&mut self) {
         self.smooth_scaling = !self.smooth_scaling;
         self.sync_camera_transform();
+        self.sync_settings_from_runtime();
         self.ui_state.show_toast(
             if self.smooth_scaling {
                 "Smooth scaling enabled"
@@ -1936,10 +2016,12 @@ impl QuicklimeApp {
                 UiAction::ToggleFullscreen => self.toggle_fullscreen(),
                 UiAction::ToggleFilesSidebar => {
                     self.ui_state.files_sidebar_open = !self.ui_state.files_sidebar_open;
+                    self.sync_settings_from_runtime();
                     self.request_redraw();
                 }
                 UiAction::ToggleInfoPanel => {
                     self.ui_state.info_panel_open = !self.ui_state.info_panel_open;
+                    self.sync_settings_from_runtime();
                     self.request_redraw();
                 }
                 UiAction::AnimTogglePlay => self.toggle_anim_play(),
@@ -2068,6 +2150,7 @@ impl QuicklimeApp {
                     && !self.ui_state.fullscreen =>
             {
                 self.ui_state.files_sidebar_open = !self.ui_state.files_sidebar_open;
+                self.sync_settings_from_runtime();
                 self.request_redraw();
                 true
             }
@@ -2077,6 +2160,7 @@ impl QuicklimeApp {
                     && !self.ui_state.fullscreen =>
             {
                 self.ui_state.info_panel_open = !self.ui_state.info_panel_open;
+                self.sync_settings_from_runtime();
                 self.request_redraw();
                 true
             }
@@ -2245,11 +2329,14 @@ impl QuicklimeApp {
         };
 
         self.handle_ui_actions(actions);
+        self.sync_settings_from_runtime();
     }
 }
 
 impl Drop for QuicklimeApp {
     fn drop(&mut self) {
+        self.sync_settings_from_runtime();
+        self.flush_settings_if_dirty();
         if let Some(dir) = self.drag_temp_dir.take() {
             let _ = std::fs::remove_dir_all(dir);
         }
@@ -2262,19 +2349,65 @@ impl ApplicationHandler<AppEvent> for QuicklimeApp {
             return;
         }
 
-        let attrs = Window::default_attributes()
+        let mut monitors = Vec::new();
+        let primary = event_loop.primary_monitor();
+        if let Some(p) = &primary {
+            let pos = p.position();
+            let size = p.size();
+            if size.width > 0 && size.height > 0 {
+                monitors.push(MonitorRect {
+                    x: pos.x,
+                    y: pos.y,
+                    width: size.width,
+                    height: size.height,
+                });
+            }
+        }
+        for mon in event_loop.available_monitors() {
+            let pos = mon.position();
+            let size = mon.size();
+            if size.width == 0 || size.height == 0 {
+                continue;
+            }
+            let rect = MonitorRect {
+                x: pos.x,
+                y: pos.y,
+                width: size.width,
+                height: size.height,
+            };
+            if !monitors.contains(&rect) {
+                monitors.push(rect);
+            }
+        }
+
+        let mut attrs = Window::default_attributes()
             .with_title("Quicklime")
-            .with_inner_size(LogicalSize::new(
+            .with_min_inner_size(LogicalSize::new(MIN_WINDOW_SIZE.0, MIN_WINDOW_SIZE.1));
+
+        if let Some(saved_rect) = self.settings.window_rect {
+            let clamped = clamp_window_rect_to_monitors(
+                saved_rect,
+                &monitors,
+                (MIN_WINDOW_SIZE.0 as u32, MIN_WINDOW_SIZE.1 as u32),
+            );
+            attrs = attrs
+                .with_inner_size(PhysicalSize::new(clamped.width, clamped.height))
+                .with_position(PhysicalPosition::new(clamped.x, clamped.y));
+        } else {
+            attrs = attrs.with_inner_size(LogicalSize::new(
                 INITIAL_WINDOW_SIZE.0,
                 INITIAL_WINDOW_SIZE.1,
-            ))
-            .with_min_inner_size(LogicalSize::new(MIN_WINDOW_SIZE.0, MIN_WINDOW_SIZE.1));
+            ));
+        }
 
         let window = Arc::new(
             event_loop
                 .create_window(attrs)
                 .expect("failed to create main window"),
         );
+        if self.settings.window_maximized {
+            window.set_maximized(true);
+        }
 
         let gpu = GpuState::new(Arc::clone(&window));
         let max_texture_side = gpu.device.limits().max_texture_dimension_2d as usize;
@@ -2361,13 +2494,19 @@ impl ApplicationHandler<AppEvent> for QuicklimeApp {
 
         match event {
             WindowEvent::CloseRequested => {
+                self.sync_settings_from_runtime();
+                self.flush_settings_if_dirty();
                 event_loop.exit();
                 return;
+            }
+            WindowEvent::Moved(_) => {
+                self.sync_settings_from_runtime();
             }
             WindowEvent::Resized(new_size) => {
                 if let Some(gpu) = &mut self.gpu {
                     gpu.resize(new_size.width, new_size.height);
                 }
+                self.sync_settings_from_runtime();
                 needs_redraw = true;
             }
             WindowEvent::ScaleFactorChanged { .. } => {
@@ -2411,6 +2550,12 @@ impl ApplicationHandler<AppEvent> for QuicklimeApp {
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
         let now = Instant::now();
+        if let Some(dirty_at) = self.settings_dirty_at
+            && now >= dirty_at
+        {
+            self.flush_settings_if_dirty();
+        }
+
         let tick = self.advance_animation_if_due(now);
         if tick.frame_changed || tick.playback_changed {
             self.request_redraw();
@@ -2423,11 +2568,19 @@ impl ApplicationHandler<AppEvent> for QuicklimeApp {
                 None => anim_at,
             });
         }
+        if let Some(dirty_at) = self.settings_dirty_at {
+            soonest_deadline = Some(match soonest_deadline {
+                Some(d) => d.min(dirty_at),
+                None => dirty_at,
+            });
+        }
 
         match soonest_deadline {
             Some(deadline) if now >= deadline => {
-                self.next_repaint_at = None;
-                self.request_redraw();
+                if self.next_repaint_at.is_some_and(|d| now >= d) {
+                    self.next_repaint_at = None;
+                    self.request_redraw();
+                }
                 event_loop.set_control_flow(ControlFlow::Wait);
             }
             Some(deadline) => {

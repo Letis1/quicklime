@@ -11,6 +11,10 @@ use egui::{
 
 use self::icons::{Icon, drag_icon_button, draw_icon, icon_button};
 use crate::render::ZoomMode;
+use crate::settings::{
+    FILES_SIDEBAR_DEFAULT_WIDTH, FILES_SIDEBAR_MAX_WIDTH, FILES_SIDEBAR_MIN_WIDTH,
+    INFO_PANEL_DEFAULT_WIDTH, INFO_PANEL_MAX_WIDTH, INFO_PANEL_MIN_WIDTH,
+};
 use crate::source::{EntryId, EntryRevision, EntrySummary};
 
 /// High-level actions emitted by the UI chrome and handled by the application controller.
@@ -125,7 +129,9 @@ pub struct UiState {
     pub format_name: Option<&'static str>,
     pub fullscreen: bool,
     pub files_sidebar_open: bool,
+    pub files_sidebar_width: f32,
     pub info_panel_open: bool,
+    pub info_panel_width: f32,
     pub zoom_mode: ZoomMode,
     pub zoom_percent: f32,
     pub smooth_scaling: bool,
@@ -170,7 +176,9 @@ impl Default for UiState {
             format_name: None,
             fullscreen: false,
             files_sidebar_open: false,
+            files_sidebar_width: FILES_SIDEBAR_DEFAULT_WIDTH,
             info_panel_open: false,
+            info_panel_width: INFO_PANEL_DEFAULT_WIDTH,
             zoom_mode: ZoomMode::ShrinkToFit,
             zoom_percent: 100.0,
             smooth_scaling: true,
@@ -864,10 +872,14 @@ pub fn build_ui(ui: &mut egui::Ui, state: &mut UiState) -> UiFrameOutput {
                 .fill(Color32::from_rgb(28, 30, 35))
                 .inner_margin(Margin::same(10));
 
-            egui::Panel::left("files_sidebar")
+            let panel_resp = egui::Panel::left("files_sidebar")
                 .resizable(true)
-                .default_size(260.0)
-                .size_range(200.0..=420.0)
+                .default_size(
+                    state
+                        .files_sidebar_width
+                        .clamp(FILES_SIDEBAR_MIN_WIDTH, FILES_SIDEBAR_MAX_WIDTH),
+                )
+                .size_range(FILES_SIDEBAR_MIN_WIDTH..=FILES_SIDEBAR_MAX_WIDTH)
                 .frame(sidebar_frame)
                 .show(ui, |ui| {
                     if has_modal {
@@ -875,6 +887,11 @@ pub fn build_ui(ui: &mut egui::Ui, state: &mut UiState) -> UiFrameOutput {
                     }
                     build_files_sidebar(ui, state, &mut actions);
                 });
+            let measured = panel_resp.response.rect.width();
+            if measured.is_finite() && measured > 0.0 {
+                state.files_sidebar_width =
+                    measured.clamp(FILES_SIDEBAR_MIN_WIDTH, FILES_SIDEBAR_MAX_WIDTH);
+            }
         }
 
         if state.info_panel_open {
@@ -882,10 +899,14 @@ pub fn build_ui(ui: &mut egui::Ui, state: &mut UiState) -> UiFrameOutput {
                 .fill(Color32::from_rgb(28, 30, 35))
                 .inner_margin(Margin::same(10));
 
-            egui::Panel::right("info_panel")
+            let panel_resp = egui::Panel::right("info_panel")
                 .resizable(true)
-                .default_size(250.0)
-                .size_range(200.0..=380.0)
+                .default_size(
+                    state
+                        .info_panel_width
+                        .clamp(INFO_PANEL_MIN_WIDTH, INFO_PANEL_MAX_WIDTH),
+                )
+                .size_range(INFO_PANEL_MIN_WIDTH..=INFO_PANEL_MAX_WIDTH)
                 .frame(info_frame)
                 .show(ui, |ui| {
                     if has_modal {
@@ -893,6 +914,10 @@ pub fn build_ui(ui: &mut egui::Ui, state: &mut UiState) -> UiFrameOutput {
                     }
                     build_info_panel(ui, state, &mut actions);
                 });
+            let measured = panel_resp.response.rect.width();
+            if measured.is_finite() && measured > 0.0 {
+                state.info_panel_width = measured.clamp(INFO_PANEL_MIN_WIDTH, INFO_PANEL_MAX_WIDTH);
+            }
         }
     }
 

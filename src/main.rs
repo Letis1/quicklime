@@ -4,6 +4,7 @@ mod codec;
 mod ops;
 mod platform;
 mod render;
+mod settings;
 mod source;
 mod ui;
 
