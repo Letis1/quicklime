@@ -30,6 +30,7 @@ pub enum Icon {
     DragOut,
     Trash,
     Undo,
+    Sort,
 }
 
 /// Draws an icon button that responds to both clicks and drag gestures.
@@ -456,6 +457,11 @@ pub fn draw_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color32
                 vec![p(0.38, 0.22), p(0.18, 0.40), p(0.38, 0.58)],
                 stroke,
             ));
+        }
+        Icon::Sort => {
+            painter.line_segment([p(0.16, 0.28), p(0.84, 0.28)], stroke);
+            painter.line_segment([p(0.16, 0.50), p(0.64, 0.50)], stroke);
+            painter.line_segment([p(0.16, 0.72), p(0.44, 0.72)], stroke);
         }
     }
 }

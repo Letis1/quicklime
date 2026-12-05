@@ -15,7 +15,9 @@ use crate::settings::{
     FILES_SIDEBAR_DEFAULT_WIDTH, FILES_SIDEBAR_MAX_WIDTH, FILES_SIDEBAR_MIN_WIDTH,
     INFO_PANEL_DEFAULT_WIDTH, INFO_PANEL_MAX_WIDTH, INFO_PANEL_MIN_WIDTH,
 };
-use crate::source::{EntryId, EntryRevision, EntrySummary};
+use crate::source::{
+    EntryId, EntryRevision, EntrySummary, FolderSortOrder, SortDirection, SortKey,
+};
 
 /// High-level actions emitted by the UI chrome and handled by the application controller.
 #[derive(Debug, Clone)]
@@ -36,6 +38,9 @@ pub enum UiAction {
     RestoreLastDeleted,
     ConfirmPermanentDelete,
     CancelPermanentDelete,
+    SetSortKey(SortKey),
+    SetSortDirection(SortDirection),
+    ToggleMatchExplorerSort,
     ToggleFullscreen,
     ToggleFilesSidebar,
     ToggleInfoPanel,
@@ -144,6 +149,10 @@ pub struct UiState {
     pub anim_playing: bool,
     pub anim_is_multi_page: bool,
     pub can_delete_entry: bool,
+    pub can_resort: bool,
+    pub sort_order: FolderSortOrder,
+    pub match_explorer_sort: bool,
+    pub sort_matched_explorer: bool,
     pub undo_delete_name: Option<String>,
     pub file_op_label: Option<&'static str>,
     pub toast: Option<Toast>,
@@ -191,6 +200,10 @@ impl Default for UiState {
             anim_playing: false,
             anim_is_multi_page: false,
             can_delete_entry: false,
+            can_resort: false,
+            sort_order: FolderSortOrder::default(),
+            match_explorer_sort: true,
+            sort_matched_explorer: false,
             undo_delete_name: None,
             file_op_label: None,
             toast: None,
@@ -705,6 +718,72 @@ pub fn build_ui(ui: &mut egui::Ui, state: &mut UiState) -> UiFrameOutput {
                     .clicked()
                     {
                         actions.push(UiAction::RestoreLastDeleted);
+                    }
+
+                    ui.separator();
+
+                    let sort_tip = if state.can_resort {
+                        if state.sort_matched_explorer {
+                            format!(
+                                "Sort: {} ({}) — matched Explorer",
+                                state.sort_order.key.label(),
+                                state.sort_order.direction.short_label()
+                            )
+                        } else {
+                            format!(
+                                "Sort: {} ({})",
+                                state.sort_order.key.label(),
+                                state.sort_order.direction.short_label()
+                            )
+                        }
+                    } else {
+                        "Sort order is available for folders".to_owned()
+                    };
+                    let sort_resp = icon_button(
+                        ui,
+                        Icon::Sort,
+                        tool_btn_size,
+                        false,
+                        state.can_resort,
+                        &sort_tip,
+                    );
+                    if state.can_resort && !has_modal {
+                        egui::Popup::menu(&sort_resp).show(|ui| {
+                            ui.set_min_width(190.0);
+                            for key in [
+                                SortKey::Name,
+                                SortKey::DateModified,
+                                SortKey::Size,
+                                SortKey::Type,
+                            ] {
+                                if ui
+                                    .selectable_label(state.sort_order.key == key, key.label())
+                                    .clicked()
+                                {
+                                    actions.push(UiAction::SetSortKey(key));
+                                }
+                            }
+                            ui.separator();
+                            for dir in [SortDirection::Ascending, SortDirection::Descending] {
+                                if ui
+                                    .selectable_label(
+                                        state.sort_order.direction == dir,
+                                        dir.label(),
+                                    )
+                                    .clicked()
+                                {
+                                    actions.push(UiAction::SetSortDirection(dir));
+                                }
+                            }
+                            ui.separator();
+                            let mut match_exp = state.match_explorer_sort;
+                            if ui
+                                .checkbox(&mut match_exp, "Match Explorer sort on open")
+                                .clicked()
+                            {
+                                actions.push(UiAction::ToggleMatchExplorerSort);
+                            }
+                        });
                     }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {

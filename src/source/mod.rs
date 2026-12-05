@@ -38,6 +38,61 @@ pub struct SourceCapabilities {
     pub can_resort: bool,
 }
 
+/// Primary sort criterion for folder entries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SortKey {
+    #[default]
+    Name,
+    DateModified,
+    Size,
+    Type,
+}
+
+impl SortKey {
+    /// Human-readable label for menus and status notifications.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Name => "Name",
+            Self::DateModified => "Date Modified",
+            Self::Size => "Size",
+            Self::Type => "Type",
+        }
+    }
+}
+
+/// Sort direction for folder entries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum SortDirection {
+    #[default]
+    Ascending,
+    Descending,
+}
+
+impl SortDirection {
+    /// Full human-readable direction label.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Ascending => "Ascending",
+            Self::Descending => "Descending",
+        }
+    }
+
+    /// Compact direction tag for tooltips and toast summaries.
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Ascending => "Asc",
+            Self::Descending => "Desc",
+        }
+    }
+}
+
+/// Active sort criterion and direction for a folder source.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct FolderSortOrder {
+    pub key: SortKey,
+    pub direction: SortDirection,
+}
+
 /// Wraps `path` in an `EntryId::FilePath` preserving exact native filename casing and code units
 /// so distinct entries in case-sensitive directories never collide.
 pub fn normalized_path_id(path: &Path) -> EntryId {

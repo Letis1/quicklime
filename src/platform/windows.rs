@@ -1,22 +1,29 @@
-use std::ffi::OsString;
+use std::ffi::{OsString, c_void};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::thread;
+use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use windows::Win32::Foundation::{
-    DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, DRAGDROP_S_USEDEFAULTCURSORS, E_ABORT, GlobalFree, HANDLE,
-    HGLOBAL, HWND, RPC_E_CHANGED_MODE, S_FALSE, S_OK,
+    CloseHandle, DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, DRAGDROP_S_USEDEFAULTCURSORS, E_ABORT,
+    GlobalFree, HANDLE, HGLOBAL, HWND, INVALID_HANDLE_VALUE, RPC_E_CHANGED_MODE, S_FALSE, S_OK,
+    WAIT_OBJECT_0,
+};
+use windows::Win32::Storage::FileSystem::{
+    CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OVERLAPPED, FILE_LIST_DIRECTORY,
+    FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE,
+    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, ReadDirectoryChangesW,
 };
 use windows::Win32::System::Com::{
     CLSCTX_ALL, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoCreateInstance, CoInitializeEx,
-    CoTaskMemFree, CoUninitialize, IDataObject,
+    CoTaskMemFree, CoUninitialize, IDataObject, IServiceProvider,
 };
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
     RegisterClipboardFormatW, SetClipboardData,
 };
+use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows::Win32::System::Memory::{
     GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
 };
@@ -25,21 +32,32 @@ use windows::Win32::System::Ole::{
     IDropSource, IDropSource_Impl, OleInitialize, OleUninitialize,
 };
 use windows::Win32::System::SystemServices::{MK_LBUTTON, MK_RBUTTON, MODIFIERKEYS_FLAGS};
+use windows::Win32::System::Threading::{
+    CreateEventW, INFINITE, ResetEvent, SetEvent, WaitForMultipleObjects,
+};
+use windows::Win32::System::Variant::VARIANT;
+use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
     BHID_DataObject, BHID_EnumItems, BHID_SFUIObject, CMF_NORMAL, CMINVOKECOMMANDINFO,
     CMINVOKECOMMANDINFOEX, DragQueryFileW, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOCONFIRMMKDIR,
     FOF_NOERRORUI, FOF_SILENT, FOFX_ADDUNDORECORD, FOFX_EARLYFAILURE, FOFX_RECYCLEONDELETE,
     FOLDERID_RecycleBinFolder, FileOperation, HDROP, IContextMenu, IEnumShellItems, IFileOperation,
-    IFileOperationProgressSink, IFileOperationProgressSink_Impl, IShellItem, KF_FLAG_DEFAULT,
-    SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SEE_MASK_UNICODE, SHCreateItemFromParsingName,
-    SHGetKnownFolderItem, SIGDN_FILESYSPATH,
+    IFileOperationProgressSink, IFileOperationProgressSink_Impl, IFolderView2, IPersistFolder2,
+    IShellBrowser, IShellItem, IShellWindows, KF_FLAG_DEFAULT, SEE_MASK_FLAG_NO_UI,
+    SEE_MASK_NOASYNC, SEE_MASK_UNICODE, SHCreateItemFromIDList, SHCreateItemFromParsingName,
+    SHGetKnownFolderItem, SID_STopLevelBrowser, SIGDN_FILESYSPATH, SORTCOLUMN, ShellWindows,
 };
-use windows::Win32::UI::WindowsAndMessaging::{CreatePopupMenu, DestroyMenu, HMENU};
-use windows::core::{BOOL, HRESULT, HSTRING, PCSTR, PCWSTR, PWSTR, Ref, implement, s, w};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CreatePopupMenu, DestroyMenu, GA_ROOT, GetAncestor, GetForegroundWindow, HMENU,
+};
+use windows::core::{
+    BOOL, GUID, HRESULT, HSTRING, Interface, PCSTR, PCWSTR, PWSTR, Ref, implement, s, w,
+};
 
 use super::{
     ClipboardContent, DragOutOutcome, RecycleOutcome, RecycledItem, RestoreError, dib_to_rgba,
 };
+use crate::source::{FolderSortOrder, SortDirection, SortKey};
 
 struct OleScope {
     needs_uninit: bool,
@@ -798,6 +816,355 @@ fn read_clipboard_hdrop() -> Result<Vec<PathBuf>, String> {
     Ok(paths)
 }
 
+const FMTID_STORAGE: GUID = GUID::from_u128(0xB725_F130_47EF_101A_A5F1_0260_8C9E_EBAC);
+const PID_STG_NAME: u32 = 10;
+const PID_STG_SIZE: u32 = 12;
+const PID_STG_WRITETIME: u32 = 14;
+const PID_STG_STORAGETYPE: u32 = 4;
+const FMTID_FILE_EXT: GUID = GUID::from_u128(0xE4F1_0A3C_49E6_405D_8288_A23B_D4EE_AA6C);
+const PID_FILE_EXT: u32 = 100;
+
+fn map_explorer_sort_column(fmtid: GUID, pid: u32, direction: i32) -> Option<FolderSortOrder> {
+    let dir = if direction > 0 {
+        SortDirection::Ascending
+    } else if direction < 0 {
+        SortDirection::Descending
+    } else {
+        return None;
+    };
+
+    let key = if fmtid == FMTID_STORAGE {
+        match pid {
+            PID_STG_NAME => SortKey::Name,
+            PID_STG_WRITETIME => SortKey::DateModified,
+            PID_STG_SIZE => SortKey::Size,
+            PID_STG_STORAGETYPE => SortKey::Type,
+            _ => return None,
+        }
+    } else if fmtid == FMTID_FILE_EXT && pid == PID_FILE_EXT {
+        SortKey::Type
+    } else {
+        return None;
+    };
+
+    Some(FolderSortOrder {
+        key,
+        direction: dir,
+    })
+}
+
+fn trim_trailing_dir_sep(path: &Path) -> PathBuf {
+    let wide: Vec<u16> = path.as_os_str().encode_wide().collect();
+    const BACKSLASH: u16 = b'\\' as u16;
+    const COLON: u16 = b':' as u16;
+    let mut len = wide.len();
+    while len > 0 && wide[len - 1] == BACKSLASH {
+        // Keep drive root trailing backslash (e.g. C:\).
+        if len == 3 && wide[1] == COLON {
+            break;
+        }
+        len -= 1;
+    }
+    PathBuf::from(OsString::from_wide(&wide[..len]))
+}
+
+pub fn query_explorer_sort_order(dir: &Path) -> Option<FolderSortOrder> {
+    let abs_dir = std::path::absolute(dir).ok()?;
+    let target_dir = trim_trailing_dir_sep(&strip_verbatim_prefix(&abs_dir));
+    let _com = ComStaGuard::new().ok()?;
+
+    let shell_windows: IShellWindows =
+        unsafe { CoCreateInstance(&ShellWindows, None, CLSCTX_ALL) }.ok()?;
+    let count = unsafe { shell_windows.Count() }.ok()?;
+    if count <= 0 {
+        return None;
+    }
+
+    let fg = unsafe { GetForegroundWindow() };
+    let fg_root = if !fg.0.is_null() {
+        unsafe { GetAncestor(fg, GA_ROOT) }
+    } else {
+        HWND::default()
+    };
+
+    let mut fallback: Option<FolderSortOrder> = None;
+    for i in 0..count {
+        let Ok(disp) = (unsafe { shell_windows.Item(&VARIANT::from(i)) }) else {
+            continue;
+        };
+        let Ok(provider) = disp.cast::<IServiceProvider>() else {
+            continue;
+        };
+        let Ok(browser) =
+            (unsafe { provider.QueryService::<IShellBrowser>(&SID_STopLevelBrowser) })
+        else {
+            continue;
+        };
+        let Ok(view) = (unsafe { browser.QueryActiveShellView() }) else {
+            continue;
+        };
+        let Ok(folder_view) = view.cast::<IFolderView2>() else {
+            continue;
+        };
+        let Ok(persist) = (unsafe { folder_view.GetFolder::<IPersistFolder2>() }) else {
+            continue;
+        };
+        let Ok(pidl) = (unsafe { persist.GetCurFolder() }) else {
+            continue;
+        };
+
+        struct PidlGuard(*mut ITEMIDLIST);
+        impl Drop for PidlGuard {
+            fn drop(&mut self) {
+                if !self.0.is_null() {
+                    unsafe { CoTaskMemFree(Some(self.0.cast())) };
+                }
+            }
+        }
+        let _pidl_guard = PidlGuard(pidl);
+
+        let Ok(item) = (unsafe { SHCreateItemFromIDList::<IShellItem>(pidl) }) else {
+            continue;
+        };
+        let Some(view_path) = shell_item_fs_path(&item) else {
+            continue;
+        };
+        let normalized_view = trim_trailing_dir_sep(&strip_verbatim_prefix(&view_path));
+        if !paths_eq_windows_utf16(&normalized_view, &target_dir) {
+            continue;
+        }
+
+        let col_count = unsafe { folder_view.GetSortColumnCount() }
+            .ok()
+            .unwrap_or(0);
+        if col_count <= 0 {
+            continue;
+        }
+        let mut cols = [SORTCOLUMN::default()];
+        if unsafe { folder_view.GetSortColumns(&mut cols) }.is_err() {
+            continue;
+        }
+        let Some(order) = map_explorer_sort_column(
+            cols[0].propkey.fmtid,
+            cols[0].propkey.pid,
+            cols[0].direction.0,
+        ) else {
+            continue;
+        };
+
+        let is_foreground = !fg_root.0.is_null()
+            && unsafe { browser.GetWindow() }
+                .ok()
+                .is_some_and(|bw| unsafe { GetAncestor(bw, GA_ROOT) } == fg_root);
+        if is_foreground {
+            return Some(order);
+        }
+        if fallback.is_none() {
+            fallback = Some(order);
+        }
+    }
+
+    fallback
+}
+
+#[derive(Clone, Copy)]
+struct SendHandle(isize);
+
+impl SendHandle {
+    fn from_handle(h: HANDLE) -> Self {
+        Self(h.0 as isize)
+    }
+
+    fn as_handle(self) -> HANDLE {
+        HANDLE(self.0 as *mut c_void)
+    }
+}
+
+pub struct WindowsFolderWatcher {
+    stop_event: HANDLE,
+    io_event: HANDLE,
+    dir_handle: HANDLE,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl WindowsFolderWatcher {
+    pub fn start(dir: &Path, on_change: impl Fn() + Send + Sync + 'static) -> Result<Self, String> {
+        let mut wide_path: Vec<u16> = dir.as_os_str().encode_wide().collect();
+        if wide_path.is_empty() {
+            return Err("watched directory path is empty".to_string());
+        }
+        wide_path.push(0);
+
+        let dir_handle = unsafe {
+            CreateFileW(
+                PCWSTR(wide_path.as_ptr()),
+                FILE_LIST_DIRECTORY.0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                None,
+                OPEN_EXISTING,
+                FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED,
+                None,
+            )
+        }
+        .map_err(|err| format!("failed to open watched folder {}: {err}", dir.display()))?;
+
+        if dir_handle == INVALID_HANDLE_VALUE || dir_handle.is_invalid() {
+            return Err(format!(
+                "invalid handle for watched folder {}",
+                dir.display()
+            ));
+        }
+
+        let stop_event = match unsafe { CreateEventW(None, true, false, None) } {
+            Ok(ev) => ev,
+            Err(err) => {
+                let _ = unsafe { CloseHandle(dir_handle) };
+                return Err(format!("failed to create watcher stop event: {err}"));
+            }
+        };
+
+        let io_event = match unsafe { CreateEventW(None, true, false, None) } {
+            Ok(ev) => ev,
+            Err(err) => {
+                let _ = unsafe { CloseHandle(stop_event) };
+                let _ = unsafe { CloseHandle(dir_handle) };
+                return Err(format!("failed to create watcher io event: {err}"));
+            }
+        };
+
+        let send_dir = SendHandle::from_handle(dir_handle);
+        let send_stop = SendHandle::from_handle(stop_event);
+        let send_io = SendHandle::from_handle(io_event);
+        let cb: Arc<dyn Fn() + Send + Sync> = Arc::new(on_change);
+
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Result<(), String>>(1);
+
+        let thread = thread::Builder::new()
+            .name("quicklime-folder-watch".to_owned())
+            .spawn(move || watcher_loop(send_dir, send_stop, send_io, cb, ready_tx));
+
+        let handle = match thread {
+            Ok(handle) => handle,
+            Err(err) => {
+                let _ = unsafe { CloseHandle(io_event) };
+                let _ = unsafe { CloseHandle(stop_event) };
+                let _ = unsafe { CloseHandle(dir_handle) };
+                return Err(format!("failed to spawn folder watcher thread: {err}"));
+            }
+        };
+
+        match ready_rx.recv() {
+            Ok(Ok(())) => Ok(Self {
+                stop_event,
+                io_event,
+                dir_handle,
+                thread: Some(handle),
+            }),
+            Ok(Err(err)) => {
+                let _ = handle.join();
+                let _ = unsafe { CloseHandle(io_event) };
+                let _ = unsafe { CloseHandle(stop_event) };
+                let _ = unsafe { CloseHandle(dir_handle) };
+                Err(err)
+            }
+            Err(err) => {
+                let _ = unsafe { SetEvent(stop_event) };
+                let _ = handle.join();
+                let _ = unsafe { CloseHandle(io_event) };
+                let _ = unsafe { CloseHandle(stop_event) };
+                let _ = unsafe { CloseHandle(dir_handle) };
+                Err(format!("folder watcher thread exited unexpectedly: {err}"))
+            }
+        }
+    }
+}
+
+impl Drop for WindowsFolderWatcher {
+    fn drop(&mut self) {
+        let _ = unsafe { SetEvent(self.stop_event) };
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+        let _ = unsafe { CloseHandle(self.io_event) };
+        let _ = unsafe { CloseHandle(self.stop_event) };
+        let _ = unsafe { CloseHandle(self.dir_handle) };
+    }
+}
+
+fn watcher_loop(
+    dir_handle: SendHandle,
+    stop_event: SendHandle,
+    io_event: SendHandle,
+    on_change: Arc<dyn Fn() + Send + Sync>,
+    ready_tx: std::sync::mpsc::SyncSender<Result<(), String>>,
+) {
+    let h_dir = dir_handle.as_handle();
+    let h_stop = stop_event.as_handle();
+    let h_io = io_event.as_handle();
+    let notify_filter =
+        FILE_NOTIFY_CHANGE_FILE_NAME | FILE_NOTIFY_CHANGE_SIZE | FILE_NOTIFY_CHANGE_LAST_WRITE;
+    let mut buffer = vec![0u32; 4096];
+    let wait_handles = [h_stop, h_io];
+    let mut ready_tx = Some(ready_tx);
+
+    loop {
+        if let Err(err) = unsafe { ResetEvent(h_io) } {
+            if let Some(tx) = ready_tx.take() {
+                let _ = tx.send(Err(format!("ResetEvent failed: {err}")));
+            }
+            break;
+        }
+        let mut overlapped = OVERLAPPED {
+            hEvent: h_io,
+            ..Default::default()
+        };
+
+        let issued = unsafe {
+            ReadDirectoryChangesW(
+                h_dir,
+                buffer.as_mut_ptr().cast::<c_void>(),
+                (buffer.len() * std::mem::size_of::<u32>()) as u32,
+                false,
+                notify_filter,
+                None,
+                Some(&mut overlapped),
+                None,
+            )
+        };
+        if let Err(err) = issued {
+            if let Some(tx) = ready_tx.take() {
+                let _ = tx.send(Err(format!("ReadDirectoryChangesW failed: {err}")));
+            }
+            break;
+        }
+        if let Some(tx) = ready_tx.take() {
+            let _ = tx.send(Ok(()));
+        }
+
+        let wait_res = unsafe { WaitForMultipleObjects(&wait_handles, false, INFINITE) };
+        if wait_res == WAIT_OBJECT_0 {
+            let _ = unsafe { CancelIoEx(h_dir, Some(&overlapped)) };
+            let mut bytes = 0u32;
+            let _ = unsafe { GetOverlappedResult(h_dir, &overlapped, &mut bytes, true) };
+            break;
+        }
+        if wait_res.0 == WAIT_OBJECT_0.0 + 1 {
+            let mut bytes = 0u32;
+            if unsafe { GetOverlappedResult(h_dir, &overlapped, &mut bytes, false) }.is_ok() {
+                on_change();
+            } else {
+                on_change();
+                break;
+            }
+        } else {
+            let _ = unsafe { CancelIoEx(h_dir, Some(&overlapped)) };
+            let mut bytes = 0u32;
+            let _ = unsafe { GetOverlappedResult(h_dir, &overlapped, &mut bytes, true) };
+            break;
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::ffi::OsString;
@@ -808,10 +1175,14 @@ mod tests {
     use windows::core::HRESULT;
 
     use super::{
-        classify_recycle_completion, is_not_recyclable_hr, move_to_recycle_bin,
+        FMTID_FILE_EXT, FMTID_STORAGE, PID_FILE_EXT, PID_STG_NAME, PID_STG_SIZE,
+        PID_STG_STORAGETYPE, PID_STG_WRITETIME, WindowsFolderWatcher, classify_recycle_completion,
+        is_not_recyclable_hr, map_explorer_sort_column, move_to_recycle_bin,
         paths_eq_windows_utf16, restore_from_recycle_bin, strip_verbatim_prefix,
+        trim_trailing_dir_sep,
     };
     use crate::platform::{RecycleOutcome, RecycledItem, RestoreError};
+    use crate::source::{FolderSortOrder, SortDirection, SortKey};
 
     fn utf16_path(units: &[u16]) -> PathBuf {
         PathBuf::from(OsString::from_wide(units))
@@ -951,6 +1322,95 @@ mod tests {
         assert!(
             classify_recycle_completion(None, false, false, Some(E_FAIL), occupied, None).is_err()
         );
+    }
+
+    #[test]
+    fn explorer_sort_column_mapping_and_dir_trim_handle_all_modes() {
+        assert_eq!(
+            map_explorer_sort_column(FMTID_STORAGE, PID_STG_NAME, 1),
+            Some(FolderSortOrder {
+                key: SortKey::Name,
+                direction: SortDirection::Ascending,
+            })
+        );
+        assert_eq!(
+            map_explorer_sort_column(FMTID_STORAGE, PID_STG_WRITETIME, -1),
+            Some(FolderSortOrder {
+                key: SortKey::DateModified,
+                direction: SortDirection::Descending,
+            })
+        );
+        assert_eq!(
+            map_explorer_sort_column(FMTID_STORAGE, PID_STG_SIZE, 1),
+            Some(FolderSortOrder {
+                key: SortKey::Size,
+                direction: SortDirection::Ascending,
+            })
+        );
+        assert_eq!(
+            map_explorer_sort_column(FMTID_STORAGE, PID_STG_STORAGETYPE, -1),
+            Some(FolderSortOrder {
+                key: SortKey::Type,
+                direction: SortDirection::Descending,
+            })
+        );
+        assert_eq!(
+            map_explorer_sort_column(FMTID_FILE_EXT, PID_FILE_EXT, 1),
+            Some(FolderSortOrder {
+                key: SortKey::Type,
+                direction: SortDirection::Ascending,
+            })
+        );
+        assert_eq!(map_explorer_sort_column(FMTID_STORAGE, 999, 1), None);
+        assert_eq!(
+            map_explorer_sort_column(FMTID_STORAGE, PID_STG_NAME, 0),
+            None
+        );
+
+        assert_eq!(
+            trim_trailing_dir_sep(Path::new(r"C:\Pictures\")),
+            PathBuf::from(r"C:\Pictures")
+        );
+        assert_eq!(
+            trim_trailing_dir_sep(Path::new(r"C:\")),
+            PathBuf::from(r"C:\")
+        );
+    }
+
+    #[test]
+    fn folder_watcher_detects_create_and_modify_and_releases_handle_on_drop() {
+        use std::sync::mpsc;
+        use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+        let unique = format!(
+            "quicklime_watch_test_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        let dir = std::env::temp_dir().join(unique);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let (tx, rx) = mpsc::channel();
+        let watcher = WindowsFolderWatcher::start(&dir, move || {
+            let _ = tx.send(());
+        })
+        .expect("start folder watcher");
+
+        let file_path = dir.join("shot.png");
+        std::fs::write(&file_path, b"v1").expect("create file");
+        rx.recv_timeout(Duration::from_secs(2))
+            .expect("watcher should report file creation");
+
+        while rx.try_recv().is_ok() {}
+        std::fs::write(&file_path, b"v2-longer").expect("modify file");
+        rx.recv_timeout(Duration::from_secs(2))
+            .expect("watcher should report file modification");
+
+        drop(watcher);
+        std::fs::remove_dir_all(&dir).expect("watched temp dir should be unlocked after drop");
     }
 
     #[test]

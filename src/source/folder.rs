@@ -1,3 +1,4 @@
+use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
@@ -5,8 +6,8 @@ use std::time::SystemTime;
 
 use super::natural_sort::natural_cmp;
 use super::{
-    EntryId, EntryMeta, EntryRevision, EntrySummary, ImageSource, SourceCapabilities, SourceError,
-    is_supported_image_extension, normalized_path_id,
+    EntryId, EntryMeta, EntryRevision, EntrySummary, FolderSortOrder, ImageSource, SortDirection,
+    SortKey, SourceCapabilities, SourceError, is_supported_image_extension, normalized_path_id,
 };
 
 #[derive(Debug, Clone)]
@@ -19,10 +20,11 @@ struct FolderEntry {
     modified: Option<SystemTime>,
 }
 
-/// Filesystem directory-backed `ImageSource` sorted in natural filename order.
+/// Filesystem directory-backed `ImageSource` supporting configurable folder sort orders.
 pub struct FolderSource {
     dir: PathBuf,
     label: String,
+    sort_order: FolderSortOrder,
     entries: Vec<FolderEntry>,
     id_to_index: HashMap<EntryId, usize>,
 }
@@ -31,6 +33,46 @@ impl FolderSource {
     /// Returns the watched directory path backing this folder source.
     pub fn dir_path(&self) -> &Path {
         &self.dir
+    }
+
+    /// Returns the active sort order of this folder snapshot.
+    pub fn sort_order(&self) -> FolderSortOrder {
+        self.sort_order
+    }
+
+    /// Returns a new `FolderSource` snapshot sorted by `sort_order`.
+    pub fn resorted(&self, sort_order: FolderSortOrder) -> Self {
+        let mut entries = self.entries.clone();
+        entries.sort_by(|a, b| compare_folder_entries(a, b, sort_order));
+        let id_to_index = entries
+            .iter()
+            .enumerate()
+            .map(|(idx, entry)| (entry.id.clone(), idx))
+            .collect();
+        Self {
+            dir: self.dir.clone(),
+            label: self.label.clone(),
+            sort_order,
+            entries,
+            id_to_index,
+        }
+    }
+
+    /// Re-scans the backing directory from disk using the current sort order.
+    pub fn rescan(&self) -> Result<Self, String> {
+        let (rescanned, _) = Self::open_with_sort(&self.dir, self.sort_order)?;
+        Ok(rescanned)
+    }
+
+    /// Returns true if `self` and `other` have identical sort order, entries, and file revisions.
+    pub fn content_matches(&self, other: &Self) -> bool {
+        if self.sort_order != other.sort_order || self.entries.len() != other.entries.len() {
+            return false;
+        }
+        self.entries
+            .iter()
+            .zip(&other.entries)
+            .all(|(a, b)| a.id == b.id && a.byte_size == b.byte_size && a.modified == b.modified)
     }
 
     /// Returns a new `FolderSource` snapshot with `id` removed while preserving sort order.
@@ -49,12 +91,13 @@ impl FolderSource {
         Self {
             dir: self.dir.clone(),
             label: self.label.clone(),
+            sort_order: self.sort_order,
             entries,
             id_to_index,
         }
     }
 
-    /// Returns a new `FolderSource` snapshot with `path` inserted in natural sort order,
+    /// Returns a new `FolderSource` snapshot with `path` inserted according to `self.sort_order`,
     /// along with the inserted entry's index.
     pub fn with_restored_file(&self, path: &Path) -> Result<(Self, usize), String> {
         let meta = std::fs::metadata(path)
@@ -95,7 +138,9 @@ impl FolderSource {
             .cloned()
             .collect();
         let insert_idx = entries
-            .binary_search_by(|existing| natural_cmp(&existing.name, &new_entry.name))
+            .binary_search_by(|existing| {
+                compare_folder_entries(existing, &new_entry, self.sort_order)
+            })
             .unwrap_or_else(|idx| idx);
         entries.insert(insert_idx, new_entry);
 
@@ -109,6 +154,7 @@ impl FolderSource {
             Self {
                 dir: self.dir.clone(),
                 label: self.label.clone(),
+                sort_order: self.sort_order,
                 entries,
                 id_to_index,
             },
@@ -127,8 +173,18 @@ impl FolderSource {
             .find(|e| e.path.file_name() == Some(file_name))
             .map(|e| e.id.clone())
     }
-    /// Opens `path` (a file or directory) and returns the folder source plus the initial entry index.
+
+    /// Opens `path` (a file or directory) in natural ascending name order and returns the initial index.
+    #[allow(dead_code)]
     pub fn open(path: &Path) -> Result<(Self, usize), String> {
+        Self::open_with_sort(path, FolderSortOrder::default())
+    }
+
+    /// Opens `path` (a file or directory) sorted by `sort_order` and returns the initial entry index.
+    pub fn open_with_sort(
+        path: &Path,
+        sort_order: FolderSortOrder,
+    ) -> Result<(Self, usize), String> {
         let abs_path = if path.is_absolute() {
             path.to_path_buf()
         } else {
@@ -215,7 +271,7 @@ impl FolderSource {
             });
         }
 
-        entries.sort_by(|a, b| natural_cmp(&a.name, &b.name));
+        entries.sort_by(|a, b| compare_folder_entries(a, b, sort_order));
 
         let active_index = match target_file.as_deref() {
             Some(target) => entries
@@ -236,11 +292,34 @@ impl FolderSource {
             Self {
                 label: dir.display().to_string(),
                 dir,
+                sort_order,
                 entries,
                 id_to_index,
             },
             active_index,
         ))
+    }
+}
+
+fn compare_folder_entries(a: &FolderEntry, b: &FolderEntry, order: FolderSortOrder) -> Ordering {
+    let primary = match order.key {
+        SortKey::Name => natural_cmp(&a.name, &b.name),
+        SortKey::DateModified => a.modified.cmp(&b.modified),
+        SortKey::Size => a.byte_size.cmp(&b.byte_size),
+        SortKey::Type => a
+            .extension
+            .as_deref()
+            .unwrap_or("")
+            .cmp(b.extension.as_deref().unwrap_or("")),
+    };
+    let oriented = match order.direction {
+        SortDirection::Ascending => primary,
+        SortDirection::Descending => primary.reverse(),
+    };
+    if oriented != Ordering::Equal || order.key == SortKey::Name {
+        oriented
+    } else {
+        natural_cmp(&a.name, &b.name)
     }
 }
 
@@ -494,6 +573,7 @@ mod tests {
         let src = FolderSource {
             dir,
             label: r"C:\case_sensitive_dir".to_owned(),
+            sort_order: crate::source::FolderSortOrder::default(),
             entries,
             id_to_index,
         };
@@ -522,5 +602,145 @@ mod tests {
             without_upper.entry_id_matching_path(&upper_id, &upper_path),
             None
         );
+    }
+
+    #[test]
+    fn folder_source_resorts_across_all_keys_and_rescans_changes() {
+        use std::collections::HashMap;
+        use std::time::{Duration, UNIX_EPOCH};
+
+        use super::{FolderEntry, FolderSource, normalized_path_id};
+        use crate::source::{FolderSortOrder, ImageSource, SortDirection, SortKey};
+
+        let t1 = UNIX_EPOCH + Duration::from_secs(100);
+        let t2 = UNIX_EPOCH + Duration::from_secs(200);
+        let dir = std::path::PathBuf::from(r"C:\sort_test");
+        let entries = vec![
+            FolderEntry {
+                id: normalized_path_id(&dir.join("alpha.png")),
+                path: dir.join("alpha.png"),
+                name: "alpha.png".to_owned(),
+                extension: Some("png".to_owned()),
+                byte_size: Some(300),
+                modified: Some(t1),
+            },
+            FolderEntry {
+                id: normalized_path_id(&dir.join("beta.jpg")),
+                path: dir.join("beta.jpg"),
+                name: "beta.jpg".to_owned(),
+                extension: Some("jpg".to_owned()),
+                byte_size: Some(100),
+                modified: Some(t2),
+            },
+            FolderEntry {
+                id: normalized_path_id(&dir.join("gamma.jpg")),
+                path: dir.join("gamma.jpg"),
+                name: "gamma.jpg".to_owned(),
+                extension: Some("jpg".to_owned()),
+                byte_size: Some(100),
+                modified: Some(t2),
+            },
+        ];
+        let id_to_index = entries
+            .iter()
+            .enumerate()
+            .map(|(i, e)| (e.id.clone(), i))
+            .collect::<HashMap<_, _>>();
+        let src = FolderSource {
+            dir,
+            label: r"C:\sort_test".to_owned(),
+            sort_order: FolderSortOrder::default(),
+            entries,
+            id_to_index,
+        };
+
+        let names = |s: &FolderSource| -> Vec<String> {
+            (0..s.len())
+                .map(|i| s.entry_meta(i).unwrap().display_name)
+                .collect()
+        };
+
+        // Size ascending: ties (100 bytes) break by ascending natural name.
+        let by_size = src.resorted(FolderSortOrder {
+            key: SortKey::Size,
+            direction: SortDirection::Ascending,
+        });
+        assert_eq!(names(&by_size), vec!["beta.jpg", "gamma.jpg", "alpha.png"]);
+        assert_eq!(by_size.index_of(&src.entry_id(0).unwrap()), Some(2));
+
+        // Date modified descending: newer t2 first, tie-broken by ascending natural name.
+        let by_date_desc = src.resorted(FolderSortOrder {
+            key: SortKey::DateModified,
+            direction: SortDirection::Descending,
+        });
+        assert_eq!(
+            names(&by_date_desc),
+            vec!["beta.jpg", "gamma.jpg", "alpha.png"]
+        );
+
+        // Type ascending: jpg before png.
+        let by_type = src.resorted(FolderSortOrder {
+            key: SortKey::Type,
+            direction: SortDirection::Ascending,
+        });
+        assert_eq!(names(&by_type), vec!["beta.jpg", "gamma.jpg", "alpha.png"]);
+
+        // Name descending.
+        let by_name_desc = src.resorted(FolderSortOrder {
+            key: SortKey::Name,
+            direction: SortDirection::Descending,
+        });
+        assert_eq!(
+            names(&by_name_desc),
+            vec!["gamma.jpg", "beta.jpg", "alpha.png"]
+        );
+
+        // Disk rescan + restored file under Size Descending.
+        let unique = format!(
+            "quicklime_rescan_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        let temp_dir = std::env::temp_dir().join(unique);
+        std::fs::create_dir_all(&temp_dir).expect("create temp dir");
+        let small = temp_dir.join("small.png");
+        let large = temp_dir.join("large.png");
+        let medium = temp_dir.join("medium.png");
+        std::fs::write(&small, b"1").expect("write small");
+        std::fs::write(&large, b"1234567890").expect("write large");
+
+        let (disk_src, _) = FolderSource::open_with_sort(
+            &temp_dir,
+            FolderSortOrder {
+                key: SortKey::Size,
+                direction: SortDirection::Descending,
+            },
+        )
+        .expect("open disk_src");
+        assert_eq!(names(&disk_src), vec!["large.png", "small.png"]);
+        assert!(disk_src.content_matches(&disk_src.rescan().expect("unchanged rescan")));
+
+        std::fs::write(&medium, b"12345").expect("write medium");
+        let rescanned = disk_src.rescan().expect("rescan after add");
+        assert!(!disk_src.content_matches(&rescanned));
+        assert_eq!(
+            names(&rescanned),
+            vec!["large.png", "medium.png", "small.png"]
+        );
+
+        let without_med = rescanned.without_entry(&rescanned.entry_id(1).unwrap());
+        let (restored, idx) = without_med
+            .with_restored_file(&medium)
+            .expect("restore medium under size desc");
+        assert_eq!(idx, 1);
+        assert_eq!(
+            names(&restored),
+            vec!["large.png", "medium.png", "small.png"]
+        );
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
     }
 }

@@ -7,6 +7,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use toml_edit::{DocumentMut, Item, Table, value};
 
 use crate::render::ZoomMode;
+use crate::source::{FolderSortOrder, SortDirection, SortKey};
 
 pub const SETTINGS_VERSION: i64 = 1;
 pub const FILES_SIDEBAR_DEFAULT_WIDTH: f32 = 260.0;
@@ -47,6 +48,8 @@ pub struct Settings {
     pub files_sidebar_width: f32,
     pub info_panel_open: bool,
     pub info_panel_width: f32,
+    pub sort_order: FolderSortOrder,
+    pub match_explorer_sort: bool,
 }
 
 impl Default for Settings {
@@ -60,6 +63,8 @@ impl Default for Settings {
             files_sidebar_width: FILES_SIDEBAR_DEFAULT_WIDTH,
             info_panel_open: false,
             info_panel_width: INFO_PANEL_DEFAULT_WIDTH,
+            sort_order: FolderSortOrder::default(),
+            match_explorer_sort: true,
         }
     }
 }
@@ -177,6 +182,28 @@ pub fn parse_toml(text: &str) -> Result<Settings, String> {
         }
     }
 
+    if let Some(sort) = doc.get("sort").and_then(Item::as_table_like) {
+        if let Some(key_str) = sort.get("key").and_then(Item::as_str) {
+            settings.sort_order.key = match key_str {
+                "name" => SortKey::Name,
+                "date_modified" => SortKey::DateModified,
+                "size" => SortKey::Size,
+                "type" => SortKey::Type,
+                _ => settings.sort_order.key,
+            };
+        }
+        if let Some(dir_str) = sort.get("direction").and_then(Item::as_str) {
+            settings.sort_order.direction = match dir_str {
+                "ascending" => SortDirection::Ascending,
+                "descending" => SortDirection::Descending,
+                _ => settings.sort_order.direction,
+            };
+        }
+        if let Some(match_exp) = sort.get("match_explorer").and_then(Item::as_bool) {
+            settings.match_explorer_sort = match_exp;
+        }
+    }
+
     Ok(settings)
 }
 
@@ -244,6 +271,23 @@ impl Settings {
                 self.info_panel_width
                     .clamp(INFO_PANEL_MIN_WIDTH, INFO_PANEL_MAX_WIDTH),
             ));
+        }
+
+        {
+            let sort = ensure_table(&mut doc, "sort");
+            let key_str = match self.sort_order.key {
+                SortKey::Name => "name",
+                SortKey::DateModified => "date_modified",
+                SortKey::Size => "size",
+                SortKey::Type => "type",
+            };
+            let dir_str = match self.sort_order.direction {
+                SortDirection::Ascending => "ascending",
+                SortDirection::Descending => "descending",
+            };
+            sort["key"] = value(key_str);
+            sort["direction"] = value(dir_str);
+            sort["match_explorer"] = value(self.match_explorer_sort);
         }
 
         doc.to_string()
@@ -405,6 +449,7 @@ mod tests {
         resolve_settings_path, save_to_path,
     };
     use crate::render::ZoomMode;
+    use crate::source::{FolderSortOrder, SortDirection, SortKey};
 
     fn unique_temp_dir(label: &str) -> PathBuf {
         let nanos = SystemTime::now()
@@ -461,6 +506,11 @@ files_sidebar_width = 999.0
 info_panel_open = true
 info_panel_width = 310.5
 
+[sort]
+key = \"date_modified\"
+direction = \"descending\"
+match_explorer = false
+
 [future_section]
 keep_me = \"yes\"
 ";
@@ -482,10 +532,22 @@ keep_me = \"yes\"
         assert_eq!(parsed.files_sidebar_width, FILES_SIDEBAR_MAX_WIDTH);
         assert!(parsed.info_panel_open);
         assert_eq!(parsed.info_panel_width, 310.5);
+        assert_eq!(
+            parsed.sort_order,
+            FolderSortOrder {
+                key: SortKey::DateModified,
+                direction: SortDirection::Descending,
+            }
+        );
+        assert!(!parsed.match_explorer_sort);
 
         let updated = Settings {
             window_maximized: true,
             zoom_mode: ZoomMode::ActualSize,
+            sort_order: FolderSortOrder {
+                key: SortKey::Size,
+                direction: SortDirection::Ascending,
+            },
             ..parsed
         };
         let serialized = updated.to_toml_string(Some(existing));
@@ -511,12 +573,18 @@ zoom_mode = \"unknown_mode\"
 [panels]
 files_sidebar_width = 10
 info_panel_width = 1000
+
+[sort]
+key = \"bogus\"
+direction = \"sideways\"
 ";
         let fallback = parse_toml(partial).expect("parse partial TOML");
         assert_eq!(fallback.window_rect, None);
         assert_eq!(fallback.zoom_mode, ZoomMode::ShrinkToFit);
         assert_eq!(fallback.files_sidebar_width, FILES_SIDEBAR_MIN_WIDTH);
         assert_eq!(fallback.info_panel_width, INFO_PANEL_MAX_WIDTH);
+        assert_eq!(fallback.sort_order, FolderSortOrder::default());
+        assert!(fallback.match_explorer_sort);
     }
 
     #[test]
@@ -589,6 +657,7 @@ info_panel_width = 1000
             files_sidebar_width: 280.0,
             info_panel_open: false,
             info_panel_width: 250.0,
+            ..Settings::default()
         };
         save_to_path(&settings, &path).expect("save quicklime.toml");
 

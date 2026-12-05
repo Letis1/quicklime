@@ -12,10 +12,14 @@ use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::{Fullscreen, Window, WindowId};
 
-use crate::cache::{DEFAULT_CACHE_BUDGET_BYTES, DecodeError, ImageCache, SourceId, cache_key_for};
+use crate::cache::{
+    CacheKey, DEFAULT_CACHE_BUDGET_BYTES, DecodeError, ImageCache, SourceId, cache_key_for,
+};
 use crate::codec::{DecodedFrame, DecodedImage, LoopCount};
 use crate::ops::{DeletedFileRecord, FileUndoStack, dirs_match, next_index_after_delete};
-use crate::platform::{self, ClipboardContent, DragOutOutcome, RecycleOutcome, RestoreError};
+use crate::platform::{
+    self, ClipboardContent, DragOutOutcome, FolderWatcher, RecycleOutcome, RestoreError,
+};
 use crate::render::{
     FrameRenderer, MAX_ZOOM, MIN_ZOOM, ViewportRect, ViewportTransform, ZoomMode, clamp_pan,
     compute_effective_zoom, zoom_around_cursor,
@@ -23,8 +27,8 @@ use crate::render::{
 use crate::settings::{self, MonitorRect, Settings, WindowRect, clamp_window_rect_to_monitors};
 use crate::source::archive::{self, ArchiveOpenError};
 use crate::source::{
-    EntryId, EntryRevision, FolderSource, ImageSource, MemorySource, SUPPORTED_ARCHIVE_EXTENSIONS,
-    SUPPORTED_IMAGE_EXTENSIONS, SourceError, is_archive_path,
+    EntryId, EntryRevision, FolderSortOrder, FolderSource, ImageSource, MemorySource,
+    SUPPORTED_ARCHIVE_EXTENSIONS, SUPPORTED_IMAGE_EXTENSIONS, SourceError, is_archive_path,
 };
 use crate::ui::{
     self, DeleteConfirmState, PasswordPromptState, PermanentDeleteReason, UiAction, UiState,
@@ -43,6 +47,8 @@ pub enum AppEvent {
     StartDragOut,
     ClipboardEncoded,
     FileOpFinished,
+    FolderWatchDirty(SourceId),
+    FolderRescanned,
 }
 
 struct FileOpOutcome {
@@ -72,6 +78,8 @@ enum FileOpResultKind {
     },
 }
 
+type FolderRescanResults = Arc<Mutex<Vec<(SourceId, Result<FolderSource, String>)>>>;
+
 struct ClipboardEncodedResult {
     seq: u64,
     width: u32,
@@ -99,7 +107,7 @@ struct OpenOutcome {
 }
 
 enum OpenResult {
-    Folder(Result<(FolderSource, usize), String>),
+    Folder(Result<(FolderSource, usize, bool), String>),
     Archive {
         explicit_password: Option<String>,
         resume_entry_index: Option<usize>,
@@ -332,6 +340,12 @@ pub struct QuicklimeApp {
     next_file_op_id: u64,
     active_file_op_id: Option<u64>,
     file_op_results: Arc<Mutex<Vec<FileOpOutcome>>>,
+    folder_watcher: Option<FolderWatcher>,
+    folder_rescan_at: Option<Instant>,
+    folder_rescan_in_flight: bool,
+    folder_rescan_pending: bool,
+    folder_rescan_results: FolderRescanResults,
+    pending_reload_notice_key: Option<CacheKey>,
     active_archive_path: Option<PathBuf>,
     drag_temp_dir: Option<PathBuf>,
     drag_temp_seq: u64,
@@ -376,6 +390,8 @@ impl QuicklimeApp {
             files_sidebar_width: loaded_settings.files_sidebar_width,
             info_panel_open: loaded_settings.info_panel_open,
             info_panel_width: loaded_settings.info_panel_width,
+            sort_order: loaded_settings.sort_order,
+            match_explorer_sort: loaded_settings.match_explorer_sort,
             ..UiState::default()
         };
 
@@ -404,6 +420,12 @@ impl QuicklimeApp {
             next_file_op_id: 0,
             active_file_op_id: None,
             file_op_results: Arc::new(Mutex::new(Vec::new())),
+            folder_watcher: None,
+            folder_rescan_at: None,
+            folder_rescan_in_flight: false,
+            folder_rescan_pending: false,
+            folder_rescan_results: Arc::new(Mutex::new(Vec::new())),
+            pending_reload_notice_key: None,
             active_archive_path: None,
             drag_temp_dir: None,
             drag_temp_seq: 0,
@@ -487,8 +509,21 @@ impl QuicklimeApp {
         self.request_redraw();
 
         let worker_path = path.clone();
+        let default_sort = self.settings.sort_order;
+        let match_explorer = self.settings.match_explorer_sort;
         self.spawn_open_worker(path, generation, move || {
-            OpenResult::Folder(FolderSource::open(&worker_path))
+            let explorer_sort = if match_explorer {
+                resolve_folder_dir(&worker_path)
+                    .and_then(|dir| platform::query_explorer_sort_order(&dir))
+            } else {
+                None
+            };
+            let matched_explorer = explorer_sort.is_some();
+            let chosen_sort = explorer_sort.unwrap_or(default_sort);
+            OpenResult::Folder(
+                FolderSource::open_with_sort(&worker_path, chosen_sort)
+                    .map(|(folder, idx)| (folder, idx, matched_explorer)),
+            )
         });
     }
 
@@ -578,13 +613,14 @@ impl QuicklimeApp {
             self.ui_state.opening_label = None;
 
             match outcome.result {
-                OpenResult::Folder(Ok((folder, start_index))) => {
+                OpenResult::Folder(Ok((folder, start_index, matched_explorer))) => {
                     let source_label = folder.source_label().to_owned();
                     let folder_arc = Arc::new(folder);
                     let source: Arc<dyn ImageSource> = folder_arc.clone();
                     self.apply_opened_source(
                         source,
                         Some(folder_arc),
+                        matched_explorer,
                         source_label,
                         None,
                         Some(outcome.path),
@@ -609,6 +645,7 @@ impl QuicklimeApp {
                         self.apply_opened_source(
                             source,
                             None,
+                            false,
                             source_label,
                             Some(outcome.path),
                             None,
@@ -645,6 +682,7 @@ impl QuicklimeApp {
         &mut self,
         source: Arc<dyn ImageSource>,
         folder: Option<Arc<FolderSource>>,
+        matched_explorer: bool,
         source_label: String,
         archive_path: Option<PathBuf>,
         empty_folder_path: Option<PathBuf>,
@@ -655,6 +693,9 @@ impl QuicklimeApp {
         self.ui_state.delete_confirm = None;
         self.wheel_nav_accum = 0.0;
         self.source_id = SourceId(self.source_id.0 + 1);
+        self.pending_reload_notice_key = None;
+        self.folder_rescan_at = None;
+        self.folder_rescan_pending = false;
         let same_folder = self
             .active_folder
             .as_ref()
@@ -676,7 +717,18 @@ impl QuicklimeApp {
         self.ui_state.active_full_label = None;
         self.ui_state.source_kind = "Folder";
         self.ui_state.archive_format = source.archive_format();
-        self.ui_state.can_delete_entry = source.capabilities().can_delete_entry;
+        let caps = source.capabilities();
+        self.ui_state.can_delete_entry = caps.can_delete_entry;
+        self.ui_state.can_resort = caps.can_resort;
+        if let Some(folder_ref) = &self.active_folder {
+            self.ui_state.sort_order = folder_ref.sort_order();
+            self.ui_state.sort_matched_explorer = matched_explorer;
+            let watch_dir = folder_ref.dir_path().to_path_buf();
+            self.start_watcher_for_folder(&watch_dir);
+        } else {
+            self.folder_watcher = None;
+            self.ui_state.sort_matched_explorer = false;
+        }
         self.ui_state.set_entries(source.entry_summaries());
         let warning = source.open_warning();
         let is_empty = source.is_empty();
@@ -724,6 +776,10 @@ impl QuicklimeApp {
         self.source_id = SourceId(self.source_id.0 + 1);
         self.source = None;
         self.active_folder = None;
+        self.folder_watcher = None;
+        self.folder_rescan_at = None;
+        self.folder_rescan_pending = false;
+        self.pending_reload_notice_key = None;
         self.active_file_op_id = None;
         self.ui_state.file_op_label = None;
         self.ui_state.delete_confirm = None;
@@ -743,6 +799,8 @@ impl QuicklimeApp {
         self.ui_state.source_kind = "Folder";
         self.ui_state.archive_format = None;
         self.ui_state.can_delete_entry = false;
+        self.ui_state.can_resort = false;
+        self.ui_state.sort_matched_explorer = false;
         self.ui_state.clear_entries();
         self.ui_state.entry_index = 0;
         self.ui_state.entry_count = 0;
@@ -949,6 +1007,7 @@ impl QuicklimeApp {
             (self.ui_state.files_sidebar_width * 10.0).round() / 10.0;
         self.settings.info_panel_open = self.ui_state.info_panel_open;
         self.settings.info_panel_width = (self.ui_state.info_panel_width * 10.0).round() / 10.0;
+        self.settings.match_explorer_sort = self.ui_state.match_explorer_sort;
 
         if let Some(window) = &self.window
             && !self.ui_state.fullscreen
@@ -1148,7 +1207,13 @@ impl QuicklimeApp {
             }
             match res.result {
                 Ok(img) => {
+                    let is_reload =
+                        self.pending_reload_notice_key.take().as_ref() == Some(&res.key);
                     self.activate_decoded_image(img);
+                    if is_reload {
+                        self.ui_state
+                            .show_toast("Reloaded updated image", Duration::from_secs(2));
+                    }
                     self.request_redraw();
                 }
                 Err(DecodeError::Source(SourceError::PasswordRequired)) => {
@@ -1326,6 +1391,7 @@ impl QuicklimeApp {
                 self.apply_opened_source(
                     source,
                     None,
+                    false,
                     "Clipboard".to_owned(),
                     None,
                     None,
@@ -1369,6 +1435,7 @@ impl QuicklimeApp {
                 self.apply_opened_source(
                     source,
                     None,
+                    false,
                     "Clipboard".to_owned(),
                     None,
                     None,
@@ -1928,6 +1995,9 @@ impl QuicklimeApp {
             }
         }
 
+        if self.folder_rescan_pending && !self.has_file_op_in_flight() {
+            self.start_folder_rescan_if_ready();
+        }
         self.request_redraw();
     }
 
@@ -1962,6 +2032,192 @@ impl QuicklimeApp {
             self.ui_state.entry_count = updated.len();
             self.update_window_title();
         }
+    }
+
+    fn apply_user_sort_order(&mut self, order: FolderSortOrder) {
+        self.settings.sort_order = order;
+        self.ui_state.sort_order = order;
+        self.ui_state.sort_matched_explorer = false;
+        self.sync_settings_from_runtime();
+
+        let Some(folder) = self.active_folder.clone() else {
+            self.request_redraw();
+            return;
+        };
+        let resorted = Arc::new(folder.resorted(order));
+        let source: Arc<dyn ImageSource> = resorted.clone();
+        self.active_folder = Some(resorted.clone());
+        self.ui_state
+            .update_entries_preserving_filter(source.entry_summaries());
+        self.source = Some(source.clone());
+
+        if !resorted.is_empty()
+            && let Some(active_id) = &self.active_entry_id
+            && let Some(new_idx) = resorted.index_of(active_id)
+        {
+            self.active_index = new_idx;
+            self.ui_state.entry_index = new_idx;
+            self.ui_state.entry_count = resorted.len();
+            self.ui_state.expand_ancestors_of(new_idx);
+            self.cache
+                .request_and_prefetch(&source, self.source_id, new_idx);
+            self.update_window_title();
+        }
+
+        self.ui_state.show_toast(
+            format!(
+                "Sorted by {} ({})",
+                order.key.label(),
+                order.direction.short_label()
+            ),
+            Duration::from_secs(2),
+        );
+        self.request_redraw();
+    }
+
+    fn start_watcher_for_folder(&mut self, dir: &Path) {
+        let watched_source_id = self.source_id;
+        let proxy = self.proxy.clone();
+        self.folder_watcher = match FolderWatcher::start(dir, move || {
+            let _ = proxy.send_event(AppEvent::FolderWatchDirty(watched_source_id));
+        }) {
+            Ok(watcher) => Some(watcher),
+            Err(err) => {
+                eprintln!("warning: {err}");
+                None
+            }
+        };
+    }
+
+    fn schedule_folder_rescan(&mut self, source_id: SourceId) {
+        if source_id != self.source_id || self.active_folder.is_none() {
+            return;
+        }
+        self.folder_rescan_at = Some(Instant::now() + Duration::from_millis(180));
+    }
+
+    fn start_folder_rescan_if_ready(&mut self) {
+        if self.has_file_op_in_flight() || self.folder_rescan_in_flight {
+            self.folder_rescan_pending = true;
+            return;
+        }
+        let Some(folder) = self.active_folder.clone() else {
+            self.folder_rescan_at = None;
+            self.folder_rescan_pending = false;
+            return;
+        };
+        self.folder_rescan_at = None;
+        self.folder_rescan_pending = false;
+        self.folder_rescan_in_flight = true;
+
+        let source_id = self.source_id;
+        let results = Arc::clone(&self.folder_rescan_results);
+        let proxy = self.proxy.clone();
+        let spawn_res = std::thread::Builder::new()
+            .name("quicklime-rescan".to_owned())
+            .spawn(move || {
+                let res = folder.rescan();
+                if let Ok(mut guard) = results.lock() {
+                    guard.push((source_id, res));
+                }
+                let _ = proxy.send_event(AppEvent::FolderRescanned);
+            });
+        if spawn_res.is_err() {
+            self.folder_rescan_in_flight = false;
+        }
+    }
+
+    fn handle_folder_rescanned(&mut self) {
+        let outcomes = {
+            let mut lock = self
+                .folder_rescan_results
+                .lock()
+                .expect("folder rescan results lock poisoned");
+            std::mem::take(&mut *lock)
+        };
+
+        self.folder_rescan_in_flight = false;
+
+        for (source_id, res) in outcomes {
+            if source_id != self.source_id {
+                continue;
+            }
+            let Ok(rescanned) = res else {
+                continue;
+            };
+            let Some(prev_folder) = self.active_folder.clone() else {
+                continue;
+            };
+            if prev_folder.content_matches(&rescanned) {
+                continue;
+            }
+
+            let old_len = prev_folder.len();
+            let old_index = self.active_index;
+            let old_active_id = self.active_entry_id.clone();
+            let old_revision = old_active_id
+                .as_ref()
+                .and_then(|id| prev_folder.index_of(id))
+                .map(|idx| prev_folder.entry_revision(idx));
+
+            let updated_arc = Arc::new(rescanned);
+            let source: Arc<dyn ImageSource> = updated_arc.clone();
+            self.active_folder = Some(updated_arc.clone());
+            self.ui_state
+                .update_entries_preserving_filter(source.entry_summaries());
+            self.source = Some(source.clone());
+
+            if updated_arc.is_empty() {
+                self.pending_reload_notice_key = None;
+                self.enter_empty_folder_state();
+            } else if let Some(active_id) = &old_active_id {
+                if let Some(new_idx) = updated_arc.index_of(active_id) {
+                    let new_rev = updated_arc.entry_revision(new_idx);
+                    self.active_index = new_idx;
+                    self.ui_state.entry_index = new_idx;
+                    self.ui_state.entry_count = updated_arc.len();
+                    if let Some(meta) = updated_arc.entry_meta(new_idx) {
+                        self.ui_state.active_path = updated_arc.entry_path(new_idx);
+                        self.ui_state.active_full_label = Some(meta.full_label);
+                        self.ui_state.display_name = Some(meta.display_name);
+                        self.ui_state.file_size = meta.byte_size;
+                    }
+                    self.ui_state.expand_ancestors_of(new_idx);
+                    self.update_window_title();
+
+                    if old_revision != Some(new_rev) {
+                        self.pending_reload_notice_key =
+                            cache_key_for(updated_arc.as_ref(), self.source_id, new_idx);
+                        if let Some(key) = &self.pending_reload_notice_key
+                            && let Some(cached) = self.cache.get(key)
+                        {
+                            self.pending_reload_notice_key = None;
+                            self.activate_decoded_image(cached);
+                            self.ui_state
+                                .show_toast("Reloaded updated image", Duration::from_secs(2));
+                        } else {
+                            self.cache
+                                .request_and_prefetch(&source, self.source_id, new_idx);
+                        }
+                    } else {
+                        self.cache
+                            .request_and_prefetch(&source, self.source_id, new_idx);
+                    }
+                } else {
+                    self.pending_reload_notice_key = None;
+                    let next_idx = next_index_after_delete(old_index, old_len).unwrap_or(0);
+                    self.select_entry(next_idx);
+                }
+            } else {
+                self.pending_reload_notice_key = None;
+                self.select_entry(0);
+            }
+        }
+
+        if self.folder_rescan_pending && !self.has_file_op_in_flight() {
+            self.start_folder_rescan_if_ready();
+        }
+        self.request_redraw();
     }
 
     fn enter_empty_folder_state(&mut self) {
@@ -2011,6 +2267,33 @@ impl QuicklimeApp {
                 UiAction::ConfirmPermanentDelete => self.confirm_permanent_delete(),
                 UiAction::CancelPermanentDelete => {
                     self.ui_state.delete_confirm = None;
+                    self.request_redraw();
+                }
+                UiAction::SetSortKey(key) => {
+                    let order = FolderSortOrder {
+                        key,
+                        direction: self.ui_state.sort_order.direction,
+                    };
+                    self.apply_user_sort_order(order);
+                }
+                UiAction::SetSortDirection(direction) => {
+                    let order = FolderSortOrder {
+                        key: self.ui_state.sort_order.key,
+                        direction,
+                    };
+                    self.apply_user_sort_order(order);
+                }
+                UiAction::ToggleMatchExplorerSort => {
+                    self.ui_state.match_explorer_sort = !self.ui_state.match_explorer_sort;
+                    self.sync_settings_from_runtime();
+                    self.ui_state.show_toast(
+                        if self.ui_state.match_explorer_sort {
+                            "Explorer sort matching enabled"
+                        } else {
+                            "Explorer sort matching disabled"
+                        },
+                        Duration::from_secs(2),
+                    );
                     self.request_redraw();
                 }
                 UiAction::ToggleFullscreen => self.toggle_fullscreen(),
@@ -2335,6 +2618,7 @@ impl QuicklimeApp {
 
 impl Drop for QuicklimeApp {
     fn drop(&mut self) {
+        self.folder_watcher = None;
         self.sync_settings_from_runtime();
         self.flush_settings_if_dirty();
         if let Some(dir) = self.drag_temp_dir.take() {
@@ -2440,6 +2724,8 @@ impl ApplicationHandler<AppEvent> for QuicklimeApp {
             AppEvent::StartDragOut => self.run_drag_out(),
             AppEvent::ClipboardEncoded => self.handle_clipboard_encoded(),
             AppEvent::FileOpFinished => self.handle_file_op_finished(),
+            AppEvent::FolderWatchDirty(source_id) => self.schedule_folder_rescan(source_id),
+            AppEvent::FolderRescanned => self.handle_folder_rescanned(),
         }
     }
 
@@ -2555,6 +2841,11 @@ impl ApplicationHandler<AppEvent> for QuicklimeApp {
         {
             self.flush_settings_if_dirty();
         }
+        if let Some(rescan_at) = self.folder_rescan_at
+            && now >= rescan_at
+        {
+            self.start_folder_rescan_if_ready();
+        }
 
         let tick = self.advance_animation_if_due(now);
         if tick.frame_changed || tick.playback_changed {
@@ -2574,6 +2865,12 @@ impl ApplicationHandler<AppEvent> for QuicklimeApp {
                 None => dirty_at,
             });
         }
+        if let Some(rescan_at) = self.folder_rescan_at {
+            soonest_deadline = Some(match soonest_deadline {
+                Some(d) => d.min(rescan_at),
+                None => rescan_at,
+            });
+        }
 
         match soonest_deadline {
             Some(deadline) if now >= deadline => {
@@ -2590,6 +2887,18 @@ impl ApplicationHandler<AppEvent> for QuicklimeApp {
                 event_loop.set_control_flow(ControlFlow::Wait);
             }
         }
+    }
+}
+
+fn resolve_folder_dir(path: &Path) -> Option<PathBuf> {
+    let abs = absolutize_path(path);
+    let meta = std::fs::metadata(&abs).ok()?;
+    if meta.is_dir() {
+        Some(abs)
+    } else {
+        abs.parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(Path::to_path_buf)
     }
 }
 

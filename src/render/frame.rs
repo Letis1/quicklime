@@ -895,6 +895,11 @@ mod tests {
             file_size: Some(1_240_500),
             format_name: Some("PNG"),
             can_delete_entry: true,
+            can_resort: true,
+            sort_order: crate::source::FolderSortOrder {
+                key: crate::source::SortKey::DateModified,
+                direction: crate::source::SortDirection::Descending,
+            },
             undo_delete_name: Some("photo_01.png".to_owned()),
             toast: Some(ui::Toast {
                 message: "Moved photo_01.png to Recycle Bin — Ctrl+Z to undo".to_owned(),

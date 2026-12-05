@@ -8,6 +8,8 @@ use std::path::{Path, PathBuf};
 use image::codecs::png::PngEncoder;
 use image::{ColorType, ImageEncoder};
 
+use crate::source::FolderSortOrder;
+
 /// Handle to a file sent to the OS Recycle Bin, used to restore it accurately.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecycledItem {
@@ -152,6 +154,42 @@ pub fn delete_permanently(path: &Path) -> Result<(), String> {
     }
     std::fs::remove_file(path)
         .map_err(|err| format!("failed to permanently delete {}: {err}", path.display()))
+}
+
+/// Queries any open Windows Explorer window displaying `dir` for its active sort order.
+pub fn query_explorer_sort_order(dir: &Path) -> Option<FolderSortOrder> {
+    #[cfg(windows)]
+    {
+        windows::query_explorer_sort_order(dir)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = dir;
+        None
+    }
+}
+
+/// Watches a directory for file additions, deletions, renames, or edits until dropped.
+pub struct FolderWatcher {
+    #[cfg(windows)]
+    _inner: windows::WindowsFolderWatcher,
+}
+
+impl FolderWatcher {
+    /// Starts watching `dir` in the background and invokes `on_change` when contents change.
+    pub fn start(dir: &Path, on_change: impl Fn() + Send + Sync + 'static) -> Result<Self, String> {
+        #[cfg(windows)]
+        {
+            Ok(Self {
+                _inner: windows::WindowsFolderWatcher::start(dir, on_change)?,
+            })
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (dir, on_change);
+            Err("folder watching is only supported on Windows".to_string())
+        }
+    }
 }
 
 /// Sanitizes an arbitrary entry name or virtual path into a safe single Windows filename.
