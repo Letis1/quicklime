@@ -16,16 +16,18 @@ use winit::window::{Fullscreen, Window, WindowId};
 use crate::cache::{
     CacheKey, DEFAULT_CACHE_BUDGET_BYTES, DecodeError, ImageCache, SourceId, cache_key_for,
 };
+use crate::codec::jpeg_lossless::transform_jpeg_lossless;
 use crate::codec::stream::AnimationStreamPlayer;
 use crate::codec::{
     AnimatedFormat, DEFAULT_JPEG_QUALITY, DecodedFrame, DecodedImage, ImageMetadata, LoopCount,
     SaveFormat, encode_rgba_to_format, transform_animation, write_file_atomic,
 };
 use crate::ops::{
-    AnimEditSession, CensorMode, CropTransform, DeletedFileRecord, EditSession, FileUndoStack,
-    Orientation, ResizeFilter, bake_monochrome_rgba, blur_rgba_region, crop_rgba, dirs_match,
-    flip_horizontal, flip_vertical, next_index_after_delete, nudge_crop_rect, pixelate_rgba_region,
-    resize_rgba, rotate_90_ccw, rotate_90_cw, rotate_180, validate_rename_filename,
+    AnimEditSession, CensorMode, CropRect, CropTransform, DeletedFileRecord, EditSession,
+    FileUndoStack, Orientation, ResizeFilter, bake_monochrome_rgba, blur_rgba_region, crop_rgba,
+    dirs_match, flip_horizontal, flip_vertical, next_index_after_delete, nudge_crop_rect,
+    pixelate_rgba_region, resize_rgba, rotate_90_ccw, rotate_90_cw, rotate_180,
+    validate_rename_filename,
 };
 use crate::platform::{
     self, ClipboardContent, DragOutOutcome, FolderWatcher, RecycleOutcome, RestoreError,
@@ -142,6 +144,67 @@ impl DragOutFile {
             Self::Existing(path) | Self::Staged { file: path, .. } | Self::CachedAnim(path) => path,
         }
     }
+}
+
+#[derive(Debug, Clone)]
+struct JpegLosslessPlan {
+    source_bytes: Option<Arc<[u8]>>,
+    current: Option<(Orientation, Option<CropRect>)>,
+    undo: Vec<Option<(Orientation, Option<CropRect>)>>,
+    redo: Vec<Option<(Orientation, Option<CropRect>)>>,
+}
+
+impl JpegLosslessPlan {
+    fn new() -> Self {
+        Self {
+            source_bytes: None,
+            current: Some((Orientation::IDENTITY, None)),
+            undo: Vec::new(),
+            redo: Vec::new(),
+        }
+    }
+
+    fn push_orientation(&mut self, op: CropTransform) {
+        self.undo.push(self.current);
+        self.redo.clear();
+        self.current = self.current.map(|(ori, crop)| (ori.compose(op), crop));
+    }
+
+    fn push_crop(&mut self, rect: CropRect) {
+        self.undo.push(self.current);
+        self.redo.clear();
+        self.current = match self.current {
+            Some((ori, None)) if ori.is_identity() => Some((Orientation::IDENTITY, Some(rect))),
+            _ => None,
+        };
+    }
+
+    fn push_lossy(&mut self) {
+        self.undo.push(self.current);
+        self.redo.clear();
+        self.current = None;
+    }
+
+    fn undo(&mut self) {
+        if let Some(prev) = self.undo.pop() {
+            self.redo.push(self.current);
+            self.current = prev;
+        }
+    }
+
+    fn redo(&mut self) {
+        if let Some(next) = self.redo.pop() {
+            self.undo.push(self.current);
+            self.current = next;
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+enum PixelEditKind {
+    Orientation(CropTransform),
+    Crop(CropRect),
+    Lossy,
 }
 
 struct AnimStagedResult {
@@ -456,6 +519,7 @@ pub struct QuicklimeApp {
     active_image: Option<Arc<DecodedImage>>,
     active_displayed_frame: Option<Arc<DecodedFrame>>,
     edit_session: Option<EditSession>,
+    jpeg_lossless: Option<JpegLosslessPlan>,
     anim_edit: Option<(AnimatedFormat, AnimEditSession)>,
     anim_source_bytes: Option<Arc<[u8]>>,
     anim_encode_generation: u64,
@@ -578,6 +642,7 @@ impl QuicklimeApp {
             active_image: None,
             active_displayed_frame: None,
             edit_session: None,
+            jpeg_lossless: None,
             anim_edit: None,
             anim_source_bytes: None,
             anim_encode_generation: 0,
@@ -1286,6 +1351,7 @@ impl QuicklimeApp {
         self.active_image = None;
         self.active_displayed_frame = None;
         self.edit_session = None;
+        self.jpeg_lossless = None;
         self.monochrome = false;
         self.monochrome_saved = false;
         self.ui_state.monochrome = false;
@@ -1326,6 +1392,7 @@ impl QuicklimeApp {
         self.anim_stream = None;
         self.anim_waiting_frame = None;
         self.edit_session = None;
+        self.jpeg_lossless = (img.format_name == "JPEG").then(JpegLosslessPlan::new);
         self.monochrome = false;
         self.monochrome_saved = false;
         self.ui_state.monochrome = false;
@@ -1698,7 +1765,7 @@ impl QuicklimeApp {
             return;
         }
 
-        self.apply_pixel_transform(toast_label, Some(op), |f| {
+        self.apply_pixel_transform(toast_label, PixelEditKind::Orientation(op), |f| {
             Ok(match op {
                 CropTransform::RotateCw => rotate_90_cw(f),
                 CropTransform::RotateCcw => rotate_90_ccw(f),
@@ -1712,7 +1779,7 @@ impl QuicklimeApp {
     fn apply_pixel_transform(
         &mut self,
         toast_label: &str,
-        crop_op: Option<CropTransform>,
+        kind: PixelEditKind,
         transform: impl FnOnce(&DecodedFrame) -> Result<DecodedFrame, String>,
     ) {
         let Some(base_frame) = self.active_frame_for_edit() else {
@@ -1733,6 +1800,27 @@ impl QuicklimeApp {
                 self.ui_state.show_toast(err, Duration::from_secs(3));
                 self.request_redraw();
                 return;
+            }
+        };
+
+        let crop_op = match kind {
+            PixelEditKind::Orientation(op) => {
+                if let Some(plan) = &mut self.jpeg_lossless {
+                    plan.push_orientation(op);
+                }
+                Some(op)
+            }
+            PixelEditKind::Crop(rect) => {
+                if let Some(plan) = &mut self.jpeg_lossless {
+                    plan.push_crop(rect);
+                }
+                None
+            }
+            PixelEditKind::Lossy => {
+                if let Some(plan) = &mut self.jpeg_lossless {
+                    plan.push_lossy();
+                }
+                None
             }
         };
 
@@ -1827,7 +1915,7 @@ impl QuicklimeApp {
             CensorMode::Pixelate => format!("Pixelated {}×{}", rect.width, rect.height),
             CensorMode::Blur => format!("Blurred {}×{}", rect.width, rect.height),
         };
-        self.apply_pixel_transform(&label, None, |frame| match mode {
+        self.apply_pixel_transform(&label, PixelEditKind::Lossy, |frame| match mode {
             CensorMode::Pixelate => pixelate_rgba_region(frame, rect, strength),
             CensorMode::Blur => blur_rgba_region(frame, rect, strength),
         });
@@ -1847,7 +1935,7 @@ impl QuicklimeApp {
         let dims = (rect.width, rect.height);
         self.apply_pixel_transform(
             &format!("Cropped to {}×{}", dims.0, dims.1),
-            None,
+            PixelEditKind::Crop(rect),
             |frame| crop_rgba(frame, rect),
         );
     }
@@ -1901,7 +1989,7 @@ impl QuicklimeApp {
             bake_monochrome_rgba(&mut cropped.rgba);
         }
         let (default_stem, default_dir, default_ext) = self.default_save_location("_crop");
-        if let Some((saved_path, _fmt, _bytes)) = self.prompt_save_as_rgba(
+        if let Some((saved_path, _fmt, _bytes, lossless)) = self.prompt_save_as_rgba(
             "Save Cropped Region",
             &default_stem,
             default_dir.as_deref(),
@@ -1909,13 +1997,17 @@ impl QuicklimeApp {
             cropped.width,
             cropped.height,
             &cropped.rgba,
+            Some(rect),
         ) {
             let name = saved_path
                 .file_name()
                 .and_then(|n| n.to_str())
                 .unwrap_or("crop");
-            self.ui_state
-                .show_toast(format!("Saved crop to {name}"), Duration::from_secs(2));
+            let suffix = if lossless { " (lossless)" } else { "" };
+            self.ui_state.show_toast(
+                format!("Saved crop to {name}{suffix}"),
+                Duration::from_secs(2),
+            );
             self.request_redraw();
         }
     }
@@ -1935,9 +2027,51 @@ impl QuicklimeApp {
 
     fn apply_resize(&mut self, width: u32, height: u32, filter: ResizeFilter) {
         self.ui_state.resize_modal = None;
-        self.apply_pixel_transform(&format!("Resized to {width}×{height}"), None, |frame| {
-            resize_rgba(frame, width, height, filter)
-        });
+        self.apply_pixel_transform(
+            &format!("Resized to {width}×{height}"),
+            PixelEditKind::Lossy,
+            |frame| resize_rgba(frame, width, height, filter),
+        );
+    }
+
+    fn ensure_jpeg_source_bytes(&mut self) -> Option<Arc<[u8]>> {
+        if let Some(plan) = &self.jpeg_lossless
+            && let Some(bytes) = &plan.source_bytes
+        {
+            return Some(Arc::clone(bytes));
+        }
+        let raw = self
+            .source
+            .as_ref()
+            .and_then(|src| src.read_bytes(self.active_index).ok())
+            .or_else(|| {
+                self.ui_state
+                    .active_path
+                    .as_deref()
+                    .and_then(|p| std::fs::read(p).ok())
+            })?;
+        let arc: Arc<[u8]> = Arc::from(raw);
+        if let Some(plan) = &mut self.jpeg_lossless {
+            plan.source_bytes = Some(Arc::clone(&arc));
+        }
+        Some(arc)
+    }
+
+    fn try_encode_lossless_jpeg(&mut self, override_crop: Option<CropRect>) -> Option<Vec<u8>> {
+        if self.monochrome {
+            return None;
+        }
+        let (ori, plan_crop) = self.jpeg_lossless.as_ref()?.current?;
+        let (eff_ori, eff_crop) = if let Some(rect) = override_crop {
+            if !ori.is_identity() || plan_crop.is_some() {
+                return None;
+            }
+            (Orientation::IDENTITY, Some(rect))
+        } else {
+            (ori, plan_crop)
+        };
+        let source = self.ensure_jpeg_source_bytes()?;
+        transform_jpeg_lossless(&source, eff_ori, eff_crop).ok()
     }
 
     fn ensure_anim_source_bytes(&mut self) -> Result<Arc<[u8]>, String> {
@@ -2245,6 +2379,9 @@ impl QuicklimeApp {
 
     fn undo_edit(&mut self) {
         if let Some((next, crop_op)) = self.edit_session.as_mut().and_then(EditSession::undo) {
+            if let Some(plan) = &mut self.jpeg_lossless {
+                plan.undo();
+            }
             let prev_dims = self.ui_state.image_dimensions.unwrap_or((1, 1));
             self.activate_edited_frame(next, prev_dims, crop_op);
             self.ui_state
@@ -2265,6 +2402,9 @@ impl QuicklimeApp {
 
     fn redo_edit(&mut self) {
         if let Some((next, crop_op)) = self.edit_session.as_mut().and_then(EditSession::redo) {
+            if let Some(plan) = &mut self.jpeg_lossless {
+                plan.redo();
+            }
             let prev_dims = self.ui_state.image_dimensions.unwrap_or((1, 1));
             self.activate_edited_frame(next, prev_dims, crop_op);
             self.ui_state
@@ -2347,7 +2487,13 @@ impl QuicklimeApp {
             && let Some(target_path) = self.ui_state.active_path.clone()
             && let Some(format) = SaveFormat::from_path(&target_path)
         {
-            let encoded =
+            let mut used_lossless = false;
+            let encoded = if format == SaveFormat::Jpeg
+                && let Some(lossless) = self.try_encode_lossless_jpeg(None)
+            {
+                used_lossless = true;
+                lossless
+            } else {
                 match encode_rgba_to_format(img_w, img_h, &rgba, format, self.jpeg_quality) {
                     Ok(bytes) => bytes,
                     Err(err) => {
@@ -2356,7 +2502,8 @@ impl QuicklimeApp {
                         self.request_redraw();
                         return false;
                     }
-                };
+                }
+            };
             let byte_len = encoded.len() as u64;
             if let Err(err) = write_file_atomic(&target_path, &encoded) {
                 self.ui_state
@@ -2372,14 +2519,15 @@ impl QuicklimeApp {
             self.sync_edit_ui_state();
             self.update_window_title();
             let name = self.ui_state.display_name.as_deref().unwrap_or("image");
+            let suffix = if used_lossless { " (lossless)" } else { "" };
             self.ui_state
-                .show_toast(format!("Saved {name}"), Duration::from_secs(2));
+                .show_toast(format!("Saved {name}{suffix}"), Duration::from_secs(2));
             self.request_redraw();
             return true;
         }
 
         let (default_stem, default_dir, default_ext) = self.default_save_location("");
-        let Some((saved_path, _format, byte_len)) = self.prompt_save_as_rgba(
+        let Some((saved_path, _format, byte_len, used_lossless)) = self.prompt_save_as_rgba(
             "Save Image As",
             &default_stem,
             default_dir.as_deref(),
@@ -2387,6 +2535,7 @@ impl QuicklimeApp {
             img_w,
             img_h,
             &rgba,
+            None,
         ) else {
             return false;
         };
@@ -2402,8 +2551,9 @@ impl QuicklimeApp {
             .file_name()
             .and_then(|n| n.to_str())
             .unwrap_or("image");
+        let suffix = if used_lossless { " (lossless)" } else { "" };
         self.ui_state
-            .show_toast(format!("Saved {name}"), Duration::from_secs(2));
+            .show_toast(format!("Saved {name}{suffix}"), Duration::from_secs(2));
         self.request_redraw();
         true
     }
@@ -2560,7 +2710,8 @@ impl QuicklimeApp {
         width: u32,
         height: u32,
         rgba: &[u8],
-    ) -> Option<(PathBuf, SaveFormat, usize)> {
+        lossless_crop_override: Option<CropRect>,
+    ) -> Option<(PathBuf, SaveFormat, usize, bool)> {
         let mut dialog = rfd::FileDialog::new()
             .set_title(title)
             .set_file_name(format!("{default_stem}.{default_ext}"))
@@ -2595,13 +2746,21 @@ impl QuicklimeApp {
             return None;
         };
 
-        let encoded = match encode_rgba_to_format(width, height, rgba, format, self.jpeg_quality) {
-            Ok(bytes) => bytes,
-            Err(err) => {
-                self.ui_state
-                    .show_toast(format!("Save failed: {err}"), Duration::from_secs(4));
-                self.request_redraw();
-                return None;
+        let mut used_lossless = false;
+        let encoded = if format == SaveFormat::Jpeg
+            && let Some(lossless) = self.try_encode_lossless_jpeg(lossless_crop_override)
+        {
+            used_lossless = true;
+            lossless
+        } else {
+            match encode_rgba_to_format(width, height, rgba, format, self.jpeg_quality) {
+                Ok(bytes) => bytes,
+                Err(err) => {
+                    self.ui_state
+                        .show_toast(format!("Save failed: {err}"), Duration::from_secs(4));
+                    self.request_redraw();
+                    return None;
+                }
             }
         };
         let byte_len = encoded.len();
@@ -2611,7 +2770,7 @@ impl QuicklimeApp {
             self.request_redraw();
             return None;
         }
-        Some((target_path, format, byte_len))
+        Some((target_path, format, byte_len, used_lossless))
     }
 
     fn guard_unsaved(&mut self, action: PendingUnsavedAction) -> bool {
@@ -4833,11 +4992,13 @@ impl QuicklimeApp {
                 UiAction::UnsavedDiscard => {
                     self.ui_state.unsaved_modal = None;
                     self.edit_session = None;
+                    self.jpeg_lossless = None;
                     self.monochrome = false;
                     self.monochrome_saved = false;
                     self.ui_state.monochrome = false;
                     self.clear_anim_edit_state();
                     self.ui_state.crop = None;
+                    self.ui_state.censor = None;
                     self.sync_edit_ui_state();
                     self.update_window_title();
                     if let Some(action) = self.pending_unsaved_action.take() {

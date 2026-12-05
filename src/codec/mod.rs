@@ -1,5 +1,6 @@
 pub mod anim_encode;
 pub mod encode;
+pub mod jpeg_lossless;
 pub mod metadata;
 pub mod stream;
 #[cfg(windows)]
