@@ -16,7 +16,7 @@ use crate::cache::{
     CacheKey, DEFAULT_CACHE_BUDGET_BYTES, DecodeError, ImageCache, SourceId, cache_key_for,
 };
 use crate::codec::stream::AnimationStreamPlayer;
-use crate::codec::{DecodedFrame, DecodedImage, LoopCount};
+use crate::codec::{DecodedFrame, DecodedImage, ImageMetadata, LoopCount};
 use crate::ops::{
     DeletedFileRecord, FileUndoStack, dirs_match, next_index_after_delete, validate_rename_filename,
 };
@@ -566,6 +566,7 @@ impl QuicklimeApp {
         self.ui_state.active_path = Some(abs_path.clone());
         self.ui_state.display_name = file_name;
         self.ui_state.file_size = Some(byte_size);
+        self.ui_state.fs_metadata = platform::query_filesystem_metadata(&abs_path);
 
         let generation = self.open_generation;
         let ext = abs_path
@@ -975,6 +976,7 @@ impl QuicklimeApp {
             self.active_entry_id = None;
             self.clear_active_media();
             self.ui_state.active_path = empty_folder_path;
+            self.ui_state.fs_metadata = None;
             self.ui_state.display_name = None;
             self.ui_state.entry_index = 0;
             self.ui_state.entry_count = 0;
@@ -1038,6 +1040,7 @@ impl QuicklimeApp {
         self.clear_active_media();
         self.ui_state.password_prompt = None;
         self.ui_state.active_path = Some(path);
+        self.ui_state.fs_metadata = None;
         self.ui_state.source_label = None;
         self.ui_state.active_full_label = None;
         self.ui_state.display_name = None;
@@ -1120,6 +1123,7 @@ impl QuicklimeApp {
             self.ui_state.entry_count = source.len();
             self.ui_state.expand_ancestors_of(index);
             self.ui_state.loading = false;
+            self.refresh_fs_metadata();
             self.cache
                 .request_and_prefetch(&source, self.source_id, index);
             self.update_window_title();
@@ -1138,6 +1142,7 @@ impl QuicklimeApp {
             self.ui_state.file_size = meta.byte_size;
         } else {
             self.ui_state.active_path = None;
+            self.ui_state.fs_metadata = None;
             self.ui_state.active_full_label = None;
             self.ui_state.display_name = None;
             self.ui_state.file_size = None;
@@ -1177,7 +1182,18 @@ impl QuicklimeApp {
         self.anim_stream = None;
         self.anim_waiting_frame = None;
         self.anim = AnimPlayback::default();
+        self.ui_state.image_metadata = ImageMetadata::default();
+        self.ui_state.expanded_metadata_keys.clear();
         self.sync_anim_seeking_ui();
+    }
+
+    fn refresh_fs_metadata(&mut self) {
+        self.ui_state.fs_metadata = self
+            .ui_state
+            .active_path
+            .as_deref()
+            .filter(|_| self.ui_state.archive_format.is_none())
+            .and_then(platform::query_filesystem_metadata);
     }
 
     fn sync_anim_seeking_ui(&mut self) {
@@ -1247,6 +1263,9 @@ impl QuicklimeApp {
         self.ui_state.anim_frame_index = 0;
         self.ui_state.anim_playing = self.anim.playing;
         self.ui_state.anim_is_multi_page = img.is_multi_page;
+        self.ui_state.image_metadata = img.metadata.clone();
+        self.ui_state.expanded_metadata_keys.clear();
+        self.refresh_fs_metadata();
 
         if let Some((tw, th)) = downscaled_notice {
             self.ui_state.show_toast(
@@ -1961,6 +1980,7 @@ impl QuicklimeApp {
                     loop_count: LoopCount::Infinite,
                     is_multi_page: false,
                     truncated_frames: false,
+                    metadata: ImageMetadata::default(),
                     stream: None,
                 });
                 let source: Arc<dyn ImageSource> = Arc::new(MemorySource::from_rgba_buffer(
@@ -3052,6 +3072,7 @@ impl QuicklimeApp {
         self.active_entry_id = None;
         self.clear_active_media();
         self.ui_state.active_path = None;
+        self.ui_state.fs_metadata = None;
         self.ui_state.active_full_label = None;
         self.ui_state.display_name = None;
         self.ui_state.entry_index = 0;

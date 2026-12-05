@@ -1,3 +1,4 @@
+pub mod metadata;
 pub mod stream;
 #[cfg(windows)]
 mod wic;
@@ -10,6 +11,9 @@ use image::metadata::LoopCount as ImageLoopCount;
 use image::{AnimationDecoder, DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits};
 use jxl_oxide::image::ExtraChannelType;
 
+pub use metadata::ImageMetadata;
+#[cfg(test)]
+pub use metadata::MetadataEntry;
 use stream::{
     StreamFormat, StreamingAnimationSpec, count_apng_frames, count_gif_frames, count_tiff_pages,
     count_webp_frames,
@@ -53,6 +57,7 @@ pub struct DecodedImage {
     pub is_multi_page: bool,
     pub truncated_frames: bool,
     pub stream: Option<StreamingAnimationSpec>,
+    pub metadata: ImageMetadata,
 }
 
 impl DecodedImage {
@@ -128,6 +133,16 @@ fn decode_bytes_with_budgets(
     let ext_lower = ext_hint.map(str::to_ascii_lowercase);
     let ext = ext_lower.as_deref();
 
+    let mut decoded = decode_bytes_with_budgets_inner(bytes, ext, budgets)?;
+    decoded.metadata = metadata::extract_image_metadata(bytes, ext);
+    Ok(decoded)
+}
+
+fn decode_bytes_with_budgets_inner(
+    bytes: &[u8],
+    ext: Option<&str>,
+    budgets: DecodeBudgets,
+) -> Result<DecodedImage, String> {
     if is_jxl_magic(bytes) {
         return decode_jxl(bytes, budgets);
     }
@@ -351,6 +366,7 @@ fn decode_jxl(bytes: &[u8], budgets: DecodeBudgets) -> Result<DecodedImage, Stri
             loop_count,
             is_multi_page: false,
             truncated_frames: false,
+            metadata: ImageMetadata::default(),
             stream: Some(StreamingAnimationSpec {
                 bytes: Arc::from(bytes),
                 format: StreamFormat::Jxl,
@@ -373,6 +389,7 @@ fn decode_jxl(bytes: &[u8], budgets: DecodeBudgets) -> Result<DecodedImage, Stri
                 loop_count,
                 is_multi_page: false,
                 truncated_frames: false,
+                metadata: ImageMetadata::default(),
                 stream: Some(StreamingAnimationSpec {
                     bytes: Arc::from(bytes),
                     format: StreamFormat::Jxl,
@@ -392,6 +409,7 @@ fn decode_jxl(bytes: &[u8], budgets: DecodeBudgets) -> Result<DecodedImage, Stri
                 loop_count,
                 is_multi_page: false,
                 truncated_frames: false,
+                metadata: ImageMetadata::default(),
                 stream: Some(StreamingAnimationSpec {
                     bytes: Arc::from(bytes),
                     format: StreamFormat::Jxl,
@@ -411,6 +429,7 @@ fn decode_jxl(bytes: &[u8], budgets: DecodeBudgets) -> Result<DecodedImage, Stri
         loop_count,
         is_multi_page: false,
         truncated_frames: false,
+        metadata: ImageMetadata::default(),
         stream: None,
     })
 }
@@ -612,6 +631,7 @@ fn decode_svg(bytes: &[u8], max_bytes: usize) -> Result<DecodedImage, String> {
         loop_count: LoopCount::Infinite,
         is_multi_page: false,
         truncated_frames: false,
+        metadata: ImageMetadata::default(),
         stream: None,
     })
 }
@@ -678,6 +698,7 @@ fn decode_webp(bytes: &[u8], budgets: DecodeBudgets) -> Result<DecodedImage, Str
                 loop_count: LoopCount::Infinite,
                 is_multi_page: false,
                 truncated_frames: false,
+                metadata: ImageMetadata::default(),
                 stream: None,
             },
             bytes,
@@ -735,6 +756,7 @@ fn decode_png_or_apng(bytes: &[u8], budgets: DecodeBudgets) -> Result<DecodedIma
                 loop_count: LoopCount::Infinite,
                 is_multi_page: false,
                 truncated_frames: false,
+                metadata: ImageMetadata::default(),
                 stream: None,
             },
             bytes,
@@ -814,6 +836,7 @@ fn decode_pcx(bytes: &[u8], max_bytes: usize) -> Result<DecodedImage, String> {
         loop_count: LoopCount::Infinite,
         is_multi_page: false,
         truncated_frames: false,
+        metadata: ImageMetadata::default(),
         stream: None,
     })
 }
@@ -924,6 +947,7 @@ fn decode_tiff(bytes: &[u8], budgets: DecodeBudgets) -> Result<DecodedImage, Str
             loop_count: LoopCount::Finite(1),
             is_multi_page: true,
             truncated_frames: false,
+            metadata: ImageMetadata::default(),
             stream: Some(StreamingAnimationSpec {
                 bytes: Arc::from(bytes),
                 format: StreamFormat::Tiff,
@@ -953,6 +977,7 @@ fn decode_tiff(bytes: &[u8], budgets: DecodeBudgets) -> Result<DecodedImage, Str
                 loop_count: LoopCount::Finite(1),
                 is_multi_page: true,
                 truncated_frames: false,
+                metadata: ImageMetadata::default(),
                 stream: Some(StreamingAnimationSpec {
                     bytes: Arc::from(bytes),
                     format: StreamFormat::Tiff,
@@ -975,6 +1000,7 @@ fn decode_tiff(bytes: &[u8], budgets: DecodeBudgets) -> Result<DecodedImage, Str
         loop_count: LoopCount::Finite(1),
         is_multi_page,
         truncated_frames: false,
+        metadata: ImageMetadata::default(),
         stream: None,
     };
     Ok(apply_exif_if_static(img, bytes))
@@ -1039,6 +1065,7 @@ fn decode_via_image_crate(
             loop_count: LoopCount::Infinite,
             is_multi_page: false,
             truncated_frames: false,
+            metadata: ImageMetadata::default(),
             stream: None,
         },
         bytes,
@@ -1152,6 +1179,7 @@ fn collect_animation_or_promote<'a>(
             loop_count,
             is_multi_page: false,
             truncated_frames: false,
+            metadata: ImageMetadata::default(),
             stream: Some(StreamingAnimationSpec {
                 bytes: Arc::from(bytes),
                 format,
@@ -1196,6 +1224,7 @@ fn collect_animation_or_promote<'a>(
                 loop_count,
                 is_multi_page: false,
                 truncated_frames: false,
+                metadata: ImageMetadata::default(),
                 stream: Some(StreamingAnimationSpec {
                     bytes: Arc::from(bytes),
                     format,
@@ -1229,6 +1258,7 @@ fn collect_animation_or_promote<'a>(
         loop_count,
         is_multi_page: false,
         truncated_frames: truncated,
+        metadata: ImageMetadata::default(),
         stream: None,
     })
 }

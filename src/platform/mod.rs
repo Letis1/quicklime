@@ -10,6 +10,17 @@ use image::{ColorType, ImageEncoder};
 
 use crate::source::FolderSortOrder;
 
+/// Filesystem attributes and local timestamps displayed in the File Info panel.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FileSystemMeta {
+    pub created: Option<String>,
+    pub modified: Option<String>,
+    pub accessed: Option<String>,
+    pub exact_bytes: u64,
+    pub attributes: Vec<&'static str>,
+    pub symlink_target: Option<String>,
+}
+
 /// Handle to a file sent to the OS Recycle Bin, used to restore it accurately.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecycledItem {
@@ -224,6 +235,38 @@ pub fn reveal_in_explorer(path: &Path) -> Result<(), String> {
     {
         let _ = path;
         Err("Reveal in Explorer is only supported on Windows".to_owned())
+    }
+}
+
+/// Queries native filesystem timestamps, exact byte size, attribute flags, and symlink target.
+pub fn query_filesystem_metadata(path: &Path) -> Option<FileSystemMeta> {
+    #[cfg(windows)]
+    {
+        windows::query_filesystem_metadata(path)
+    }
+    #[cfg(not(windows))]
+    {
+        let meta = std::fs::metadata(path).ok()?;
+        let symlink_target = std::fs::symlink_metadata(path)
+            .ok()
+            .filter(|m| m.file_type().is_symlink())
+            .and_then(|_| std::fs::read_link(path).ok())
+            .map(|p| p.display().to_string());
+        let mut attributes = Vec::new();
+        if meta.permissions().readonly() {
+            attributes.push("Read-Only");
+        }
+        if attributes.is_empty() {
+            attributes.push("Normal");
+        }
+        Some(FileSystemMeta {
+            created: None,
+            modified: None,
+            accessed: None,
+            exact_bytes: meta.len(),
+            attributes,
+            symlink_target,
+        })
     }
 }
 

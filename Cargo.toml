@@ -28,6 +28,7 @@ image = { version = "0.25", default-features = false, features = [
 jxl-oxide = "0.12"
 kamadak-exif = "0.6"
 pcx = "0.2"
+png = "0.18"
 pollster = "1"
 resvg = "0.50"
 rfd = "0.17"
@@ -55,15 +56,13 @@ windows = { version = "0.62", features = [
     "Win32_System_Registry",
     "Win32_System_SystemServices",
     "Win32_System_Threading",
+    "Win32_System_Time",
     "Win32_System_Variant",
     "Win32_UI_Shell",
     "Win32_UI_Shell_Common",
     "Win32_UI_Shell_PropertiesSystem",
     "Win32_UI_WindowsAndMessaging",
 ] }
-
-[dev-dependencies]
-png = "0.18"
 
 [target.'cfg(windows)'.build-dependencies]
 embed-resource = "3"

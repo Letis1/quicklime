@@ -1125,4 +1125,88 @@ mod tests {
         );
         maybe_dump_png("phase3e_anim_seeking", width, height, &rgba_seek);
     }
+
+    #[test]
+    fn headless_render_info_panel_with_metadata() {
+        use crate::codec::{ImageMetadata, MetadataEntry};
+        use crate::platform::FileSystemMeta;
+
+        let width = 1280u32;
+        let height = 800u32;
+        let img_w = 320u32;
+        let img_h = 240u32;
+        let rgba_img = [58, 128, 185, 255].repeat((img_w * img_h) as usize);
+
+        let mut info_state = UiState {
+            source_label: Some(r"C:\Photos\Japan".to_owned()),
+            active_path: Some(PathBuf::from(r"C:\Photos\Japan\IMG_0421.jpg")),
+            display_name: Some("IMG_0421.jpg".to_owned()),
+            entry_index: 3,
+            entry_count: 24,
+            image_dimensions: Some((4032, 3024)),
+            file_size: Some(3_842_120),
+            format_name: Some("JPEG"),
+            info_panel_open: true,
+            info_panel_width: 310.0,
+            image_metadata: ImageMetadata {
+                color_info: Some("8-bit YCbCr".to_owned()),
+                icc_profile: Some("Display P3".to_owned()),
+                exif: vec![
+                    MetadataEntry {
+                        key: "Camera Make".to_owned(),
+                        value: "Fujifilm".to_owned(),
+                    },
+                    MetadataEntry {
+                        key: "Camera Model".to_owned(),
+                        value: "X-T5".to_owned(),
+                    },
+                    MetadataEntry {
+                        key: "Exposure".to_owned(),
+                        value: "1/250 s".to_owned(),
+                    },
+                    MetadataEntry {
+                        key: "Aperture".to_owned(),
+                        value: "f/2.8".to_owned(),
+                    },
+                    MetadataEntry {
+                        key: "ISO".to_owned(),
+                        value: "160".to_owned(),
+                    },
+                    MetadataEntry {
+                        key: "GPS Location".to_owned(),
+                        value: "35.689500, 139.691700".to_owned(),
+                    },
+                ],
+                text_and_xmp: vec![
+                    MetadataEntry {
+                        key: "XMP CreatorTool".to_owned(),
+                        value: "Capture One 23".to_owned(),
+                    },
+                    MetadataEntry {
+                        key: "parameters".to_owned(),
+                        value: "masterpiece, scenic mountain sunrise over calm lake, soft mist"
+                            .to_owned(),
+                    },
+                ],
+            },
+            fs_metadata: Some(FileSystemMeta {
+                created: Some("2026-12-01 14:22:08".to_owned()),
+                modified: Some("2026-12-01 18:05:41".to_owned()),
+                accessed: Some("2026-12-05 21:15:00".to_owned()),
+                exact_bytes: 3_842_120,
+                attributes: vec!["Read-Only", "Archive"],
+                symlink_target: None,
+            }),
+            ..Default::default()
+        };
+
+        let (rgba_info, _) = render_offscreen_frame(
+            width,
+            height,
+            &mut info_state,
+            Some((img_w, img_h, &rgba_img)),
+            ViewportTransform::default(),
+        );
+        maybe_dump_png("phase3e_info_metadata", width, height, &rgba_info);
+    }
 }

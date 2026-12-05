@@ -513,6 +513,7 @@ mod tests {
     use std::time::Duration;
 
     use super::{CacheKey, ImageCache, SourceId};
+    use crate::codec::ImageMetadata;
     use crate::codec::{DecodedFrame, DecodedImage, LoopCount};
     use crate::source::{EntryId, EntryMeta, EntryRevision, ImageSource, SourceError};
 
@@ -528,6 +529,7 @@ mod tests {
             loop_count: LoopCount::Infinite,
             is_multi_page: false,
             truncated_frames: false,
+            metadata: ImageMetadata::default(),
             stream: None,
         })
     }

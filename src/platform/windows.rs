@@ -1,14 +1,15 @@
 use std::ffi::{OsString, c_void};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
+use std::os::windows::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use windows::Win32::Foundation::{
     CloseHandle, DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, DRAGDROP_S_USEDEFAULTCURSORS, E_ABORT,
-    ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, GlobalFree, HANDLE, HGLOBAL, HWND,
-    INVALID_HANDLE_VALUE, RPC_E_CHANGED_MODE, S_FALSE, S_OK, WAIT_OBJECT_0,
+    ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, FILETIME, GlobalFree, HANDLE, HGLOBAL, HWND,
+    INVALID_HANDLE_VALUE, RPC_E_CHANGED_MODE, S_FALSE, S_OK, SYSTEMTIME, WAIT_OBJECT_0,
 };
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OVERLAPPED, FILE_LIST_DIRECTORY,
@@ -41,6 +42,7 @@ use windows::Win32::System::SystemServices::{MK_LBUTTON, MK_RBUTTON, MODIFIERKEY
 use windows::Win32::System::Threading::{
     CreateEventW, INFINITE, ResetEvent, SetEvent, WaitForMultipleObjects,
 };
+use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
 use windows::Win32::System::Variant::VARIANT;
 use windows::Win32::UI::Shell::Common::ITEMIDLIST;
 use windows::Win32::UI::Shell::{
@@ -1404,6 +1406,76 @@ fn current_exe_clean() -> Result<PathBuf, String> {
     Ok(strip_verbatim_prefix(&exe))
 }
 
+pub fn query_filesystem_metadata(path: &Path) -> Option<super::FileSystemMeta> {
+    let meta = std::fs::metadata(path).ok()?;
+    let link_meta = std::fs::symlink_metadata(path).ok();
+    let symlink_target = link_meta
+        .as_ref()
+        .filter(|m| m.file_type().is_symlink())
+        .and_then(|_| std::fs::read_link(path).ok())
+        .map(|target| strip_verbatim_prefix(&target).display().to_string());
+
+    let raw_attrs = link_meta
+        .as_ref()
+        .map(MetadataExt::file_attributes)
+        .unwrap_or_else(|| meta.file_attributes());
+    let mut attributes = Vec::new();
+    for (flag, label) in [
+        (0x0001u32, "Read-Only"),
+        (0x0002, "Hidden"),
+        (0x0004, "System"),
+        (0x0020, "Archive"),
+        (0x0800, "Compressed"),
+        (0x4000, "Encrypted"),
+        (0x0200, "Sparse"),
+        (0x0100, "Temporary"),
+        (0x1000, "Offline"),
+        (0x2000, "Not Indexed"),
+        (0x0400, "Reparse Point"),
+    ] {
+        if raw_attrs & flag != 0 {
+            attributes.push(label);
+        }
+    }
+    if attributes.is_empty() {
+        attributes.push("Normal");
+    }
+
+    Some(super::FileSystemMeta {
+        created: meta.created().ok().and_then(format_system_time_local),
+        modified: meta.modified().ok().and_then(format_system_time_local),
+        accessed: meta.accessed().ok().and_then(format_system_time_local),
+        exact_bytes: meta.len(),
+        attributes,
+        symlink_target,
+    })
+}
+
+fn format_system_time_local(time: SystemTime) -> Option<String> {
+    const WINDOWS_TO_UNIX_EPOCH_SECS: u64 = 11_644_473_600;
+    let since_unix = time.duration_since(UNIX_EPOCH).ok()?;
+    let total_secs = since_unix
+        .as_secs()
+        .checked_add(WINDOWS_TO_UNIX_EPOCH_SECS)?;
+    let ticks = total_secs
+        .checked_mul(10_000_000)?
+        .checked_add(u64::from(since_unix.subsec_nanos() / 100))?;
+    let ft = FILETIME {
+        dwLowDateTime: ticks as u32,
+        dwHighDateTime: (ticks >> 32) as u32,
+    };
+    let mut utc = SYSTEMTIME::default();
+    let mut local = SYSTEMTIME::default();
+    unsafe {
+        FileTimeToSystemTime(&ft, &mut utc).ok()?;
+        SystemTimeToTzSpecificLocalTime(None, &utc, &mut local).ok()?;
+    }
+    Some(format!(
+        "{:04}-{:02}-{:02} {:02}:{:02}:{:02}",
+        local.wYear, local.wMonth, local.wDay, local.wHour, local.wMinute, local.wSecond
+    ))
+}
+
 pub fn query_windows_integration_status() -> WindowsIntegrationStatus {
     let exe_clean = current_exe_clean().unwrap_or_default();
     let exe_path = exe_clean.display().to_string();
@@ -2076,6 +2148,38 @@ mod tests {
             );
         }
 
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn query_filesystem_metadata_reports_timestamps_size_and_attributes() {
+        let unique = format!(
+            "quicklime_fs_meta_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        let dir = std::env::temp_dir().join(unique);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let file = dir.join("sample.png");
+        std::fs::write(&file, b"0123456789").expect("write sample file");
+
+        let mut perms = std::fs::metadata(&file).expect("stat file").permissions();
+        perms.set_readonly(true);
+        std::fs::set_permissions(&file, perms).expect("set readonly");
+
+        let meta = super::query_filesystem_metadata(&file).expect("query metadata");
+        assert_eq!(meta.exact_bytes, 10);
+        assert!(meta.created.is_some());
+        assert!(meta.modified.is_some());
+        assert!(meta.attributes.contains(&"Read-Only"));
+
+        let mut rw = std::fs::metadata(&file).expect("stat file").permissions();
+        #[allow(clippy::permissions_set_readonly_false)]
+        rw.set_readonly(false);
+        let _ = std::fs::set_permissions(&file, rw);
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

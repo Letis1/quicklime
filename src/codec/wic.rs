@@ -11,7 +11,7 @@ use windows::Win32::System::Com::{
 };
 
 use super::stream::{StreamFormat, StreamingAnimationSpec};
-use super::{DecodeBudgets, DecodedFrame, DecodedImage, LoopCount};
+use super::{DecodeBudgets, DecodedFrame, DecodedImage, ImageMetadata, LoopCount};
 
 struct ComGuard {
     should_uninit: bool,
@@ -136,6 +136,7 @@ pub fn decode_with_wic(
                 loop_count: LoopCount::Infinite,
                 is_multi_page: true,
                 truncated_frames: false,
+                metadata: ImageMetadata::default(),
                 stream: Some(StreamingAnimationSpec {
                     bytes: Arc::from(bytes),
                     format: StreamFormat::Wic,
@@ -173,6 +174,7 @@ pub fn decode_with_wic(
                     loop_count: LoopCount::Infinite,
                     is_multi_page: true,
                     truncated_frames: false,
+                    metadata: ImageMetadata::default(),
                     stream: Some(StreamingAnimationSpec {
                         bytes: Arc::from(bytes),
                         format: StreamFormat::Wic,
@@ -194,6 +196,7 @@ pub fn decode_with_wic(
             loop_count: LoopCount::Infinite,
             is_multi_page,
             truncated_frames,
+            metadata: ImageMetadata::default(),
             stream: None,
         })
     }
