@@ -60,6 +60,8 @@ struct DecodeJob {
 struct QueueState {
     jobs: VecDeque<DecodeJob>,
     active_key: Option<CacheKey>,
+    active_prefetch_workers: usize,
+    worker_count: usize,
     shutdown: bool,
 }
 
@@ -100,6 +102,8 @@ impl ImageCache {
             queue: Mutex::new(QueueState {
                 jobs: VecDeque::new(),
                 active_key: None,
+                active_prefetch_workers: 0,
+                worker_count: worker_count.max(1),
                 shutdown: false,
             }),
             cv: Condvar::new(),
@@ -314,27 +318,59 @@ impl Drop for ImageCache {
     }
 }
 
+struct PrefetchSlotGuard {
+    shared: Option<Arc<SharedState>>,
+}
+
+impl Drop for PrefetchSlotGuard {
+    fn drop(&mut self) {
+        if let Some(shared) = self.shared.take()
+            && let Ok(mut queue) = shared.queue.lock()
+        {
+            queue.active_prefetch_workers = queue.active_prefetch_workers.saturating_sub(1);
+            shared.cv.notify_all();
+        }
+    }
+}
+
+fn take_next_job(queue: &mut QueueState) -> Option<(DecodeJob, bool)> {
+    if let Some(fg_idx) = queue.jobs.iter().position(|j| !j.is_prefetch) {
+        return queue.jobs.remove(fg_idx).map(|job| (job, false));
+    }
+    let can_run_prefetch =
+        queue.worker_count <= 1 || queue.active_prefetch_workers < queue.worker_count - 1;
+    if can_run_prefetch && let Some(job) = queue.jobs.pop_front() {
+        queue.active_prefetch_workers += 1;
+        return Some((job, true));
+    }
+    None
+}
+
 fn worker_loop(shared: Arc<SharedState>, notify: Arc<dyn Fn() + Send + Sync>) {
     loop {
-        let (job, skip_as_stale) = {
+        let (job, skip_as_stale, _prefetch_guard) = {
             let mut queue = shared.queue.lock().expect("decode queue lock poisoned");
-            while queue.jobs.is_empty() && !queue.shutdown {
+            let picked = loop {
+                if queue.shutdown {
+                    return;
+                }
+                if let Some(pair) = take_next_job(&mut queue) {
+                    break pair;
+                }
                 queue = shared
                     .cv
                     .wait(queue)
                     .expect("decode queue condvar wait poisoned");
-            }
-            if queue.shutdown {
-                return;
-            }
-            let Some(job) = queue.jobs.pop_front() else {
-                continue;
+            };
+            let (job, held_prefetch_slot) = picked;
+            let guard = PrefetchSlotGuard {
+                shared: held_prefetch_slot.then(|| Arc::clone(&shared)),
             };
             let active_gen = shared.current_generation.load(Ordering::Acquire);
             let stale = job.is_prefetch
                 && job.generation != active_gen
                 && queue.active_key != Some(job.key);
-            (job, stale)
+            (job, stale, guard)
         };
 
         if skip_as_stale {
@@ -350,13 +386,28 @@ fn worker_loop(shared: Arc<SharedState>, notify: Arc<dyn Fn() + Send + Sync>) {
         }
 
         let decoded = decode_from_source(&*job.source, job.key.index).map(Arc::new);
+        let post_stale = if job.is_prefetch {
+            let queue = shared.queue.lock().expect("decode queue lock poisoned");
+            let active_gen = shared.current_generation.load(Ordering::Acquire);
+            job.generation != active_gen && queue.active_key != Some(job.key)
+        } else {
+            false
+        };
         {
             let mut results = shared.results.lock().expect("decode results lock poisoned");
-            results.push(DecodeResult {
-                key: job.key,
-                cancelled: false,
-                result: decoded,
-            });
+            if post_stale {
+                results.push(DecodeResult {
+                    key: job.key,
+                    cancelled: true,
+                    result: Err(DecodeError::Codec(String::new())),
+                });
+            } else {
+                results.push(DecodeResult {
+                    key: job.key,
+                    cancelled: false,
+                    result: decoded,
+                });
+            }
         }
         notify();
     }
@@ -399,6 +450,7 @@ mod tests {
             }],
             format_name: "PNG",
             loop_count: LoopCount::Infinite,
+            is_multi_page: false,
             truncated_frames: false,
         })
     }

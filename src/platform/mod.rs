@@ -26,22 +26,34 @@ pub enum DragOutOutcome {
     Cancelled,
 }
 
+/// Publishes pre-encoded PNG and 24-bit DIB payloads to the OS clipboard cleanly.
+pub fn publish_encoded_to_clipboard(
+    owner_hwnd: Option<isize>,
+    png_bytes: &[u8],
+    dib_bytes: &[u8],
+) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        windows::publish_encoded_to_clipboard(owner_hwnd, png_bytes, dib_bytes)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (owner_hwnd, png_bytes, dib_bytes);
+        Err("clipboard copy is only supported on Windows".to_string())
+    }
+}
+
 /// Copies an RGBA8 image to the OS clipboard as both lossless PNG and 24-bit DIB.
+#[allow(dead_code)]
 pub fn copy_rgba_to_clipboard(
     owner_hwnd: Option<isize>,
     width: u32,
     height: u32,
     rgba: &[u8],
 ) -> Result<(), String> {
-    #[cfg(windows)]
-    {
-        windows::copy_rgba_to_clipboard(owner_hwnd, width, height, rgba)
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = (owner_hwnd, width, height, rgba);
-        Err("clipboard copy is only supported on Windows".to_string())
-    }
+    let png_bytes = encode_rgba_to_png(width, height, rgba)?;
+    let dib_bytes = rgba_to_dib24(width, height, rgba)?;
+    publish_encoded_to_clipboard(owner_hwnd, &png_bytes, &dib_bytes)
 }
 
 /// Reads an image or file list from the OS clipboard if any supported format is present.

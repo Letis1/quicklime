@@ -402,6 +402,7 @@ impl ViewportRenderer {
         let max_dim = device.limits().max_texture_dimension_2d;
         let (tex_w, tex_h, pixels) = prepare_texture_pixels(width, height, rgba, max_dim)?;
 
+        let mip_level_count = tex_w.max(tex_h).ilog2() + 1;
         let size = wgpu::Extent3d {
             width: tex_w,
             height: tex_h,
@@ -410,7 +411,7 @@ impl ViewportRenderer {
         let texture = device.create_texture(&wgpu::TextureDescriptor {
             label: Some("viewport_image_texture"),
             size,
-            mip_level_count: 1,
+            mip_level_count,
             sample_count: 1,
             dimension: wgpu::TextureDimension::D2,
             format: wgpu::TextureFormat::Rgba8UnormSrgb,
@@ -418,7 +419,7 @@ impl ViewportRenderer {
             view_formats: &[],
         });
 
-        Self::write_rgba(queue, &texture, tex_w, tex_h, &pixels);
+        Self::write_rgba_mips(queue, &texture, tex_w, tex_h, &pixels);
 
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
         self.bind_group = Self::create_bind_group(
@@ -453,7 +454,7 @@ impl ViewportRenderer {
             && self.texture_size == [tex_w, tex_h]
             && let Some(texture) = &self.active_texture
         {
-            Self::write_rgba(queue, texture, tex_w, tex_h, &pixels);
+            Self::write_rgba_mips(queue, texture, tex_w, tex_h, &pixels);
             self.image_size = [width, height];
             return Ok(((tex_w, tex_h) != (width, height)).then_some((tex_w, tex_h)));
         }
@@ -466,9 +467,37 @@ impl ViewportRenderer {
         self.has_image = false;
     }
 
-    fn write_rgba(
+    fn write_rgba_mips(
         queue: &wgpu::Queue,
         texture: &wgpu::Texture,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+    ) {
+        Self::write_mip_level(queue, texture, 0, width, height, rgba);
+        let mip_count = width.max(height).ilog2() + 1;
+        if mip_count <= 1 {
+            return;
+        }
+        let mut prev_w = width;
+        let mut prev_h = height;
+        let mut prev_buf = Cow::Borrowed(rgba);
+        for level in 1..mip_count {
+            let next_w = (prev_w / 2).max(1);
+            let next_h = (prev_h / 2).max(1);
+            let next_pixels =
+                downscale_rgba_premultiplied(prev_w, prev_h, prev_buf.as_ref(), next_w, next_h);
+            Self::write_mip_level(queue, texture, level, next_w, next_h, &next_pixels);
+            prev_w = next_w;
+            prev_h = next_h;
+            prev_buf = Cow::Owned(next_pixels);
+        }
+    }
+
+    fn write_mip_level(
+        queue: &wgpu::Queue,
+        texture: &wgpu::Texture,
+        mip_level: u32,
         width: u32,
         height: u32,
         rgba: &[u8],
@@ -481,7 +510,7 @@ impl ViewportRenderer {
         queue.write_texture(
             wgpu::TexelCopyTextureInfo {
                 texture,
-                mip_level: 0,
+                mip_level,
                 origin: wgpu::Origin3d::ZERO,
                 aspect: wgpu::TextureAspect::All,
             },

@@ -829,4 +829,51 @@ mod tests {
             "expected bilinearly blended transition pixels with Smooth ON"
         );
     }
+
+    #[test]
+    fn headless_heavy_minification_preserves_thin_lines() {
+        let width = 64u32;
+        let height = 64u32;
+        let mut rgba_img = vec![0u8; 64 * 64 * 4];
+        for y in 0..64usize {
+            let is_line = y == 2;
+            for x in 0..64usize {
+                let idx = (y * 64 + x) * 4;
+                let v = if is_line { 255u8 } else { 0u8 };
+                rgba_img[idx] = v;
+                rgba_img[idx + 1] = v;
+                rgba_img[idx + 2] = v;
+                rgba_img[idx + 3] = 255;
+            }
+        }
+
+        let mut state = UiState {
+            fullscreen: true,
+            active_path: Some(PathBuf::from("thin_line.png")),
+            ..Default::default()
+        };
+        let (rendered, _) = render_offscreen_frame(
+            width,
+            height,
+            &mut state,
+            Some((64, 64, &rgba_img)),
+            ViewportTransform {
+                zoom: 0.125,
+                pan_offset: [0.0, 0.0],
+                smooth: true,
+            },
+        );
+
+        let max_luma = rendered
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|px| px[0].max(px[1]).max(px[2]))
+            .max()
+            .unwrap_or(0);
+        assert!(
+            max_luma > 40,
+            "thin 2px line nearly vanished during 8x minification (max_luma={max_luma})"
+        );
+    }
 }

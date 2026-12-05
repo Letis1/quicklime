@@ -2615,6 +2615,7 @@ dependencies = [
  "resvg",
  "rfd",
  "sevenz-rust2",
+ "tiff",
  "unrar",
  "wgpu",
  "windows",

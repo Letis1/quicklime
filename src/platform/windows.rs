@@ -26,7 +26,7 @@ use windows::Win32::UI::Shell::{
 };
 use windows::core::{BOOL, HRESULT, HSTRING, implement, w};
 
-use super::{ClipboardContent, DragOutOutcome, dib_to_rgba, encode_rgba_to_png, rgba_to_dib24};
+use super::{ClipboardContent, DragOutOutcome, dib_to_rgba};
 
 struct OleScope {
     needs_uninit: bool,
@@ -132,19 +132,15 @@ impl IDropSource_Impl for QuicklimeDropSource_Impl {
     }
 }
 
-pub fn copy_rgba_to_clipboard(
+pub fn publish_encoded_to_clipboard(
     owner_hwnd: Option<isize>,
-    width: u32,
-    height: u32,
-    rgba: &[u8],
+    png_bytes: &[u8],
+    dib_bytes: &[u8],
 ) -> Result<(), String> {
     let Some(raw_hwnd) = owner_hwnd else {
         return Err("clipboard copy requires an active window handle".to_string());
     };
     let owner = HWND(raw_hwnd as *mut std::ffi::c_void);
-
-    let png_bytes = encode_rgba_to_png(width, height, rgba)?;
-    let dib_bytes = rgba_to_dib24(width, height, rgba)?;
 
     let png_format = unsafe { RegisterClipboardFormatW(w!("PNG")) };
     if png_format == 0 {
@@ -152,8 +148,8 @@ pub fn copy_rgba_to_clipboard(
     }
 
     // Prepare both native allocations before emptying the clipboard so any OOM preserves prior data.
-    let mut png_mem = OwnedHGlobal::allocate(&png_bytes)?;
-    let mut dib_mem = OwnedHGlobal::allocate(&dib_bytes)?;
+    let mut png_mem = OwnedHGlobal::allocate(png_bytes)?;
+    let mut dib_mem = OwnedHGlobal::allocate(dib_bytes)?;
 
     // OpenClipboard must bind to an owned HWND so EmptyClipboard assigns ownership and SetClipboardData succeeds.
     let _clipboard = ClipboardGuard::open(Some(owner))?;

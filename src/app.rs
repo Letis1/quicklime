@@ -36,6 +36,13 @@ pub enum AppEvent {
     SourceOpened,
     OpenFileDialog,
     StartDragOut,
+    ClipboardEncoded,
+}
+
+struct ClipboardEncodedResult {
+    width: u32,
+    height: u32,
+    payload: Result<(Vec<u8>, Vec<u8>), String>,
 }
 
 struct OpenOutcome {
@@ -70,8 +77,13 @@ struct AnimTick {
 }
 
 impl AnimPlayback {
-    fn reset_for_image(frame_count: usize, first_delay: Duration, now: Instant) -> Self {
-        if frame_count > 1 {
+    fn reset_for_image(
+        frame_count: usize,
+        first_delay: Duration,
+        is_multi_page: bool,
+        now: Instant,
+    ) -> Self {
+        if frame_count > 1 && !is_multi_page {
             Self {
                 frame_index: 0,
                 playing: true,
@@ -266,6 +278,7 @@ pub struct QuicklimeApp {
     source_id: SourceId,
     open_generation: u64,
     open_results: Arc<Mutex<Vec<OpenOutcome>>>,
+    pending_clipboard: Arc<Mutex<Option<ClipboardEncodedResult>>>,
     active_archive_path: Option<PathBuf>,
     drag_temp_dir: Option<PathBuf>,
     drag_temp_seq: u64,
@@ -310,6 +323,7 @@ impl QuicklimeApp {
             source_id: SourceId(0),
             open_generation: 0,
             open_results: Arc::new(Mutex::new(Vec::new())),
+            pending_clipboard: Arc::new(Mutex::new(None)),
             active_archive_path: None,
             drag_temp_dir: None,
             drag_temp_seq: 0,
@@ -556,6 +570,7 @@ impl QuicklimeApp {
         self.ui_state.source_kind = "Folder";
         self.ui_state.archive_format = source.archive_format();
         self.ui_state.set_entries(source.entry_summaries());
+        let warning = source.open_warning();
         let is_empty = source.is_empty();
         self.source = Some(source);
 
@@ -571,6 +586,7 @@ impl QuicklimeApp {
             self.ui_state.format_name = None;
             self.ui_state.anim_frame_count = 0;
             self.ui_state.anim_playing = false;
+            self.ui_state.anim_is_multi_page = false;
             self.ui_state.loading = false;
             self.ui_state.error_title = Some("No images found".to_owned());
             self.ui_state.error_message = Some(empty_message.to_owned());
@@ -581,6 +597,11 @@ impl QuicklimeApp {
             self.request_redraw();
         } else {
             self.select_entry(start_index);
+        }
+
+        if let Some(msg) = warning {
+            self.ui_state.show_toast(msg, Duration::from_secs(5));
+            self.request_redraw();
         }
     }
 
@@ -609,6 +630,7 @@ impl QuicklimeApp {
         self.ui_state.format_name = None;
         self.ui_state.anim_frame_count = 0;
         self.ui_state.anim_playing = false;
+        self.ui_state.anim_is_multi_page = false;
         self.ui_state.error_title = Some("Unable to open source".to_owned());
         self.ui_state.error_message = Some(err.clone());
         self.ui_state.show_toast(err, Duration::from_secs(3));
@@ -675,6 +697,7 @@ impl QuicklimeApp {
         self.ui_state.anim_frame_index = 0;
         self.ui_state.anim_frame_count = 0;
         self.ui_state.anim_playing = false;
+        self.ui_state.anim_is_multi_page = false;
 
         let key = CacheKey {
             source_id: self.source_id,
@@ -719,7 +742,8 @@ impl QuicklimeApp {
         }
 
         let now = Instant::now();
-        self.anim = AnimPlayback::reset_for_image(img.frames.len(), frame.delay, now);
+        self.anim =
+            AnimPlayback::reset_for_image(img.frames.len(), frame.delay, img.is_multi_page, now);
 
         self.ui_state.loading = false;
         self.ui_state.error_title = None;
@@ -729,6 +753,7 @@ impl QuicklimeApp {
         self.ui_state.anim_frame_index = 0;
         self.ui_state.anim_frame_count = img.frames.len();
         self.ui_state.anim_playing = self.anim.playing;
+        self.ui_state.anim_is_multi_page = img.is_multi_page;
 
         if let Some((tw, th)) = downscaled_notice {
             self.ui_state.show_toast(
@@ -762,7 +787,12 @@ impl QuicklimeApp {
             return;
         };
 
-        let (iw, ih) = img.dimensions();
+        let (iw, ih) = img
+            .frames
+            .get(self.anim.frame_index)
+            .or_else(|| img.frames.first())
+            .map(|f| (f.width, f.height))
+            .unwrap_or_else(|| img.dimensions());
         let vp = [
             self.last_viewport_rect.width,
             self.last_viewport_rect.height,
@@ -820,7 +850,12 @@ impl QuicklimeApp {
         let Some(img) = &self.active_image else {
             return;
         };
-        let (iw, ih) = img.dimensions();
+        let (iw, ih) = img
+            .frames
+            .get(self.anim.frame_index)
+            .or_else(|| img.frames.first())
+            .map(|f| (f.width, f.height))
+            .unwrap_or_else(|| img.dimensions());
         let vp = [
             self.last_viewport_rect.width,
             self.last_viewport_rect.height,
@@ -845,6 +880,9 @@ impl QuicklimeApp {
         let Some(img) = self.active_image.clone() else {
             return;
         };
+        if img.is_multi_page {
+            return;
+        }
         let restarted = self.anim.toggle_play(Instant::now(), &img.frames);
         self.ui_state.anim_playing = self.anim.playing;
         if restarted {
@@ -878,7 +916,9 @@ impl QuicklimeApp {
         {
             self.ui_state.error_message = Some(err);
         }
+        self.ui_state.image_dimensions = Some((frame.width, frame.height));
         self.ui_state.anim_frame_index = self.anim.frame_index;
+        self.sync_camera_transform();
     }
 
     fn advance_animation_if_due(&mut self, now: Instant) -> AnimTick {
@@ -1018,9 +1058,46 @@ impl QuicklimeApp {
             self.request_redraw();
             return;
         };
-        match platform::copy_rgba_to_clipboard(self.owner_hwnd(), width, height, &rgba) {
+
+        let pending = Arc::clone(&self.pending_clipboard);
+        let proxy = self.proxy.clone();
+        if let Err(err) = std::thread::Builder::new()
+            .name("quicklime-clipboard-encode".to_owned())
+            .spawn(move || {
+                let encoded = (|| -> Result<(Vec<u8>, Vec<u8>), String> {
+                    let png_bytes = platform::encode_rgba_to_png(width, height, &rgba)?;
+                    let dib_bytes = platform::rgba_to_dib24(width, height, &rgba)?;
+                    Ok((png_bytes, dib_bytes))
+                })();
+                *pending.lock().expect("pending clipboard lock poisoned") =
+                    Some(ClipboardEncodedResult {
+                        width,
+                        height,
+                        payload: encoded,
+                    });
+                let _ = proxy.send_event(AppEvent::ClipboardEncoded);
+            })
+        {
+            self.ui_state
+                .show_toast(format!("Copy failed: {err}"), Duration::from_secs(3));
+            self.request_redraw();
+        }
+    }
+
+    fn handle_clipboard_encoded(&mut self) {
+        let Some(result) = self
+            .pending_clipboard
+            .lock()
+            .expect("pending clipboard lock poisoned")
+            .take()
+        else {
+            return;
+        };
+        match result.payload.and_then(|(png_bytes, dib_bytes)| {
+            platform::publish_encoded_to_clipboard(self.owner_hwnd(), &png_bytes, &dib_bytes)
+        }) {
             Ok(()) => self.ui_state.show_toast(
-                format!("Copied {width}×{height} to clipboard"),
+                format!("Copied {}×{} to clipboard", result.width, result.height),
                 Duration::from_secs(2),
             ),
             Err(err) => self
@@ -1069,31 +1146,48 @@ impl QuicklimeApp {
                 height,
                 rgba,
             })) => {
-                match MemorySource::from_rgba("Clipboard", "clipboard.png", width, height, &rgba) {
-                    Ok(mem) => {
-                        let source: Arc<dyn ImageSource> = Arc::new(mem);
-                        self.open_generation += 1;
-                        self.ui_state.opening_label = None;
-                        self.apply_opened_source(
-                            source,
-                            "Clipboard".to_owned(),
-                            None,
-                            None,
-                            0,
-                            "Clipboard image is empty.",
-                        );
-                        self.ui_state.source_kind = "Clipboard";
-                        self.ui_state.show_toast(
-                            format!("Pasted {width}×{height} from clipboard"),
-                            Duration::from_secs(2),
-                        );
-                    }
-                    Err(err) => {
-                        self.ui_state
-                            .show_toast(format!("Paste failed: {err}"), Duration::from_secs(3));
-                        self.request_redraw();
-                    }
-                }
+                let decoded = Arc::new(DecodedImage {
+                    frames: vec![DecodedFrame {
+                        width,
+                        height,
+                        rgba: rgba.clone(),
+                        delay: Duration::from_millis(100),
+                    }],
+                    format_name: "Clipboard",
+                    loop_count: LoopCount::Infinite,
+                    is_multi_page: false,
+                    truncated_frames: false,
+                });
+                let source: Arc<dyn ImageSource> = Arc::new(MemorySource::from_rgba_buffer(
+                    "Clipboard",
+                    "clipboard.png",
+                    width,
+                    height,
+                    rgba,
+                ));
+                let next_id = SourceId(self.source_id.0 + 1);
+                self.cache.insert(
+                    CacheKey {
+                        source_id: next_id,
+                        index: 0,
+                    },
+                    decoded,
+                );
+                self.open_generation += 1;
+                self.ui_state.opening_label = None;
+                self.apply_opened_source(
+                    source,
+                    "Clipboard".to_owned(),
+                    None,
+                    None,
+                    0,
+                    "Clipboard image is empty.",
+                );
+                self.ui_state.source_kind = "Clipboard";
+                self.ui_state.show_toast(
+                    format!("Pasted {width}×{height} from clipboard"),
+                    Duration::from_secs(2),
+                );
             }
             Ok(None) => {
                 self.ui_state.show_toast(
@@ -1278,7 +1372,32 @@ impl QuicklimeApp {
                     path,
                     password,
                     resume_entry_index,
-                } => self.open_archive_path(path, Some(password), resume_entry_index),
+                } => {
+                    if let Some(idx) = resume_entry_index
+                        && self.active_archive_path.as_deref() == Some(path.as_path())
+                        && let Some(source) = self.source.clone()
+                    {
+                        match source.unlock_entry(idx, &password) {
+                            Ok(()) => {
+                                self.ui_state.password_prompt = None;
+                                self.select_entry(idx);
+                            }
+                            Err(SourceError::WrongPassword) => {
+                                self.open_password_prompt(
+                                    path,
+                                    Some("Incorrect password. Please try again.".to_owned()),
+                                    resume_entry_index,
+                                );
+                                self.request_redraw();
+                            }
+                            Err(_) => {
+                                self.open_archive_path(path, Some(password), resume_entry_index)
+                            }
+                        }
+                    } else {
+                        self.open_archive_path(path, Some(password), resume_entry_index);
+                    }
+                }
                 UiAction::CancelArchivePassword => {
                     self.ui_state.password_prompt = None;
                     self.request_redraw();
@@ -1592,6 +1711,7 @@ impl ApplicationHandler<AppEvent> for QuicklimeApp {
             AppEvent::SourceOpened => self.handle_source_opened(),
             AppEvent::OpenFileDialog => self.open_file_dialog(),
             AppEvent::StartDragOut => self.run_drag_out(),
+            AppEvent::ClipboardEncoded => self.handle_clipboard_encoded(),
         }
     }
 
@@ -1860,7 +1980,7 @@ mod tests {
                 delay: Duration::from_millis(100),
             },
         ];
-        let mut anim = AnimPlayback::reset_for_image(frames.len(), frames[0].delay, t0);
+        let mut anim = AnimPlayback::reset_for_image(frames.len(), frames[0].delay, false, t0);
 
         // Before deadline: must not trigger a frame or playback redraw.
         let early = anim.tick(

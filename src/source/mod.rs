@@ -82,6 +82,18 @@ pub trait ImageSource: Send + Sync {
     fn entry_summaries(&self) -> Vec<EntrySummary> {
         Vec::new()
     }
+
+    /// Optional non-fatal warning noticed when opening this source (e.g. duplicate ZIP entries).
+    fn open_warning(&self) -> Option<String> {
+        None
+    }
+
+    /// Unlocks a specific encrypted entry with a per-entry password when supported by the backend.
+    fn unlock_entry(&self, _index: usize, _password: &str) -> Result<(), SourceError> {
+        Err(SourceError::Other(
+            "per-entry unlock not supported".to_owned(),
+        ))
+    }
 }
 
 /// Supported image file extensions (lowercase, without leading dot) for directory scanning.

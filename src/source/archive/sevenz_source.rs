@@ -7,7 +7,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use sevenz_rust2::{Archive, ArchiveEntry, BlockDecoder, Error as SevenZError, Password};
 
 use super::{
-    ArchiveOpenError, MAX_ARCHIVE_ENTRY_BYTES, SOLID_CACHE_BUDGET_BYTES,
+    ArchiveFileStamp, ArchiveOpenError, MAX_ARCHIVE_ENTRY_BYTES, SOLID_CACHE_BUDGET_BYTES,
     SOLID_DISK_SPILL_BUDGET_BYTES, SolidSpillStore, entry_file_name, extract_supported_extension,
     is_ignored_archive_entry, normalize_archive_path, read_bounded,
 };
@@ -27,6 +27,7 @@ struct SevenZEntry {
 
 struct SevenZArchiveData {
     path: PathBuf,
+    stamp: ArchiveFileStamp,
     password: Password,
     archive: Archive,
     entries: Vec<SevenZEntry>,
@@ -144,17 +145,18 @@ fn run_sevenz_block_cursor(
     shared: Arc<(Mutex<SevenZCursorShared>, Condvar)>,
 ) {
     let had_password = !data.password.is_empty();
-    let mut file = match File::open(&data.path) {
+    let mut file = match data.stamp.verify(&data.path).and_then(|()| {
+        File::open(&data.path).map_err(|err| {
+            SourceError::Other(format!("failed to open {}: {err}", data.path.display()))
+        })
+    }) {
         Ok(f) => f,
         Err(err) => {
             let (lock, cv) = &*shared;
             let mut state = lock.lock().expect("7z cursor state mutex poisoned");
             state.finished = true;
             state.req = None;
-            state.reply = Some(Err(SourceError::Other(format!(
-                "failed to open {}: {err}",
-                data.path.display()
-            ))));
+            state.reply = Some(Err(err));
             cv.notify_all();
             return;
         }
@@ -255,6 +257,7 @@ pub struct SevenZSource {
 impl SevenZSource {
     /// Opens a 7z/CB7 archive at `path`, verifying `password` if headers or entries are encrypted.
     pub fn open(path: &Path, password: Option<&str>) -> Result<Self, ArchiveOpenError> {
+        let stamp = ArchiveFileStamp::capture(path)?;
         let pw = password.map(Password::from).unwrap_or_else(Password::empty);
         let mut reader = BufReader::new(File::open(path).map_err(|err| {
             ArchiveOpenError::Other(format!("failed to open {}: {err}", path.display()))
@@ -316,6 +319,7 @@ impl SevenZSource {
 
         let data = Arc::new(SevenZArchiveData {
             path: path.to_path_buf(),
+            stamp,
             password: pw,
             archive,
             entries,
@@ -425,6 +429,7 @@ impl SevenZSource {
             }
         }
 
+        self.data.stamp.verify(&self.data.path)?;
         let mut file = File::open(&self.data.path).map_err(|err| {
             SourceError::Other(format!(
                 "failed to open {}: {err}",

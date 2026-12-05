@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
@@ -37,6 +38,8 @@ struct ZipEntry {
 pub struct ZipSource {
     label: String,
     password: Option<String>,
+    entry_passwords: Mutex<HashMap<usize, String>>,
+    duplicate_entries_omitted: usize,
     entries: Vec<ZipEntry>,
     archive: Mutex<ZipArchive<BufReader<File>>>,
 }
@@ -52,6 +55,11 @@ impl ZipSource {
         })?;
         let mut archive = ZipArchive::new(BufReader::new(cd_reader))
             .map_err(|err| ArchiveOpenError::Other(format!("invalid ZIP archive: {err}")))?;
+
+        let raw_entry_total = read_eocd_total_entries(&mut cd_file).unwrap_or(archive.len() as u64);
+        let duplicate_entries_omitted =
+            usize::try_from(raw_entry_total.saturating_sub(archive.len() as u64))
+                .unwrap_or(usize::MAX);
 
         let raw_entries = scan_central_directory(&mut cd_file, archive.len())
             .unwrap_or_else(|| fallback_scan_raw_entries(&mut archive));
@@ -93,6 +101,8 @@ impl ZipSource {
         Ok(Self {
             label: path.display().to_string(),
             password: password.map(str::to_owned),
+            entry_passwords: Mutex::new(HashMap::new()),
+            duplicate_entries_omitted,
             entries,
             archive: Mutex::new(archive),
         })
@@ -123,6 +133,59 @@ fn fallback_scan_raw_entries(archive: &mut ZipArchive<BufReader<File>>) -> Vec<R
         });
     }
     out
+}
+
+/// Reads the EOCD / ZIP64 EOCD total entry count to detect duplicate member names deduplicated by `zip`.
+fn read_eocd_total_entries(file: &mut File) -> Option<u64> {
+    const EOCD_SIG: u32 = 0x0605_4B50;
+    const ZIP64_LOCATOR_SIG: u32 = 0x0706_4B50;
+    const ZIP64_EOCD_SIG: u32 = 0x0606_4B50;
+
+    let file_len = file.seek(SeekFrom::End(0)).ok()?;
+    if file_len < 22 {
+        return None;
+    }
+
+    let tail_len = file_len.min(65_557);
+    let tail_start = file_len - tail_len;
+    file.seek(SeekFrom::Start(tail_start)).ok()?;
+    let mut tail = vec![0u8; tail_len as usize];
+    file.read_exact(&mut tail).ok()?;
+
+    let mut pos = tail.len().saturating_sub(22);
+    let eocd_pos = loop {
+        if le_u32(&tail[pos..]) == EOCD_SIG {
+            let comment_len = le_u16(&tail[pos + 20..]) as usize;
+            if pos + 22 + comment_len == tail.len() {
+                break Some(pos);
+            }
+        }
+        if pos == 0 {
+            break None;
+        }
+        pos -= 1;
+    }?;
+
+    let total_entries_16 = le_u16(&tail[eocd_pos + 10..]);
+    let mut total_entries = u64::from(total_entries_16);
+
+    let eocd_abs = tail_start + eocd_pos as u64;
+    if eocd_abs >= 20 {
+        let mut locator = [0u8; 20];
+        file.seek(SeekFrom::Start(eocd_abs - 20)).ok()?;
+        if file.read_exact(&mut locator).is_ok() && le_u32(&locator[0..]) == ZIP64_LOCATOR_SIG {
+            let zip64_eocd_off = le_u64(&locator[8..]);
+            if zip64_eocd_off.checked_add(56)? <= eocd_abs - 20 {
+                let mut z64 = [0u8; 56];
+                file.seek(SeekFrom::Start(zip64_eocd_off)).ok()?;
+                file.read_exact(&mut z64).ok()?;
+                if le_u32(&z64[0..]) == ZIP64_EOCD_SIG {
+                    total_entries = le_u64(&z64[32..]);
+                }
+            }
+        }
+    }
+    Some(total_entries)
 }
 
 /// Reads the ZIP Central Directory in a single contiguous read to avoid per-entry local header seeks.
@@ -484,7 +547,13 @@ impl ImageSource for ZipSource {
 
         let mut archive = self.archive.lock().expect("zip archive mutex poisoned");
         if entry.encrypted {
-            let Some(pw) = &self.password else {
+            let per_entry_pw = self
+                .entry_passwords
+                .lock()
+                .expect("zip entry passwords mutex poisoned")
+                .get(&index)
+                .cloned();
+            let Some(pw) = per_entry_pw.as_deref().or(self.password.as_deref()) else {
                 return Err(SourceError::PasswordRequired);
             };
             let reader = archive
@@ -516,6 +585,32 @@ impl ImageSource for ZipSource {
                 byte_size: Some(e.byte_size),
             })
             .collect()
+    }
+
+    fn open_warning(&self) -> Option<String> {
+        (self.duplicate_entries_omitted > 0).then(|| {
+            format!(
+                "ZIP archive contained {} duplicate entry path(s); duplicate entries cannot be shown",
+                self.duplicate_entries_omitted
+            )
+        })
+    }
+
+    fn unlock_entry(&self, index: usize, password: &str) -> Result<(), SourceError> {
+        let entry = self
+            .entries
+            .get(index)
+            .ok_or_else(|| SourceError::Other(format!("entry index {index} out of bounds")))?;
+        if !entry.encrypted {
+            return Ok(());
+        }
+        let mut archive = self.archive.lock().expect("zip archive mutex poisoned");
+        verify_zip_entry(&mut archive, entry, password).map_err(SourceError::from)?;
+        self.entry_passwords
+            .lock()
+            .expect("zip entry passwords mutex poisoned")
+            .insert(index, password.to_owned());
+        Ok(())
     }
 }
 
@@ -742,6 +837,54 @@ mod tests {
                 "転生したらスライムだった件 10/00001.png",
             ]
         );
+        drop(src);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn zip_source_reports_duplicate_member_names_warning() {
+        let path = unique_temp_path("duplicate_names.cbz");
+        let img1 = tiny_png([255, 0, 0]);
+        let img2 = tiny_png([0, 255, 0]);
+
+        let zip_bytes =
+            build_minimal_legacy_zip(&[(b"page.png", &[], &img1), (b"page.png", &[], &img2)]);
+        std::fs::write(&path, &zip_bytes).expect("write dup zip");
+
+        let src = ZipSource::open(&path, None).expect("open dup zip");
+        assert!(src.open_warning().is_some());
+        drop(src);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn zip_source_unlocks_later_entry_with_different_password() {
+        let path = unique_temp_path("multi_pw.cbz");
+        let img1 = tiny_png([255, 0, 0]);
+        let img2 = tiny_png([0, 0, 255]);
+
+        {
+            let file = std::fs::File::create(&path).expect("create multi_pw zip");
+            let mut writer = zip::ZipWriter::new(file);
+            let opts1 = zip::write::SimpleFileOptions::default()
+                .with_aes_encryption(zip::AesMode::Aes256, "first-secret");
+            writer.start_file("01.png", opts1).expect("start 01.png");
+            writer.write_all(&img1).expect("write 01.png");
+
+            let opts2 = zip::write::SimpleFileOptions::default()
+                .with_aes_encryption(zip::AesMode::Aes256, "second-secret");
+            writer.start_file("02.png", opts2).expect("start 02.png");
+            writer.write_all(&img2).expect("write 02.png");
+            writer.finish().expect("finish multi_pw zip");
+        }
+
+        let src = ZipSource::open(&path, Some("first-secret")).expect("open with first pw");
+        assert_eq!(src.read_bytes(0).expect("read 01.png"), img1);
+        assert!(src.read_bytes(1).is_err(), "02.png needs its own password");
+        src.unlock_entry(1, "second-secret")
+            .expect("unlock 02.png with second password");
+        assert_eq!(src.read_bytes(1).expect("read 02.png"), img2);
+
         drop(src);
         let _ = std::fs::remove_file(&path);
     }

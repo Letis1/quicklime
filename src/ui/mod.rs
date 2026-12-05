@@ -87,7 +87,12 @@ pub struct UiState {
     pub source_kind: &'static str,
     pub archive_format: Option<&'static str>,
     pub entries: Vec<EntrySummary>,
+    pub entry_search_paths: Vec<String>,
     pub file_tree: Vec<FileTreeNode>,
+    pub file_tree_dirty: bool,
+    pub visible_rows: Vec<usize>,
+    pub visible_rows_dirty: bool,
+    pub cached_filter: String,
     pub expanded_folders: HashSet<String>,
     pub file_filter: String,
     pub entry_index: usize,
@@ -108,6 +113,7 @@ pub struct UiState {
     pub anim_frame_index: usize,
     pub anim_frame_count: usize,
     pub anim_playing: bool,
+    pub anim_is_multi_page: bool,
     pub toast: Option<Toast>,
     pub password_prompt: Option<PasswordPromptState>,
 }
@@ -122,7 +128,12 @@ impl Default for UiState {
             source_kind: "Folder",
             archive_format: None,
             entries: Vec::new(),
+            entry_search_paths: Vec::new(),
             file_tree: Vec::new(),
+            file_tree_dirty: false,
+            visible_rows: Vec::new(),
+            visible_rows_dirty: false,
+            cached_filter: String::new(),
             expanded_folders: HashSet::new(),
             file_filter: String::new(),
             entry_index: 0,
@@ -143,6 +154,7 @@ impl Default for UiState {
             anim_frame_index: 0,
             anim_frame_count: 0,
             anim_playing: false,
+            anim_is_multi_page: false,
             toast: None,
             password_prompt: None,
         }
@@ -155,12 +167,29 @@ impl UiState {
         self.password_prompt.is_some()
     }
 
-    /// Replaces the entry list and rebuilds the collapsible `Files` drawer tree.
+    /// Replaces the entry list and invalidates the lazy `Files` drawer tree cache.
     pub fn set_entries(&mut self, entries: Vec<EntrySummary>) {
-        self.file_tree = build_file_tree(&entries);
+        self.entry_search_paths = entries
+            .iter()
+            .map(|e| e.display_path.to_ascii_lowercase())
+            .collect();
         self.entries = entries;
+        self.file_tree.clear();
+        self.file_tree_dirty = true;
+        self.visible_rows.clear();
+        self.visible_rows_dirty = true;
         self.file_filter.clear();
+        self.cached_filter.clear();
         self.expanded_folders.clear();
+    }
+
+    fn ensure_file_tree_ready(&mut self) {
+        if !self.file_tree_dirty {
+            return;
+        }
+        self.file_tree = build_file_tree(&self.entries);
+        self.file_tree_dirty = false;
+        self.visible_rows_dirty = true;
 
         let mut folder_paths = self.file_tree.iter().filter_map(|node| match node {
             FileTreeNode::Folder { path, .. } => Some(path.as_str()),
@@ -173,12 +202,35 @@ impl UiState {
         }
     }
 
+    fn ensure_visible_rows(&mut self) {
+        self.ensure_file_tree_ready();
+        if self.file_filter != self.cached_filter {
+            self.cached_filter = self.file_filter.clone();
+            self.visible_rows_dirty = true;
+        }
+        if self.visible_rows_dirty {
+            let needle = self.cached_filter.trim().to_ascii_lowercase();
+            self.visible_rows = compute_visible_tree_rows(
+                &self.file_tree,
+                &self.entry_search_paths,
+                &self.expanded_folders,
+                &needle,
+            );
+            self.visible_rows_dirty = false;
+        }
+    }
+
     /// Clears all source entries and the precomputed `Files` tree.
     pub fn clear_entries(&mut self) {
         self.entries.clear();
+        self.entry_search_paths.clear();
         self.file_tree.clear();
+        self.file_tree_dirty = false;
+        self.visible_rows.clear();
+        self.visible_rows_dirty = false;
         self.expanded_folders.clear();
         self.file_filter.clear();
+        self.cached_filter.clear();
     }
 
     /// Expands all parent folder nodes leading to `entry_index` so it stays visible in the tree.
@@ -200,7 +252,9 @@ impl UiState {
                 prefix.push('/');
             }
             prefix.push_str(folder);
-            self.expanded_folders.insert(prefix.clone());
+            if self.expanded_folders.insert(prefix.clone()) {
+                self.visible_rows_dirty = true;
+            }
         }
     }
     /// Displays a transient toast notification for `duration`.
@@ -659,35 +713,47 @@ pub fn build_ui(ui: &mut egui::Ui, state: &mut UiState) -> UiFrameOutput {
                         if state.anim_frame_count > 1 {
                             ui.separator();
                             let media_btn_size = Vec2::splat(22.0);
+                            let next_tip = if state.anim_is_multi_page {
+                                "Next page (.)"
+                            } else {
+                                "Next animation frame (.)"
+                            };
                             if icon_button(
                                 ui,
                                 Icon::StepForward,
                                 media_btn_size,
                                 false,
                                 true,
-                                "Next animation frame (.)",
+                                next_tip,
                             )
                             .clicked()
                             {
                                 actions.push(UiAction::AnimStepNext);
                             }
-                            let (play_icon, play_tip) = if state.anim_playing {
-                                (Icon::Pause, "Pause animation (P)")
-                            } else {
-                                (Icon::Play, "Play animation (P)")
-                            };
-                            if icon_button(ui, play_icon, media_btn_size, false, true, play_tip)
-                                .clicked()
-                            {
-                                actions.push(UiAction::AnimTogglePlay);
+                            if !state.anim_is_multi_page {
+                                let (play_icon, play_tip) = if state.anim_playing {
+                                    (Icon::Pause, "Pause animation (P)")
+                                } else {
+                                    (Icon::Play, "Play animation (P)")
+                                };
+                                if icon_button(ui, play_icon, media_btn_size, false, true, play_tip)
+                                    .clicked()
+                                {
+                                    actions.push(UiAction::AnimTogglePlay);
+                                }
                             }
+                            let prev_tip = if state.anim_is_multi_page {
+                                "Previous page (,)"
+                            } else {
+                                "Previous animation frame (,)"
+                            };
                             if icon_button(
                                 ui,
                                 Icon::StepBack,
                                 media_btn_size,
                                 false,
                                 true,
-                                "Previous animation frame (,)",
+                                prev_tip,
                             )
                             .clicked()
                             {
@@ -777,7 +843,7 @@ pub fn build_ui(ui: &mut egui::Ui, state: &mut UiState) -> UiFrameOutput {
                         ui.add_space((rect.height() * 0.4).max(0.0));
                         ui.heading("Quicklime");
                         ui.add_space(6.0);
-                        ui.weak("Drop an image, archive, or folder here, or press Ctrl+O to open.");
+                        ui.weak("Drop an image, archive, or folder here, or press Ctrl+O to choose a file.");
                     });
                 });
             } else if let Some(err) = &state.error_message {
@@ -919,6 +985,7 @@ fn build_info_panel(ui: &mut egui::Ui, state: &UiState, actions: &mut Vec<UiActi
 }
 
 fn build_files_sidebar(ui: &mut egui::Ui, state: &mut UiState, actions: &mut Vec<UiAction>) {
+    state.ensure_file_tree_ready();
     let header_btn = Vec2::splat(22.0);
     let needle = state.file_filter.trim().to_ascii_lowercase();
     let total_entries = state.entries.len();
@@ -959,6 +1026,7 @@ fn build_files_sidebar(ui: &mut egui::Ui, state: &mut UiState, actions: &mut Vec
                 .clicked()
                 {
                     state.expanded_folders.clear();
+                    state.visible_rows_dirty = true;
                     state.expand_ancestors_of(state.entry_index);
                 }
                 if icon_button(
@@ -976,6 +1044,7 @@ fn build_files_sidebar(ui: &mut egui::Ui, state: &mut UiState, actions: &mut Vec
                             state.expanded_folders.insert(path.clone());
                         }
                     }
+                    state.visible_rows_dirty = true;
                 }
             }
         });
@@ -1031,14 +1100,9 @@ fn build_files_sidebar(ui: &mut egui::Ui, state: &mut UiState, actions: &mut Vec
         });
     ui.add_space(6.0);
 
-    let visible_indices = compute_visible_tree_rows(
-        &state.file_tree,
-        &state.entries,
-        &state.expanded_folders,
-        &needle,
-    );
+    state.ensure_visible_rows();
 
-    if visible_indices.is_empty() {
+    if state.visible_rows.is_empty() {
         ui.weak(if state.entries.is_empty() {
             "No supported images found."
         } else {
@@ -1054,11 +1118,11 @@ fn build_files_sidebar(ui: &mut egui::Ui, state: &mut UiState, actions: &mut Vec
         egui::ScrollArea::vertical()
             .id_salt("files_tree_scroll")
             .auto_shrink([false, false])
-            .show_rows(ui, 20.0, visible_indices.len(), |ui, row_range| {
+            .show_rows(ui, 20.0, state.visible_rows.len(), |ui, row_range| {
                 let row_width = ui.available_width();
 
                 for row in row_range {
-                    let node_idx = visible_indices[row];
+                    let node_idx = state.visible_rows[row];
                     match &state.file_tree[node_idx] {
                         FileTreeNode::Folder {
                             path,
@@ -1212,16 +1276,17 @@ fn build_files_sidebar(ui: &mut egui::Ui, state: &mut UiState, actions: &mut Vec
             });
     });
 
-    if let Some(folder_path) = toggle_folder
-        && !state.expanded_folders.remove(&folder_path)
-    {
-        state.expanded_folders.insert(folder_path);
+    if let Some(folder_path) = toggle_folder {
+        if !state.expanded_folders.remove(&folder_path) {
+            state.expanded_folders.insert(folder_path);
+        }
+        state.visible_rows_dirty = true;
     }
 }
 
 fn compute_visible_tree_rows(
     nodes: &[FileTreeNode],
-    entries: &[EntrySummary],
+    entry_search_paths: &[String],
     expanded_folders: &HashSet<String>,
     needle: &str,
 ) -> Vec<usize> {
@@ -1252,10 +1317,9 @@ fn compute_visible_tree_rows(
     let mut include = vec![false; nodes.len()];
     for (idx, node) in nodes.iter().enumerate() {
         if let FileTreeNode::File { entry_index, .. } = node
-            && entries[*entry_index]
-                .display_path
-                .to_ascii_lowercase()
-                .contains(needle)
+            && entry_search_paths
+                .get(*entry_index)
+                .is_some_and(|p| p.contains(needle))
         {
             include[idx] = true;
             let mut cur_parent = match node {

@@ -7,7 +7,7 @@ use unrar::error::{Code, UnrarError};
 use unrar::{Archive, CursorBeforeHeader, OpenArchive, Process};
 
 use super::{
-    ArchiveOpenError, MAX_ARCHIVE_ENTRY_BYTES, SOLID_CACHE_BUDGET_BYTES,
+    ArchiveFileStamp, ArchiveOpenError, MAX_ARCHIVE_ENTRY_BYTES, SOLID_CACHE_BUDGET_BYTES,
     SOLID_DISK_SPILL_BUDGET_BYTES, SolidSpillStore, entry_file_name, extract_supported_extension,
     is_ignored_archive_entry, normalize_archive_path,
 };
@@ -26,6 +26,7 @@ struct RarEntry {
 
 struct RarArchiveData {
     path: PathBuf,
+    stamp: ArchiveFileStamp,
     password: Option<String>,
     entries: Vec<RarEntry>,
     raw_to_entry: HashMap<usize, usize>,
@@ -95,6 +96,7 @@ impl RarSource {
         if password.is_some_and(|pw| pw.contains('\0')) {
             return Err(ArchiveOpenError::WrongPassword);
         }
+        let stamp = ArchiveFileStamp::capture(path)?;
         let archive = open_rar_archive(path, password)
             .open_for_listing()
             .map_err(|err| map_unrar_error(&err, password.is_some()))?;
@@ -152,6 +154,7 @@ impl RarSource {
             is_solid,
             data: Arc::new(RarArchiveData {
                 path: path.to_path_buf(),
+                stamp,
                 password: password.map(str::to_owned),
                 entries,
                 raw_to_entry,
@@ -224,6 +227,7 @@ impl RarSource {
             }
         }
 
+        self.data.stamp.verify(&self.data.path)?;
         let had_password = self.data.password.is_some();
         let mut cursor = open_rar_archive(&self.data.path, self.data.password.as_deref())
             .open_for_processing()
@@ -298,6 +302,7 @@ fn advance_solid_rar(
     let (mut raw_idx, mut cursor) = match active_cursor.take() {
         Some((next_raw, cur)) if next_raw <= target.raw_index => (next_raw, cur),
         _ => {
+            data.stamp.verify(&data.path)?;
             let cur = open_rar_archive(&data.path, data.password.as_deref())
                 .open_for_processing()
                 .map_err(|err| SourceError::from(map_unrar_error(&err, had_password)))?;

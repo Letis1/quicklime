@@ -34,6 +34,7 @@ pub struct DecodedImage {
     pub frames: Vec<DecodedFrame>,
     pub format_name: &'static str,
     pub loop_count: LoopCount,
+    pub is_multi_page: bool,
     pub truncated_frames: bool,
 }
 
@@ -96,6 +97,12 @@ pub fn decode_bytes_with_limit(
         return decode_pcx(bytes, max_bytes);
     }
 
+    if is_tiff(bytes, ext)
+        && let Ok(decoded) = decode_tiff(bytes, max_bytes)
+    {
+        return Ok(decoded);
+    }
+
     match decode_via_image_crate(bytes, ext, max_bytes) {
         Ok(decoded) => Ok(decoded),
         Err(image_err) => {
@@ -117,6 +124,14 @@ fn is_jxl(bytes: &[u8], ext: Option<&str>) -> bool {
     bytes.starts_with(&[0xFF, 0x0A])
         || (bytes.len() >= 12 && &bytes[0..12] == b"\x00\x00\x00\x0cJXL \x0d\x0a\x87\x0a")
         || ext == Some("jxl")
+}
+
+fn is_tiff(bytes: &[u8], ext: Option<&str>) -> bool {
+    bytes.starts_with(b"II\x2A\x00")
+        || bytes.starts_with(b"MM\x00\x2A")
+        || bytes.starts_with(b"II\x2B\x00")
+        || bytes.starts_with(b"MM\x00\x2B")
+        || matches!(ext, Some("tif" | "tiff"))
 }
 
 fn is_svg(bytes: &[u8], ext: Option<&str>) -> bool {
@@ -160,6 +175,16 @@ fn decode_jxl(bytes: &[u8], max_bytes: usize) -> Result<DecodedImage, String> {
                 _ => None,
             });
     let ec_count = header.metadata.ec_info.len();
+    // Account for the full float planar buffer jxl-oxide materializes before RGBA8 conversion.
+    let max_working_bytes = max_bytes.saturating_mul(2);
+    let est_float_bytes = (header_w as usize)
+        .checked_mul(header_h as usize)
+        .and_then(|px| px.checked_mul(4usize.saturating_add(ec_count)))
+        .and_then(|samples| samples.checked_mul(std::mem::size_of::<f32>()))
+        .ok_or_else(|| "JXL image dimensions overflow float buffer size".to_owned())?;
+    if est_float_bytes > max_working_bytes {
+        return Err("JXL working buffer exceeds decoded memory limit".to_owned());
+    }
 
     let (tps_num, tps_den, loop_count) = match &header.metadata.animation {
         Some(anim) => {
@@ -236,6 +261,7 @@ fn decode_jxl(bytes: &[u8], max_bytes: usize) -> Result<DecodedImage, String> {
         frames,
         format_name: "JXL",
         loop_count,
+        is_multi_page: false,
         truncated_frames,
     })
 }
@@ -423,6 +449,7 @@ fn decode_svg(bytes: &[u8], max_bytes: usize) -> Result<DecodedImage, String> {
         }],
         format_name: "SVG",
         loop_count: LoopCount::Infinite,
+        is_multi_page: false,
         truncated_frames: false,
     })
 }
@@ -439,6 +466,7 @@ fn decode_gif(bytes: &[u8], max_bytes: usize) -> Result<DecodedImage, String> {
         frames,
         format_name: "GIF",
         loop_count,
+        is_multi_page: false,
         truncated_frames,
     })
 }
@@ -457,6 +485,7 @@ fn decode_webp(bytes: &[u8], max_bytes: usize) -> Result<DecodedImage, String> {
             frames,
             format_name: "WebP",
             loop_count,
+            is_multi_page: false,
             truncated_frames,
         })
     } else {
@@ -481,6 +510,7 @@ fn decode_webp(bytes: &[u8], max_bytes: usize) -> Result<DecodedImage, String> {
                 }],
                 format_name: "WebP",
                 loop_count: LoopCount::Infinite,
+                is_multi_page: false,
                 truncated_frames: false,
             },
             bytes,
@@ -509,6 +539,7 @@ fn decode_png_or_apng(bytes: &[u8], max_bytes: usize) -> Result<DecodedImage, St
             frames,
             format_name: "APNG",
             loop_count,
+            is_multi_page: false,
             truncated_frames,
         })
     } else {
@@ -533,6 +564,7 @@ fn decode_png_or_apng(bytes: &[u8], max_bytes: usize) -> Result<DecodedImage, St
                 }],
                 format_name: "PNG",
                 loop_count: LoopCount::Infinite,
+                is_multi_page: false,
                 truncated_frames: false,
             },
             bytes,
@@ -610,8 +642,123 @@ fn decode_pcx(bytes: &[u8], max_bytes: usize) -> Result<DecodedImage, String> {
         }],
         format_name: "PCX",
         loop_count: LoopCount::Infinite,
+        is_multi_page: false,
         truncated_frames: false,
     })
+}
+
+fn decode_tiff(bytes: &[u8], max_bytes: usize) -> Result<DecodedImage, String> {
+    use tiff::ColorType as TiffColorType;
+    use tiff::decoder::{Decoder, DecodingResult};
+
+    let mut decoder =
+        Decoder::new(Cursor::new(bytes)).map_err(|err| format!("TIFF decode failed: {err}"))?;
+    let mut frames = Vec::new();
+    let mut total_bytes = 0usize;
+    let mut truncated_frames = false;
+
+    loop {
+        let (width, height) = decoder
+            .dimensions()
+            .map_err(|err| format!("TIFF dimensions failed: {err}"))?;
+        let page_bytes = checked_rgba_bytes(width, height)?;
+        if total_bytes.saturating_add(page_bytes) > max_bytes {
+            if frames.is_empty() {
+                return Err("TIFF page exceeds decoded memory limit".to_owned());
+            }
+            truncated_frames = true;
+            break;
+        }
+
+        let colortype = decoder
+            .colortype()
+            .map_err(|err| format!("TIFF colortype failed: {err}"))?;
+        let result = decoder
+            .read_image()
+            .map_err(|err| format!("TIFF read failed: {err}"))?;
+        let px_count = (width as usize) * (height as usize);
+        let rgba = match (colortype, result) {
+            (TiffColorType::RGBA(8), DecodingResult::U8(v)) if v.len() >= px_count * 4 => {
+                v[..px_count * 4].to_vec()
+            }
+            (TiffColorType::RGB(8), DecodingResult::U8(v)) if v.len() >= px_count * 3 => {
+                let mut out = Vec::with_capacity(px_count * 4);
+                for rgb in v[..px_count * 3].as_chunks::<3>().0 {
+                    out.extend_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
+                }
+                out
+            }
+            (TiffColorType::Gray(8), DecodingResult::U8(v)) if v.len() >= px_count => {
+                let mut out = Vec::with_capacity(px_count * 4);
+                for &g in &v[..px_count] {
+                    out.extend_from_slice(&[g, g, g, 255]);
+                }
+                out
+            }
+            (TiffColorType::GrayA(8), DecodingResult::U8(v)) if v.len() >= px_count * 2 => {
+                let mut out = Vec::with_capacity(px_count * 4);
+                for ga in v[..px_count * 2].as_chunks::<2>().0 {
+                    out.extend_from_slice(&[ga[0], ga[0], ga[0], ga[1]]);
+                }
+                out
+            }
+            (TiffColorType::RGBA(16), DecodingResult::U16(v)) if v.len() >= px_count * 4 => {
+                let mut out = Vec::with_capacity(px_count * 4);
+                for px in v[..px_count * 4].as_chunks::<4>().0 {
+                    out.extend_from_slice(&[
+                        (px[0] >> 8) as u8,
+                        (px[1] >> 8) as u8,
+                        (px[2] >> 8) as u8,
+                        (px[3] >> 8) as u8,
+                    ]);
+                }
+                out
+            }
+            (TiffColorType::RGB(16), DecodingResult::U16(v)) if v.len() >= px_count * 3 => {
+                let mut out = Vec::with_capacity(px_count * 4);
+                for rgb in v[..px_count * 3].as_chunks::<3>().0 {
+                    out.extend_from_slice(&[
+                        (rgb[0] >> 8) as u8,
+                        (rgb[1] >> 8) as u8,
+                        (rgb[2] >> 8) as u8,
+                        255,
+                    ]);
+                }
+                out
+            }
+            (TiffColorType::Gray(16), DecodingResult::U16(v)) if v.len() >= px_count => {
+                let mut out = Vec::with_capacity(px_count * 4);
+                for &g in &v[..px_count] {
+                    let g8 = (g >> 8) as u8;
+                    out.extend_from_slice(&[g8, g8, g8, 255]);
+                }
+                out
+            }
+            (other, _) => return Err(format!("unsupported TIFF pixel format {other:?}")),
+        };
+
+        total_bytes += rgba.len();
+        frames.push(DecodedFrame {
+            width,
+            height,
+            rgba,
+            delay: Duration::from_millis(100),
+        });
+
+        if !decoder.more_images() || decoder.next_image().is_err() {
+            break;
+        }
+    }
+
+    let is_multi_page = frames.len() > 1;
+    let img = DecodedImage {
+        frames,
+        format_name: "TIFF",
+        loop_count: LoopCount::Finite(1),
+        is_multi_page,
+        truncated_frames,
+    };
+    Ok(apply_exif_if_static(img, bytes))
 }
 
 fn decode_via_image_crate(
@@ -671,6 +818,7 @@ fn decode_via_image_crate(
             }],
             format_name: image_format_label(fmt, ext),
             loop_count: LoopCount::Infinite,
+            is_multi_page: false,
             truncated_frames: false,
         },
         bytes,
@@ -1003,5 +1151,31 @@ mod tests {
         fin_ext.extend_from_slice(b"NETSCAPE2.0");
         fin_ext.extend_from_slice(&[0x03, 0x01, 0x02, 0x00, 0x00]);
         assert_eq!(parse_gif_loop_count(&fin_ext), LoopCount::Finite(3));
+    }
+
+    #[test]
+    fn decode_multipage_tiff_preserves_all_pages_and_dimensions() {
+        use tiff::encoder::TiffEncoder;
+        use tiff::encoder::colortype::{RGB8, RGBA8};
+
+        let mut tiff_bytes = Vec::new();
+        {
+            let mut enc =
+                TiffEncoder::new(std::io::Cursor::new(&mut tiff_bytes)).expect("create tiff");
+            let page1: Vec<u8> = [200u8, 40, 20].repeat(3 * 3);
+            enc.write_image::<RGB8>(3, 3, &page1)
+                .expect("write tiff page 1");
+            let page2: Vec<u8> = [10u8, 180, 220, 255].repeat(5 * 2);
+            enc.write_image::<RGBA8>(5, 2, &page2)
+                .expect("write tiff page 2");
+        }
+
+        let decoded = decode_bytes(&tiff_bytes, Some("tiff")).expect("decode multi-page TIFF");
+        assert!(decoded.is_multi_page);
+        assert_eq!(decoded.frames.len(), 2);
+        assert_eq!((decoded.frames[0].width, decoded.frames[0].height), (3, 3));
+        assert_eq!((decoded.frames[1].width, decoded.frames[1].height), (5, 2));
+        assert_eq!(&decoded.frames[0].rgba[0..4], &[200, 40, 20, 255]);
+        assert_eq!(&decoded.frames[1].rgba[0..4], &[10, 180, 220, 255]);
     }
 }

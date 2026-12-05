@@ -52,21 +52,21 @@ fn cubic_weight(x: f32) -> vec4<f32> {
     return vec4<f32>(w0, w1, w2, w3);
 }
 
-fn load_premul(coord: vec2<i32>, max_coord: vec2<i32>) -> vec4<f32> {
+fn load_premul(coord: vec2<i32>, max_coord: vec2<i32>, mip: i32) -> vec4<f32> {
     let clamped = clamp(coord, vec2<i32>(0), max_coord);
-    let texel = textureLoad(image_texture, clamped, 0);
+    let texel = textureLoad(image_texture, clamped, mip);
     return vec4<f32>(texel.rgb * texel.a, texel.a);
 }
 
 fn sample_nearest_premul(uv: vec2<f32>) -> vec4<f32> {
-    let tex_dims = vec2<i32>(textureDimensions(image_texture));
+    let tex_dims = vec2<i32>(textureDimensions(image_texture, 0));
     let max_coord = tex_dims - vec2<i32>(1, 1);
     let coord = vec2<i32>(floor(uv * vec2<f32>(tex_dims)));
-    return load_premul(coord, max_coord);
+    return load_premul(coord, max_coord, 0);
 }
 
 fn sample_bilinear_premul(uv: vec2<f32>) -> vec4<f32> {
-    let tex_dims = vec2<i32>(textureDimensions(image_texture));
+    let tex_dims = vec2<i32>(textureDimensions(image_texture, 0));
     let tex_size = vec2<f32>(tex_dims);
     let coord = uv * tex_size - 0.5;
     let base = floor(coord);
@@ -75,15 +75,21 @@ fn sample_bilinear_premul(uv: vec2<f32>) -> vec4<f32> {
     let bx = i32(base.x);
     let by = i32(base.y);
 
-    let c00 = load_premul(vec2<i32>(bx, by), max_coord);
-    let c10 = load_premul(vec2<i32>(bx + 1, by), max_coord);
-    let c01 = load_premul(vec2<i32>(bx, by + 1), max_coord);
-    let c11 = load_premul(vec2<i32>(bx + 1, by + 1), max_coord);
+    let c00 = load_premul(vec2<i32>(bx, by), max_coord, 0);
+    let c10 = load_premul(vec2<i32>(bx + 1, by), max_coord, 0);
+    let c01 = load_premul(vec2<i32>(bx, by + 1), max_coord, 0);
+    let c11 = load_premul(vec2<i32>(bx + 1, by + 1), max_coord, 0);
     return mix(mix(c00, c10, f.x), mix(c01, c11, f.x), f.y);
 }
 
 fn sample_catmull_rom(uv: vec2<f32>) -> vec4<f32> {
-    let tex_dims = vec2<i32>(textureDimensions(image_texture));
+    let max_mip = max(i32(textureNumLevels(image_texture)) - 1, 0);
+    let mip = select(
+        0,
+        clamp(i32(floor(log2(1.0 / uniforms.zoom))) - 1, 0, max_mip),
+        uniforms.zoom < 0.5,
+    );
+    let tex_dims = vec2<i32>(textureDimensions(image_texture, mip));
     let tex_size = vec2<f32>(tex_dims);
     let coord = uv * tex_size - 0.5;
     let base = floor(coord);
@@ -98,7 +104,7 @@ fn sample_catmull_rom(uv: vec2<f32>) -> vec4<f32> {
         let sy = i32(base.y) + j;
         for (var i: i32 = -1; i <= 2; i = i + 1) {
             let sx = i32(base.x) + i;
-            let texel = load_premul(vec2<i32>(sx, sy), max_coord);
+            let texel = load_premul(vec2<i32>(sx, sy), max_coord, mip);
             accum = accum + texel * (wx[i + 1] * wy_j);
         }
     }
@@ -131,13 +137,13 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         return vec4<f32>(backdrop, 1.0);
     }
 
-    let tex_dims = vec2<i32>(textureDimensions(image_texture));
+    let tex_dims = vec2<i32>(textureDimensions(image_texture, 0));
     let max_coord = tex_dims - vec2<i32>(1, 1);
     var sample: vec4<f32>;
     if is_one_to_one {
         if tex_dims.x == i32(uniforms.image_size.x) && tex_dims.y == i32(uniforms.image_size.y) {
             let texel_coord = vec2<i32>(floor(pixel_pos - top_left));
-            sample = load_premul(texel_coord, max_coord);
+            sample = load_premul(texel_coord, max_coord, 0);
         } else if smooth_enabled {
             sample = sample_bilinear_premul(img_uv);
         } else {

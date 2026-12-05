@@ -123,6 +123,14 @@ fn icon_button_with_sense(
                 egui::StrokeKind::Inside,
             );
         }
+        if enabled && resp.has_focus() {
+            painter.rect_stroke(
+                rect.shrink(0.5),
+                CornerRadius::same(5),
+                Stroke::new(1.5, visuals.selection.stroke.color),
+                egui::StrokeKind::Inside,
+            );
+        }
 
         let glyph_side = (size.x.min(size.y) * 0.62).round().max(12.0);
         let glyph_rect = Rect::from_center_size(rect.center(), Vec2::splat(glyph_side));

@@ -142,10 +142,12 @@ pub fn decode_with_wic(
             return Err("WIC decoded zero non-empty frames".to_owned());
         }
 
+        let is_multi_page = frames.len() > 1;
         Ok(DecodedImage {
             frames,
             format_name: wic_format_label(ext_hint),
             loop_count: LoopCount::Infinite,
+            is_multi_page,
             truncated_frames,
         })
     }

@@ -8,8 +8,45 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::SystemTime;
 
 use super::{ImageSource, SourceError, is_supported_image_extension};
+
+/// Snapshot of an open archive's size and mtime used to detect external replacement before reopen.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ArchiveFileStamp {
+    len: u64,
+    modified: Option<SystemTime>,
+}
+
+impl ArchiveFileStamp {
+    pub(crate) fn capture(path: &Path) -> Result<Self, ArchiveOpenError> {
+        let meta = std::fs::metadata(path).map_err(|err| {
+            ArchiveOpenError::Other(format!("failed to open {}: {err}", path.display()))
+        })?;
+        Ok(Self {
+            len: meta.len(),
+            modified: meta.modified().ok(),
+        })
+    }
+
+    pub(crate) fn verify(&self, path: &Path) -> Result<(), SourceError> {
+        let meta = std::fs::metadata(path).map_err(|err| {
+            SourceError::Other(format!("failed to read {}: {err}", path.display()))
+        })?;
+        let current = Self {
+            len: meta.len(),
+            modified: meta.modified().ok(),
+        };
+        if &current != self {
+            return Err(SourceError::Other(format!(
+                "archive '{}' changed on disk after opening; reopen to refresh",
+                path.display()
+            )));
+        }
+        Ok(())
+    }
+}
 
 /// Maximum encoded size allowed for a single extracted archive entry (256 MiB).
 pub const MAX_ARCHIVE_ENTRY_BYTES: u64 = 256 * 1024 * 1024;
