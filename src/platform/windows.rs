@@ -1169,6 +1169,24 @@ pub fn reveal_in_explorer(path: &Path) -> Result<(), String> {
         .map_err(|err| format!("failed to open Explorer for {}: {err}", abs_path.display()))
 }
 
+/// Hides or reveals a shown top-level window via DWM cloaking, keeping it laid out and
+/// presentable while invisible. Returns `false` if DWM rejected the request.
+pub fn set_window_cloaked(raw_hwnd: isize, cloaked: bool) -> bool {
+    use windows::Win32::Graphics::Dwm::{DWMWA_CLOAK, DwmSetWindowAttribute};
+
+    let hwnd = HWND(raw_hwnd as *mut std::ffi::c_void);
+    let value = BOOL::from(cloaked);
+    unsafe {
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAK,
+            std::ptr::from_ref(&value).cast(),
+            std::mem::size_of::<BOOL>() as u32,
+        )
+    }
+    .is_ok()
+}
+
 pub fn format_open_command(exe: &Path, arg: &str) -> String {
     format!("\"{}\" \"{}\"", exe.display(), arg)
 }

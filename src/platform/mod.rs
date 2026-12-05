@@ -178,6 +178,20 @@ pub fn show_fatal_error_dialog(title: &str, message: &str) {
     eprintln!("{title}: {message}");
 }
 
+/// Cloaks or uncloaks a window so it can be shown and rendered before the user sees it.
+/// Returns `false` when cloaking is unsupported or failed.
+pub fn set_window_cloaked(raw_hwnd: isize, cloaked: bool) -> bool {
+    #[cfg(windows)]
+    {
+        windows::set_window_cloaked(raw_hwnd, cloaked)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (raw_hwnd, cloaked);
+        false
+    }
+}
+
 /// Atomically renames `old_path` to `new_path` without overwriting a different existing file.
 pub fn rename_file_no_replace(old_path: &Path, new_path: &Path) -> Result<(), String> {
     #[cfg(windows)]

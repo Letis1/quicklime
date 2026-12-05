@@ -43,6 +43,7 @@ zip = { version = "9", default-features = false, features = ["aes-crypto", "defl
 windows-core = "0.62"
 windows = { version = "0.62", features = [
     "Win32_Foundation",
+    "Win32_Graphics_Dwm",
     "Win32_Graphics_Gdi",
     "Win32_Graphics_Imaging",
     "Win32_Storage_FileSystem",

@@ -1397,12 +1397,7 @@ impl QuicklimeApp {
     }
 
     fn owner_hwnd(&self) -> Option<isize> {
-        let window = self.window.as_ref()?;
-        let handle = window.window_handle().ok()?;
-        match handle.as_raw() {
-            RawWindowHandle::Win32(h) => Some(h.hwnd.get()),
-            _ => None,
-        }
+        window_hwnd(self.window.as_ref()?)
     }
 
     fn copy_active_image_to_clipboard(&mut self) {
@@ -3143,6 +3138,7 @@ impl ApplicationHandler<AppEvent> for QuicklimeApp {
 
         let mut attrs = Window::default_attributes()
             .with_title("Quicklime")
+            .with_visible(false)
             .with_window_icon(load_app_window_icon())
             .with_min_inner_size(LogicalSize::new(MIN_WINDOW_SIZE.0, MIN_WINDOW_SIZE.1));
 
@@ -3173,6 +3169,11 @@ impl ApplicationHandler<AppEvent> for QuicklimeApp {
                 return;
             }
         };
+        // Show the window cloaked so maximizing and the first frames happen off-screen,
+        // avoiding a flash of the unpainted, unmaximized client area.
+        let startup_cloaked =
+            window_hwnd(&window).filter(|&hwnd| platform::set_window_cloaked(hwnd, true));
+        window.set_visible(true);
         if self.settings.window_maximized {
             window.set_maximized(true);
         }
@@ -3214,6 +3215,13 @@ impl ApplicationHandler<AppEvent> for QuicklimeApp {
             self.open_path(path);
         } else {
             self.request_redraw();
+        }
+
+        if let Some(hwnd) = startup_cloaked {
+            // Two passes let egui settle layout that depends on measurements from the previous frame.
+            self.render_frame();
+            self.render_frame();
+            platform::set_window_cloaked(hwnd, false);
         }
     }
 
@@ -3391,6 +3399,13 @@ impl ApplicationHandler<AppEvent> for QuicklimeApp {
                 event_loop.set_control_flow(ControlFlow::Wait);
             }
         }
+    }
+}
+
+fn window_hwnd(window: &Window) -> Option<isize> {
+    match window.window_handle().ok()?.as_raw() {
+        RawWindowHandle::Win32(h) => Some(h.hwnd.get()),
+        _ => None,
     }
 }
 
