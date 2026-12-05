@@ -176,14 +176,16 @@ pub struct WindowsIntegrationState {
 #[derive(Debug, Clone, Copy)]
 pub struct CropDragState {
     pub handle: CropHandle,
+    pub press_screen: Pos2,
     pub start_px: [f32; 2],
-    pub start_rect: CropRect,
+    pub start_rect: Option<CropRect>,
+    pub moved: bool,
 }
 
 /// Interactive non-occluding Crop Mode state.
 #[derive(Debug, Clone)]
 pub struct CropUiState {
-    pub rect: CropRect,
+    pub rect: Option<CropRect>,
     pub preset: CropAspectPreset,
     pub swapped: bool,
     pub show_thirds: bool,
@@ -191,10 +193,10 @@ pub struct CropUiState {
 }
 
 impl CropUiState {
-    /// Initializes Crop Mode covering the full `(img_w, img_h)` image.
-    pub fn full(img_w: u32, img_h: u32) -> Self {
+    /// Initializes Crop Mode in draw-first state with no selection yet.
+    pub fn empty() -> Self {
         Self {
-            rect: CropRect::full(img_w, img_h),
+            rect: None,
             preset: CropAspectPreset::Free,
             swapped: false,
             show_thirds: true,
@@ -4287,7 +4289,9 @@ fn build_crop_bar(
     let Some(crop) = &mut state.crop else {
         return;
     };
-    crop.rect = crop.rect.clamped(img_w, img_h);
+    if let Some(r) = crop.rect {
+        crop.rect = Some(r.clamped(img_w, img_h));
+    }
 
     let bar_frame = Frame::NONE
         .fill(CHROME_BG)
@@ -4304,63 +4308,70 @@ fn build_crop_bar(
 
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
-
-                // Coordinate & dimension spinboxes.
-                let mut x = crop.rect.x;
-                let mut y = crop.rect.y;
-                let mut w = crop.rect.width;
-                let mut h = crop.rect.height;
                 let locked = crop.preset.ratio(img_w, img_h, crop.swapped);
 
-                ui.label(egui::RichText::new("X").small().color(TEXT_MUTED));
-                let rx = ui.add(
-                    egui::DragValue::new(&mut x)
-                        .speed(1.0)
-                        .range(0..=img_w.saturating_sub(1)),
-                );
-                ui.label(egui::RichText::new("Y").small().color(TEXT_MUTED));
-                let ry = ui.add(
-                    egui::DragValue::new(&mut y)
-                        .speed(1.0)
-                        .range(0..=img_h.saturating_sub(1)),
-                );
-                ui.label(egui::RichText::new("W").small().color(TEXT_MUTED));
-                let rw = ui.add(egui::DragValue::new(&mut w).speed(1.0).range(1..=img_w));
-                ui.label(egui::RichText::new("H").small().color(TEXT_MUTED));
-                let rh = ui.add(egui::DragValue::new(&mut h).speed(1.0).range(1..=img_h));
+                if let Some(ref mut rect) = crop.rect {
+                    let mut x = rect.x;
+                    let mut y = rect.y;
+                    let mut w = rect.width;
+                    let mut h = rect.height;
 
-                if rx.changed() || ry.changed() {
-                    crop.rect.x = x.min(img_w.saturating_sub(1));
-                    crop.rect.y = y.min(img_h.saturating_sub(1));
-                    crop.rect = crop.rect.clamped(img_w, img_h);
-                } else if rw.changed() {
-                    let max_w = (img_w - crop.rect.x).max(1);
-                    let clamped_w = w.clamp(1, max_w);
-                    if let Some((ar_w, ar_h)) = locked {
-                        let target_h = ((f64::from(clamped_w) * ar_h / ar_w).round() as u32)
-                            .clamp(1, (img_h - crop.rect.y).max(1));
-                        let adj_w =
-                            ((f64::from(target_h) * ar_w / ar_h).round() as u32).clamp(1, max_w);
-                        crop.rect.width = adj_w;
-                        crop.rect.height = target_h;
-                    } else {
-                        crop.rect.width = clamped_w;
+                    ui.label(egui::RichText::new("X").small().color(TEXT_MUTED));
+                    let rx = ui.add(
+                        egui::DragValue::new(&mut x)
+                            .speed(1.0)
+                            .range(0..=img_w.saturating_sub(1)),
+                    );
+                    ui.label(egui::RichText::new("Y").small().color(TEXT_MUTED));
+                    let ry = ui.add(
+                        egui::DragValue::new(&mut y)
+                            .speed(1.0)
+                            .range(0..=img_h.saturating_sub(1)),
+                    );
+                    ui.label(egui::RichText::new("W").small().color(TEXT_MUTED));
+                    let rw = ui.add(egui::DragValue::new(&mut w).speed(1.0).range(1..=img_w));
+                    ui.label(egui::RichText::new("H").small().color(TEXT_MUTED));
+                    let rh = ui.add(egui::DragValue::new(&mut h).speed(1.0).range(1..=img_h));
+
+                    if rx.changed() || ry.changed() {
+                        rect.x = x.min(img_w.saturating_sub(1));
+                        rect.y = y.min(img_h.saturating_sub(1));
+                        *rect = rect.clamped(img_w, img_h);
+                    } else if rw.changed() {
+                        let max_w = (img_w - rect.x).max(1);
+                        let clamped_w = w.clamp(1, max_w);
+                        if let Some((ar_w, ar_h)) = locked {
+                            let target_h = ((f64::from(clamped_w) * ar_h / ar_w).round() as u32)
+                                .clamp(1, (img_h - rect.y).max(1));
+                            let adj_w = ((f64::from(target_h) * ar_w / ar_h).round() as u32)
+                                .clamp(1, max_w);
+                            rect.width = adj_w;
+                            rect.height = target_h;
+                        } else {
+                            rect.width = clamped_w;
+                        }
+                        *rect = rect.clamped(img_w, img_h);
+                    } else if rh.changed() {
+                        let max_h = (img_h - rect.y).max(1);
+                        let clamped_h = h.clamp(1, max_h);
+                        if let Some((ar_w, ar_h)) = locked {
+                            let target_w = ((f64::from(clamped_h) * ar_w / ar_h).round() as u32)
+                                .clamp(1, (img_w - rect.x).max(1));
+                            let adj_h = ((f64::from(target_w) * ar_h / ar_w).round() as u32)
+                                .clamp(1, max_h);
+                            rect.width = target_w;
+                            rect.height = adj_h;
+                        } else {
+                            rect.height = clamped_h;
+                        }
+                        *rect = rect.clamped(img_w, img_h);
                     }
-                    crop.rect = crop.rect.clamped(img_w, img_h);
-                } else if rh.changed() {
-                    let max_h = (img_h - crop.rect.y).max(1);
-                    let clamped_h = h.clamp(1, max_h);
-                    if let Some((ar_w, ar_h)) = locked {
-                        let target_w = ((f64::from(clamped_h) * ar_w / ar_h).round() as u32)
-                            .clamp(1, (img_w - crop.rect.x).max(1));
-                        let adj_h =
-                            ((f64::from(target_w) * ar_h / ar_w).round() as u32).clamp(1, max_h);
-                        crop.rect.width = target_w;
-                        crop.rect.height = adj_h;
-                    } else {
-                        crop.rect.height = clamped_h;
-                    }
-                    crop.rect = crop.rect.clamped(img_w, img_h);
+                } else {
+                    ui.label(
+                        egui::RichText::new("Drag on image to select crop area")
+                            .small()
+                            .color(TEXT_SECONDARY),
+                    );
                 }
 
                 ui.separator();
@@ -4380,8 +4391,10 @@ fn build_crop_bar(
                         .clicked()
                     {
                         crop.preset = preset;
-                        if let Some((ar_w, ar_h)) = preset.ratio(img_w, img_h, crop.swapped) {
-                            crop.rect = fit_crop_to_aspect(crop.rect, img_w, img_h, ar_w, ar_h);
+                        if let Some(rect) = crop.rect
+                            && let Some((ar_w, ar_h)) = preset.ratio(img_w, img_h, crop.swapped)
+                        {
+                            crop.rect = Some(fit_crop_to_aspect(rect, img_w, img_h, ar_w, ar_h));
                         }
                     }
                 }
@@ -4401,8 +4414,10 @@ fn build_crop_bar(
                 .clicked()
                 {
                     crop.swapped = !crop.swapped;
-                    if let Some((ar_w, ar_h)) = crop.preset.ratio(img_w, img_h, crop.swapped) {
-                        crop.rect = fit_crop_to_aspect(crop.rect, img_w, img_h, ar_w, ar_h);
+                    if let Some(rect) = crop.rect
+                        && let Some((ar_w, ar_h)) = crop.preset.ratio(img_w, img_h, crop.swapped)
+                    {
+                        crop.rect = Some(fit_crop_to_aspect(rect, img_w, img_h, ar_w, ar_h));
                     }
                 }
 
@@ -4414,27 +4429,48 @@ fn build_crop_bar(
                 }
 
                 if ui
-                    .button("Reset")
-                    .on_hover_text("Reset crop to full image")
+                    .button("Full")
+                    .on_hover_text("Select full image")
                     .clicked()
                 {
                     let full = CropRect::full(img_w, img_h);
-                    crop.rect = match crop.preset.ratio(img_w, img_h, crop.swapped) {
+                    crop.rect = Some(match crop.preset.ratio(img_w, img_h, crop.swapped) {
                         Some((ar_w, ar_h)) => fit_crop_to_aspect(full, img_w, img_h, ar_w, ar_h),
                         None => full,
-                    };
+                    });
+                }
+
+                let has_selection = crop.rect.is_some();
+                if ui
+                    .add_enabled(has_selection, egui::Button::new("Clear"))
+                    .on_hover_text("Clear crop selection (Backspace / Delete)")
+                    .clicked()
+                {
+                    crop.rect = None;
+                    crop.drag = None;
                 }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
 
-                    let apply_btn = egui::Button::new(
-                        egui::RichText::new("Apply").strong().color(Color32::WHITE),
-                    )
-                    .fill(ACTIVE_PILL_BG)
-                    .stroke(Stroke::new(1.0, ACCENT));
+                    let apply_btn = egui::Button::new(egui::RichText::new("Apply").strong().color(
+                        if has_selection {
+                            Color32::WHITE
+                        } else {
+                            TEXT_MUTED
+                        },
+                    ))
+                    .fill(if has_selection {
+                        ACTIVE_PILL_BG
+                    } else {
+                        WELL_BG
+                    })
+                    .stroke(Stroke::new(
+                        1.0,
+                        if has_selection { ACCENT } else { BORDER_SUBTLE },
+                    ));
                     if ui
-                        .add(apply_btn)
+                        .add_enabled(has_selection, apply_btn)
                         .on_hover_text("Apply crop in viewer (Enter)")
                         .clicked()
                     {
@@ -4450,7 +4486,7 @@ fn build_crop_bar(
                     }
 
                     if ui
-                        .button("Save...")
+                        .add_enabled(has_selection, egui::Button::new("Save..."))
                         .on_hover_text("Save cropped region directly to a new file")
                         .clicked()
                     {
@@ -4458,7 +4494,7 @@ fn build_crop_bar(
                     }
 
                     if ui
-                        .button("Copy")
+                        .add_enabled(has_selection, egui::Button::new("Copy"))
                         .on_hover_text("Copy cropped region to Clipboard")
                         .clicked()
                     {
@@ -4498,7 +4534,9 @@ fn build_crop_overlay(
     let Some(crop) = &mut state.crop else {
         return;
     };
-    crop.rect = crop.rect.clamped(img_w, img_h);
+    if let Some(r) = crop.rect {
+        crop.rect = Some(r.clamped(img_w, img_h));
+    }
 
     let ppp = ui.ctx().pixels_per_point();
     let (surf_w, surf_h) =
@@ -4527,18 +4565,20 @@ fn build_crop_overlay(
         return;
     };
 
-    let p0 = mapping.image_to_screen(crop.rect.x as f32, crop.rect.y as f32);
-    let p1 = mapping.image_to_screen(
-        (crop.rect.x + crop.rect.width) as f32,
-        (crop.rect.y + crop.rect.height) as f32,
-    );
-    let mut crop_screen = Rect::from_min_max(Pos2::new(p0[0], p0[1]), Pos2::new(p1[0], p1[1]));
+    let to_screen_rect = |r: CropRect| {
+        let p0 = mapping.image_to_screen(r.x as f32, r.y as f32);
+        let p1 = mapping.image_to_screen((r.x + r.width) as f32, (r.y + r.height) as f32);
+        Rect::from_min_max(Pos2::new(p0[0], p0[1]), Pos2::new(p1[0], p1[1]))
+    };
+    let mut crop_screen = crop.rect.map(to_screen_rect);
 
-    // Handle pointer interaction when unobstructed by menus/modals and not Space-panning.
+    // Hit-test immediately on primary press origin so fast drags never miss handles or start shifted.
     let menu_open = state.context_menu_pos.is_some() || egui::Popup::is_any_open(ui.ctx());
     let space_down = ui.input(|i| i.key_down(egui::Key::Space));
     let shift_down = ui.input(|i| i.modifiers.shift);
+    let primary_pressed = ui.input(|i| i.pointer.button_pressed(egui::PointerButton::Primary));
     let primary_down = ui.input(|i| i.pointer.button_down(egui::PointerButton::Primary));
+    let press_origin = ui.input(|i| i.pointer.press_origin());
 
     if !has_modal && !menu_open {
         let pointer_pos = ui
@@ -4554,13 +4594,15 @@ fn build_crop_overlay(
                 crop.drag = None;
             }
         } else {
-            if surface_response.drag_started_by(egui::PointerButton::Primary)
-                && let Some(pos) = pointer_pos
-                && viewport_rect.contains(pos)
+            if primary_pressed
+                && surface_response.is_pointer_button_down_on()
+                && let Some(raw_pos) = press_origin.or(pointer_pos)
+                && viewport_rect.contains(raw_pos)
             {
-                let start_px = mapping.screen_to_image(pos.x, pos.y);
-                let handle =
-                    detect_crop_handle(pos, crop_screen).unwrap_or(CropHandle::NewSelection {
+                let start_px = mapping.screen_to_image(raw_pos.x, raw_pos.y);
+                let handle = crop_screen
+                    .and_then(|cs| detect_crop_handle(raw_pos, cs))
+                    .unwrap_or(CropHandle::NewSelection {
                         anchor: [
                             start_px[0].clamp(0.0, img_w as f32),
                             start_px[1].clamp(0.0, img_h as f32),
@@ -4568,49 +4610,61 @@ fn build_crop_overlay(
                     });
                 crop.drag = Some(CropDragState {
                     handle,
+                    press_screen: raw_pos,
                     start_px,
                     start_rect: crop.rect,
+                    moved: false,
                 });
             }
 
-            if let Some(drag) = crop.drag
-                && primary_down
-                && let Some(pos) = pointer_pos
+            if primary_down
+                && let Some(mut drag) = crop.drag
+                && let Some(cur_pos) = pointer_pos
             {
-                let cur_px = mapping.screen_to_image(pos.x, pos.y);
-                let effective_ratio = if shift_down {
-                    match crop.preset {
-                        CropAspectPreset::Free => Some((1.0, 1.0)),
-                        _ => None,
-                    }
-                } else {
-                    crop.preset.ratio(img_w, img_h, crop.swapped)
-                };
-                crop.rect = apply_crop_drag(
-                    drag.start_rect,
-                    drag.handle,
-                    drag.start_px,
-                    cur_px,
-                    img_w,
-                    img_h,
-                    effective_ratio,
-                );
-                let np0 = mapping.image_to_screen(crop.rect.x as f32, crop.rect.y as f32);
-                let np1 = mapping.image_to_screen(
-                    (crop.rect.x + crop.rect.width) as f32,
-                    (crop.rect.y + crop.rect.height) as f32,
-                );
-                crop_screen =
-                    Rect::from_min_max(Pos2::new(np0[0], np0[1]), Pos2::new(np1[0], np1[1]));
+                let is_new = matches!(drag.handle, CropHandle::NewSelection { .. });
+                if !drag.moved && (!is_new || (cur_pos - drag.press_screen).length() >= 2.0) {
+                    drag.moved = true;
+                }
+                if drag.moved {
+                    let cur_px = mapping.screen_to_image(cur_pos.x, cur_pos.y);
+                    let effective_ratio = if shift_down {
+                        match crop.preset {
+                            CropAspectPreset::Free => Some((1.0, 1.0)),
+                            _ => None,
+                        }
+                    } else {
+                        crop.preset.ratio(img_w, img_h, crop.swapped)
+                    };
+                    let base = drag
+                        .start_rect
+                        .unwrap_or_else(|| CropRect::full(img_w, img_h));
+                    let next_rect = apply_crop_drag(
+                        base,
+                        drag.handle,
+                        drag.start_px,
+                        cur_px,
+                        img_w,
+                        img_h,
+                        effective_ratio,
+                    );
+                    crop.rect = Some(next_rect);
+                    crop_screen = Some(to_screen_rect(next_rect));
+                }
+                crop.drag = Some(drag);
             }
 
-            if surface_response.drag_stopped() || !primary_down {
-                crop.drag = None;
+            if !primary_down
+                && let Some(drag) = crop.drag.take()
+                && matches!(drag.handle, CropHandle::NewSelection { .. })
+                && !drag.moved
+            {
+                crop.rect = None;
+                crop_screen = None;
             }
 
             if surface_response.double_clicked_by(egui::PointerButton::Primary)
                 && let Some(pos) = pointer_pos
-                && crop_screen.contains(pos)
+                && crop_screen.is_some_and(|cs| cs.contains(pos))
             {
                 actions.push(UiAction::ApplyCrop);
             }
@@ -4621,7 +4675,7 @@ fn build_crop_overlay(
             } else if surface_response.hovered()
                 && let Some(pos) = pointer_pos
             {
-                let hover_handle = detect_crop_handle(pos, crop_screen);
+                let hover_handle = crop_screen.and_then(|cs| detect_crop_handle(pos, cs));
                 ui.ctx()
                     .set_cursor_icon(cursor_for_crop_handle(hover_handle));
             }
@@ -4630,9 +4684,13 @@ fn build_crop_overlay(
         crop.drag = None;
     }
 
-    // Draw dimmed outer scrim, border, thirds grid, handles, and live dimensions badge.
+    let (Some(rect_px), Some(crop_screen)) = (crop.rect, crop_screen) else {
+        return;
+    };
+
+    // Draw dimmed outer scrim, border, thirds grid, 8 square handles, and live dimensions badge.
     let painter = ui.painter_at(viewport_rect);
-    let scrim = Color32::from_rgba_unmultiplied(8, 10, 13, 155);
+    let scrim = Color32::from_rgba_unmultiplied(8, 10, 13, 145);
     let clip = crop_screen.intersect(viewport_rect);
 
     if clip.is_positive() {
@@ -4680,17 +4738,17 @@ fn build_crop_overlay(
         painter.rect_filled(viewport_rect, 0.0, scrim);
     }
 
-    // Crisp outer halo + inner white border.
+    // Crisp dual-contrast border visible on both bright and dark images.
     painter.rect_stroke(
         crop_screen,
         0.0,
-        Stroke::new(2.5, Color32::from_rgba_unmultiplied(0, 0, 0, 150)),
+        Stroke::new(2.0, Color32::from_rgba_unmultiplied(0, 0, 0, 175)),
         egui::StrokeKind::Outside,
     );
     painter.rect_stroke(
         crop_screen,
         0.0,
-        Stroke::new(1.5, Color32::from_rgb(244, 247, 252)),
+        Stroke::new(1.25, Color32::from_rgb(246, 248, 252)),
         egui::StrokeKind::Middle,
     );
 
@@ -4716,70 +4774,34 @@ fn build_crop_overlay(
         }
     }
 
-    // 8 handles: corner L-brackets + side center bars.
-    let corner_len = 13.0f32
-        .min(crop_screen.width() * 0.35)
-        .min(crop_screen.height() * 0.35);
-    let handle_fg = Stroke::new(3.0, Color32::WHITE);
-    let handle_bg = Stroke::new(5.0, Color32::from_rgba_unmultiplied(0, 0, 0, 175));
-    if corner_len >= 4.0 {
-        let c_pts = [
-            (
-                Pos2::new(crop_screen.min.x, crop_screen.min.y + corner_len),
-                Pos2::new(crop_screen.min.x, crop_screen.min.y),
-                Pos2::new(crop_screen.min.x + corner_len, crop_screen.min.y),
-            ),
-            (
-                Pos2::new(crop_screen.max.x - corner_len, crop_screen.min.y),
-                Pos2::new(crop_screen.max.x, crop_screen.min.y),
-                Pos2::new(crop_screen.max.x, crop_screen.min.y + corner_len),
-            ),
-            (
-                Pos2::new(crop_screen.max.x, crop_screen.max.y - corner_len),
-                Pos2::new(crop_screen.max.x, crop_screen.max.y),
-                Pos2::new(crop_screen.max.x - corner_len, crop_screen.max.y),
-            ),
-            (
-                Pos2::new(crop_screen.min.x + corner_len, crop_screen.max.y),
-                Pos2::new(crop_screen.min.x, crop_screen.max.y),
-                Pos2::new(crop_screen.min.x, crop_screen.max.y - corner_len),
-            ),
-        ];
-        for (a, b, c) in c_pts {
-            painter.line_segment([a, b], handle_bg);
-            painter.line_segment([b, c], handle_bg);
-            painter.line_segment([a, b], handle_fg);
-            painter.line_segment([b, c], handle_fg);
-        }
-    }
-
-    let edge_half_w = 9.0f32.min(crop_screen.width() * 0.22);
-    let edge_half_h = 9.0f32.min(crop_screen.height() * 0.22);
-    if edge_half_w >= 4.0 {
-        let cx = crop_screen.center().x;
-        for ey in [crop_screen.min.y, crop_screen.max.y] {
-            let seg = [
-                Pos2::new(cx - edge_half_w, ey),
-                Pos2::new(cx + edge_half_w, ey),
-            ];
-            painter.line_segment(seg, handle_bg);
-            painter.line_segment(seg, handle_fg);
-        }
-    }
-    if edge_half_h >= 4.0 {
-        let cy = crop_screen.center().y;
-        for ex in [crop_screen.min.x, crop_screen.max.x] {
-            let seg = [
-                Pos2::new(ex, cy - edge_half_h),
-                Pos2::new(ex, cy + edge_half_h),
-            ];
-            painter.line_segment(seg, handle_bg);
-            painter.line_segment(seg, handle_fg);
-        }
+    // 8 distinct crisp square handles (4 corners + 4 edge midpoints).
+    let cx = crop_screen.center().x;
+    let cy = crop_screen.center().y;
+    let handle_points = [
+        Pos2::new(crop_screen.min.x, crop_screen.min.y),
+        Pos2::new(cx, crop_screen.min.y),
+        Pos2::new(crop_screen.max.x, crop_screen.min.y),
+        Pos2::new(crop_screen.max.x, cy),
+        Pos2::new(crop_screen.max.x, crop_screen.max.y),
+        Pos2::new(cx, crop_screen.max.y),
+        Pos2::new(crop_screen.min.x, crop_screen.max.y),
+        Pos2::new(crop_screen.min.x, cy),
+    ];
+    let handle_size = Vec2::splat(7.0);
+    let handle_outline = Stroke::new(1.25, Color32::from_rgb(20, 22, 27));
+    for center in handle_points {
+        let h_rect = Rect::from_center_size(center, handle_size);
+        painter.rect(
+            h_rect,
+            0.0,
+            Color32::WHITE,
+            handle_outline,
+            egui::StrokeKind::Outside,
+        );
     }
 
     // Floating W x H pill badge near top-left of selection.
-    let badge_text = format!("{} × {}", crop.rect.width, crop.rect.height);
+    let badge_text = format!("{} × {}", rect_px.width, rect_px.height);
     let font = FontId::new(11.5, FontFamily::Proportional);
     let galley = painter.layout_no_wrap(badge_text, font, Color32::WHITE);
     let pill_size = galley.size() + Vec2::new(12.0, 6.0);
@@ -4808,40 +4830,78 @@ fn build_crop_overlay(
 }
 
 fn detect_crop_handle(pos: Pos2, crop_rect: Rect) -> Option<CropHandle> {
-    let c_hit = 11.0;
-    let e_hit = 8.0;
+    let corner_r = 10.0f32;
+    let mid_r = 10.0f32;
+    let edge_band = 6.0f32;
 
-    let near_left = (pos.x - crop_rect.min.x).abs() <= c_hit;
-    let near_right = (pos.x - crop_rect.max.x).abs() <= c_hit;
-    let near_top = (pos.y - crop_rect.min.y).abs() <= c_hit;
-    let near_bottom = (pos.y - crop_rect.max.y).abs() <= c_hit;
+    let corners = [
+        (CropHandle::NW, Pos2::new(crop_rect.min.x, crop_rect.min.y)),
+        (CropHandle::NE, Pos2::new(crop_rect.max.x, crop_rect.min.y)),
+        (CropHandle::SE, Pos2::new(crop_rect.max.x, crop_rect.max.y)),
+        (CropHandle::SW, Pos2::new(crop_rect.min.x, crop_rect.max.y)),
+    ];
+    let mut best_corner: Option<(CropHandle, f32)> = None;
+    for (handle, pt) in corners {
+        let dx = pos.x - pt.x;
+        let dy = pos.y - pt.y;
+        let d2 = dx * dx + dy * dy;
+        if dx.abs() <= corner_r
+            && dy.abs() <= corner_r
+            && best_corner.is_none_or(|(_, best)| d2 < best)
+        {
+            best_corner = Some((handle, d2));
+        }
+    }
+    if let Some((handle, _)) = best_corner {
+        return Some(handle);
+    }
 
-    if near_left && near_top {
-        return Some(CropHandle::NW);
+    let cx = crop_rect.center().x;
+    let cy = crop_rect.center().y;
+    let mids = [
+        (CropHandle::N, Pos2::new(cx, crop_rect.min.y)),
+        (CropHandle::E, Pos2::new(crop_rect.max.x, cy)),
+        (CropHandle::S, Pos2::new(cx, crop_rect.max.y)),
+        (CropHandle::W, Pos2::new(crop_rect.min.x, cy)),
+    ];
+    let mut best_mid: Option<(CropHandle, f32)> = None;
+    for (handle, pt) in mids {
+        let dx = pos.x - pt.x;
+        let dy = pos.y - pt.y;
+        let d2 = dx * dx + dy * dy;
+        if dx.abs() <= mid_r && dy.abs() <= mid_r && best_mid.is_none_or(|(_, best)| d2 < best) {
+            best_mid = Some((handle, d2));
+        }
     }
-    if near_right && near_top {
-        return Some(CropHandle::NE);
-    }
-    if near_right && near_bottom {
-        return Some(CropHandle::SE);
-    }
-    if near_left && near_bottom {
-        return Some(CropHandle::SW);
+    if let Some((handle, _)) = best_mid {
+        return Some(handle);
     }
 
-    let in_x_span = pos.x >= crop_rect.min.x - e_hit && pos.x <= crop_rect.max.x + e_hit;
-    let in_y_span = pos.y >= crop_rect.min.y - e_hit && pos.y <= crop_rect.max.y + e_hit;
-    if in_x_span && (pos.y - crop_rect.min.y).abs() <= e_hit {
-        return Some(CropHandle::N);
+    let in_x_span = pos.x >= crop_rect.min.x && pos.x <= crop_rect.max.x;
+    let in_y_span = pos.y >= crop_rect.min.y && pos.y <= crop_rect.max.y;
+    let mut best_edge: Option<(CropHandle, f32)> = None;
+    if in_x_span {
+        let dn = (pos.y - crop_rect.min.y).abs();
+        if dn <= edge_band {
+            best_edge = Some((CropHandle::N, dn));
+        }
+        let ds = (pos.y - crop_rect.max.y).abs();
+        if ds <= edge_band && best_edge.is_none_or(|(_, b)| ds < b) {
+            best_edge = Some((CropHandle::S, ds));
+        }
     }
-    if in_x_span && (pos.y - crop_rect.max.y).abs() <= e_hit {
-        return Some(CropHandle::S);
+    if in_y_span {
+        let dw = (pos.x - crop_rect.min.x).abs();
+        if dw <= edge_band && best_edge.is_none_or(|(_, b)| dw < b) {
+            best_edge = Some((CropHandle::W, dw));
+        }
+        let de = (pos.x - crop_rect.max.x).abs();
+        if de <= edge_band && best_edge.is_none_or(|(_, b)| de < b) {
+            best_edge = Some((CropHandle::E, de));
+        }
     }
-    if in_y_span && (pos.x - crop_rect.min.x).abs() <= e_hit {
-        return Some(CropHandle::W);
-    }
-    if in_y_span && (pos.x - crop_rect.max.x).abs() <= e_hit {
-        return Some(CropHandle::E);
+    if let Some((handle, _)) = best_edge {
+        return Some(handle);
     }
 
     if crop_rect.contains(pos) {
@@ -5441,5 +5501,74 @@ pub fn format_file_size(bytes: u64) -> String {
         format!("{:.1} KB", b / KIB)
     } else {
         format!("{bytes} B")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use egui::{Pos2, Rect};
+
+    use super::detect_crop_handle;
+    use crate::ops::CropHandle;
+
+    #[test]
+    fn crop_handle_hit_test_picks_nearest_corner_and_edge_even_on_small_rects() {
+        let large = Rect::from_min_max(Pos2::new(100.0, 100.0), Pos2::new(400.0, 300.0));
+        assert_eq!(
+            detect_crop_handle(Pos2::new(100.0, 100.0), large),
+            Some(CropHandle::NW)
+        );
+        assert_eq!(
+            detect_crop_handle(Pos2::new(250.0, 100.0), large),
+            Some(CropHandle::N)
+        );
+        assert_eq!(
+            detect_crop_handle(Pos2::new(400.0, 100.0), large),
+            Some(CropHandle::NE)
+        );
+        assert_eq!(
+            detect_crop_handle(Pos2::new(400.0, 200.0), large),
+            Some(CropHandle::E)
+        );
+        assert_eq!(
+            detect_crop_handle(Pos2::new(400.0, 300.0), large),
+            Some(CropHandle::SE)
+        );
+        assert_eq!(
+            detect_crop_handle(Pos2::new(250.0, 300.0), large),
+            Some(CropHandle::S)
+        );
+        assert_eq!(
+            detect_crop_handle(Pos2::new(100.0, 300.0), large),
+            Some(CropHandle::SW)
+        );
+        assert_eq!(
+            detect_crop_handle(Pos2::new(100.0, 200.0), large),
+            Some(CropHandle::W)
+        );
+        assert_eq!(
+            detect_crop_handle(Pos2::new(250.0, 200.0), large),
+            Some(CropHandle::Move)
+        );
+        assert_eq!(detect_crop_handle(Pos2::new(20.0, 20.0), large), None);
+
+        // On a small 12x12 box where corner radii overlap, clicking SE picks SE rather than NW.
+        let small = Rect::from_min_max(Pos2::new(100.0, 100.0), Pos2::new(112.0, 112.0));
+        assert_eq!(
+            detect_crop_handle(Pos2::new(113.0, 113.0), small),
+            Some(CropHandle::SE)
+        );
+        assert_eq!(
+            detect_crop_handle(Pos2::new(99.0, 99.0), small),
+            Some(CropHandle::NW)
+        );
+        assert_eq!(
+            detect_crop_handle(Pos2::new(113.0, 99.0), small),
+            Some(CropHandle::NE)
+        );
+        assert_eq!(
+            detect_crop_handle(Pos2::new(99.0, 113.0), small),
+            Some(CropHandle::SW)
+        );
     }
 }

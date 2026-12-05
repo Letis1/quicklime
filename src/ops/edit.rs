@@ -253,40 +253,40 @@ pub fn apply_crop_drag(
             let dx = f64::from(current_px[0]) - f64::from(start_px[0]);
             let dy = f64::from(current_px[1]) - f64::from(start_px[1]);
 
-            let (mut x0, mut y0, mut x1, mut y1) = (sx0, sy0, sx1, sy1);
-            match edge_or_corner {
-                CropHandle::NW => {
-                    x0 = (sx0 + dx).clamp(0.0, sx1 - 1.0);
-                    y0 = (sy0 + dy).clamp(0.0, sy1 - 1.0);
-                }
-                CropHandle::N => {
-                    y0 = (sy0 + dy).clamp(0.0, sy1 - 1.0);
-                }
-                CropHandle::NE => {
-                    x1 = (sx1 + dx).clamp(sx0 + 1.0, iw);
-                    y0 = (sy0 + dy).clamp(0.0, sy1 - 1.0);
-                }
-                CropHandle::E => {
-                    x1 = (sx1 + dx).clamp(sx0 + 1.0, iw);
-                }
-                CropHandle::SE => {
-                    x1 = (sx1 + dx).clamp(sx0 + 1.0, iw);
-                    y1 = (sy1 + dy).clamp(sy0 + 1.0, ih);
-                }
-                CropHandle::S => {
-                    y1 = (sy1 + dy).clamp(sy0 + 1.0, ih);
-                }
-                CropHandle::SW => {
-                    x0 = (sx0 + dx).clamp(0.0, sx1 - 1.0);
-                    y1 = (sy1 + dy).clamp(sy0 + 1.0, ih);
-                }
-                CropHandle::W => {
-                    x0 = (sx0 + dx).clamp(0.0, sx1 - 1.0);
-                }
-                CropHandle::Move | CropHandle::NewSelection { .. } => unreachable!(),
-            }
-
             if let Some((rw, rh)) = locked_ratio {
+                let (mut x0, mut y0, mut x1, mut y1) = (sx0, sy0, sx1, sy1);
+                match edge_or_corner {
+                    CropHandle::NW => {
+                        x0 = (sx0 + dx).clamp(0.0, sx1 - 1.0);
+                        y0 = (sy0 + dy).clamp(0.0, sy1 - 1.0);
+                    }
+                    CropHandle::N => {
+                        y0 = (sy0 + dy).clamp(0.0, sy1 - 1.0);
+                    }
+                    CropHandle::NE => {
+                        x1 = (sx1 + dx).clamp(sx0 + 1.0, iw);
+                        y0 = (sy0 + dy).clamp(0.0, sy1 - 1.0);
+                    }
+                    CropHandle::E => {
+                        x1 = (sx1 + dx).clamp(sx0 + 1.0, iw);
+                    }
+                    CropHandle::SE => {
+                        x1 = (sx1 + dx).clamp(sx0 + 1.0, iw);
+                        y1 = (sy1 + dy).clamp(sy0 + 1.0, ih);
+                    }
+                    CropHandle::S => {
+                        y1 = (sy1 + dy).clamp(sy0 + 1.0, ih);
+                    }
+                    CropHandle::SW => {
+                        x0 = (sx0 + dx).clamp(0.0, sx1 - 1.0);
+                        y1 = (sy1 + dy).clamp(sy0 + 1.0, ih);
+                    }
+                    CropHandle::W => {
+                        x0 = (sx0 + dx).clamp(0.0, sx1 - 1.0);
+                    }
+                    CropHandle::Move | CropHandle::NewSelection { .. } => unreachable!(),
+                }
+
                 let target = (rw / rh.max(f64::EPSILON)).max(f64::EPSILON);
                 match edge_or_corner {
                     CropHandle::N | CropHandle::S => {
@@ -356,19 +356,74 @@ pub fn apply_crop_drag(
                     }
                     CropHandle::Move | CropHandle::NewSelection { .. } => unreachable!(),
                 }
-            }
 
-            let out_x = x0.round().clamp(0.0, iw - 1.0) as u32;
-            let out_y = y0.round().clamp(0.0, ih - 1.0) as u32;
-            let out_w = (x1.round() as u32).saturating_sub(out_x).max(1);
-            let out_h = (y1.round() as u32).saturating_sub(out_y).max(1);
-            CropRect {
-                x: out_x,
-                y: out_y,
-                width: out_w,
-                height: out_h,
+                let out_x = x0.round().clamp(0.0, iw - 1.0) as u32;
+                let out_y = y0.round().clamp(0.0, ih - 1.0) as u32;
+                let out_w = (x1.round() as u32).saturating_sub(out_x).max(1);
+                let out_h = (y1.round() as u32).saturating_sub(out_y).max(1);
+                CropRect {
+                    x: out_x,
+                    y: out_y,
+                    width: out_w,
+                    height: out_h,
+                }
+                .clamped(img_w, img_h)
+            } else {
+                // Freeform handles anchor the opposite side and allow flipping smoothly across it.
+                let (x0, x1) = match edge_or_corner {
+                    CropHandle::NW | CropHandle::W | CropHandle::SW => {
+                        let moved = (sx0 + dx).clamp(0.0, iw);
+                        (moved.min(sx1), moved.max(sx1))
+                    }
+                    CropHandle::NE | CropHandle::E | CropHandle::SE => {
+                        let moved = (sx1 + dx).clamp(0.0, iw);
+                        (sx0.min(moved), sx0.max(moved))
+                    }
+                    CropHandle::N | CropHandle::S => (sx0, sx1),
+                    CropHandle::Move | CropHandle::NewSelection { .. } => unreachable!(),
+                };
+                let (y0, y1) = match edge_or_corner {
+                    CropHandle::NW | CropHandle::N | CropHandle::NE => {
+                        let moved = (sy0 + dy).clamp(0.0, ih);
+                        (moved.min(sy1), moved.max(sy1))
+                    }
+                    CropHandle::SW | CropHandle::S | CropHandle::SE => {
+                        let moved = (sy1 + dy).clamp(0.0, ih);
+                        (sy0.min(moved), sy0.max(moved))
+                    }
+                    CropHandle::E | CropHandle::W => (sy0, sy1),
+                    CropHandle::Move | CropHandle::NewSelection { .. } => unreachable!(),
+                };
+
+                let mut out_x = x0.round().clamp(0.0, iw - 1.0) as u32;
+                let mut out_x1 = x1.round().clamp(0.0, iw) as u32;
+                if out_x1 <= out_x {
+                    if out_x1 < img_w {
+                        out_x1 = out_x + 1;
+                    } else {
+                        out_x = img_w.saturating_sub(1);
+                        out_x1 = img_w;
+                    }
+                }
+                let mut out_y = y0.round().clamp(0.0, ih - 1.0) as u32;
+                let mut out_y1 = y1.round().clamp(0.0, ih) as u32;
+                if out_y1 <= out_y {
+                    if out_y1 < img_h {
+                        out_y1 = out_y + 1;
+                    } else {
+                        out_y = img_h.saturating_sub(1);
+                        out_y1 = img_h;
+                    }
+                }
+
+                CropRect {
+                    x: out_x,
+                    y: out_y,
+                    width: (out_x1 - out_x).max(1),
+                    height: (out_y1 - out_y).max(1),
+                }
+                .clamped(img_w, img_h)
             }
-            .clamped(img_w, img_h)
         }
     }
 }
@@ -873,6 +928,47 @@ mod tests {
             600,
         );
         assert_eq!((nudged.x, nudged.y), (0, 15));
+
+        // Dragging SE past NW flips cleanly into the top-left quadrant in freeform mode.
+        let flipped = apply_crop_drag(
+            CropRect {
+                x: 200,
+                y: 200,
+                width: 100,
+                height: 80,
+            },
+            CropHandle::SE,
+            [300.0, 280.0],
+            [120.0, 140.0],
+            800,
+            600,
+            None,
+        );
+        assert_eq!(
+            flipped,
+            CropRect {
+                x: 120,
+                y: 140,
+                width: 80,
+                height: 60
+            }
+        );
+
+        // NewSelection in negative quadrant with 1:1 lock clamps neatly inside image bounds.
+        let drawn_neg = apply_crop_drag(
+            CropRect::full(800, 600),
+            CropHandle::NewSelection {
+                anchor: [100.0, 120.0],
+            },
+            [100.0, 120.0],
+            [20.0, 60.0],
+            800,
+            600,
+            Some((1.0, 1.0)),
+        );
+        assert_eq!(drawn_neg.width, drawn_neg.height);
+        assert_eq!(drawn_neg.x + drawn_neg.width, 100);
+        assert_eq!(drawn_neg.y + drawn_neg.height, 120);
     }
 
     #[test]

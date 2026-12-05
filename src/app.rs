@@ -21,7 +21,7 @@ use crate::codec::{
     encode_rgba_to_format, write_file_atomic,
 };
 use crate::ops::{
-    CropRect, DeletedFileRecord, EditSession, FileUndoStack, ResizeFilter, crop_rgba, dirs_match,
+    DeletedFileRecord, EditSession, FileUndoStack, ResizeFilter, crop_rgba, dirs_match,
     flip_horizontal, flip_vertical, next_index_after_delete, nudge_crop_rect, resize_rgba,
     rotate_90_ccw, rotate_90_cw, rotate_180, validate_rename_filename,
 };
@@ -1483,7 +1483,7 @@ impl QuicklimeApp {
 
         self.ui_state.image_dimensions = Some((frame.width, frame.height));
         if let Some(crop) = &mut self.ui_state.crop {
-            crop.rect = CropRect::full(frame.width, frame.height);
+            crop.rect = None;
             crop.drag = None;
         }
         self.active_displayed_frame = Some(frame);
@@ -1546,12 +1546,12 @@ impl QuicklimeApp {
             self.cancel_crop_mode();
             return;
         }
-        let Some((w, h)) = self.ui_state.image_dimensions else {
+        if self.ui_state.image_dimensions.is_none() {
             return;
-        };
+        }
         self.anim.playing = false;
         self.ui_state.anim_playing = false;
-        self.ui_state.crop = Some(CropUiState::full(w, h));
+        self.ui_state.crop = Some(CropUiState::empty());
         self.request_redraw();
     }
 
@@ -1561,10 +1561,16 @@ impl QuicklimeApp {
     }
 
     fn apply_crop(&mut self) {
-        let Some(crop) = self.ui_state.crop.take() else {
+        let Some(crop) = &self.ui_state.crop else {
             return;
         };
-        let rect = crop.rect;
+        let Some(rect) = crop.rect else {
+            self.ui_state
+                .show_toast("Drag on image to select crop area", Duration::from_secs(2));
+            self.request_redraw();
+            return;
+        };
+        self.ui_state.crop = None;
         let dims = (rect.width, rect.height);
         self.apply_pixel_transform(&format!("Cropped to {}×{}", dims.0, dims.1), |frame| {
             crop_rgba(frame, rect)
@@ -1572,10 +1578,9 @@ impl QuicklimeApp {
     }
 
     fn crop_to_clipboard(&mut self) {
-        let Some(crop) = self.ui_state.crop.as_ref() else {
+        let Some(rect) = self.ui_state.crop.as_ref().and_then(|c| c.rect) else {
             return;
         };
-        let rect = crop.rect;
         let Some(frame) = self.active_frame_for_edit() else {
             return;
         };
@@ -1600,10 +1605,9 @@ impl QuicklimeApp {
     }
 
     fn crop_to_file(&mut self) {
-        let Some(crop) = self.ui_state.crop.as_ref() else {
+        let Some(rect) = self.ui_state.crop.as_ref().and_then(|c| c.rect) else {
             return;
         };
-        let rect = crop.rect;
         let Some(frame) = self.active_frame_for_edit() else {
             return;
         };
@@ -3985,25 +3989,34 @@ impl QuicklimeApp {
                     let resize_edge = self.modifiers.shift_key();
                     if let Some((img_w, img_h)) = self.ui_state.image_dimensions
                         && let Some(crop) = &mut self.ui_state.crop
+                        && let Some(rect) = crop.rect
                     {
-                        crop.rect = nudge_crop_rect(crop.rect, dx, dy, resize_edge, img_w, img_h);
+                        let mut next = nudge_crop_rect(rect, dx, dy, resize_edge, img_w, img_h);
                         if resize_edge
                             && let Some((rw, rh)) = crop.preset.ratio(img_w, img_h, crop.swapped)
                         {
-                            crop.rect =
-                                crate::ops::fit_crop_to_aspect(crop.rect, img_w, img_h, rw, rh);
+                            next = crate::ops::fit_crop_to_aspect(next, img_w, img_h, rw, rh);
                         }
+                        crop.rect = Some(next);
+                        self.request_redraw();
+                    }
+                    return true;
+                }
+                KeyCode::Backspace | KeyCode::Delete if !key_event.repeat => {
+                    if let Some(crop) = &mut self.ui_state.crop
+                        && crop.rect.is_some()
+                    {
+                        crop.rect = None;
+                        crop.drag = None;
                         self.request_redraw();
                     }
                     return true;
                 }
                 KeyCode::Space
-                | KeyCode::Backspace
                 | KeyCode::PageUp
                 | KeyCode::PageDown
                 | KeyCode::Home
                 | KeyCode::End
-                | KeyCode::Delete
                 | KeyCode::F2 => {
                     return false;
                 }

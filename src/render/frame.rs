@@ -1246,12 +1246,12 @@ mod tests {
             edit_dirty: true,
             can_save_in_place: true,
             crop: Some(CropUiState {
-                rect: CropRect {
+                rect: Some(CropRect {
                     x: 80,
                     y: 45,
                     width: 320,
                     height: 220,
-                },
+                }),
                 preset: CropAspectPreset::Free,
                 swapped: false,
                 show_thirds: true,
