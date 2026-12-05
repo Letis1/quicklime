@@ -15,6 +15,7 @@ use winit::window::{Fullscreen, Window, WindowId};
 use crate::cache::{
     CacheKey, DEFAULT_CACHE_BUDGET_BYTES, DecodeError, ImageCache, SourceId, cache_key_for,
 };
+use crate::codec::stream::AnimationStreamPlayer;
 use crate::codec::{DecodedFrame, DecodedImage, LoopCount};
 use crate::ops::{
     DeletedFileRecord, FileUndoStack, dirs_match, next_index_after_delete, validate_rename_filename,
@@ -45,6 +46,7 @@ const ZOOM_STEP_FACTOR: f32 = 1.18;
 #[derive(Debug, Clone, Copy)]
 pub enum AppEvent {
     DecodeReady,
+    AnimFrameReady,
     SourceOpened,
     OpenFileDialog,
     StartDragOut,
@@ -216,8 +218,22 @@ impl AnimPlayback {
 
     /// Toggles playback, restarting from frame 0 if a finite animation already completed.
     /// Returns true if `frame_index` jumped back to 0.
+    #[allow(dead_code)]
     fn toggle_play(&mut self, now: Instant, frames: &[DecodedFrame]) -> bool {
-        if frames.len() <= 1 {
+        let delay = frames
+            .get(self.frame_index)
+            .map(|f| f.delay)
+            .unwrap_or(Duration::from_millis(100));
+        self.toggle_play_with_delay(now, frames.len(), delay)
+    }
+
+    fn toggle_play_with_delay(
+        &mut self,
+        now: Instant,
+        frame_count: usize,
+        current_delay: Duration,
+    ) -> bool {
+        if frame_count <= 1 {
             return false;
         }
         if self.playing {
@@ -236,8 +252,22 @@ impl AnimPlayback {
         };
 
         self.playing = true;
-        self.next_frame_at = Some(now + frames[self.frame_index].delay);
+        self.next_frame_at = Some(now + current_delay);
         restarted
+    }
+
+    fn next_stream_target(&self, total_frames: usize, loop_count: LoopCount) -> Option<usize> {
+        let next_idx = self.frame_index + 1;
+        if next_idx >= total_frames {
+            if let LoopCount::Finite(max_loops) = loop_count
+                && self.loops_done + 1 >= max_loops
+            {
+                return None;
+            }
+            Some(0)
+        } else {
+            Some(next_idx)
+        }
     }
 
     fn step(&mut self, delta: isize, frame_count: usize) {
@@ -284,10 +314,16 @@ impl GpuState {
         })
         .map_err(|err| format!("failed to find a suitable GPU adapter: {err}"))?;
 
+        let adapter_limits = adapter.limits();
+        let limits = wgpu::Limits {
+            max_texture_dimension_2d: adapter_limits.max_texture_dimension_2d.min(16_384),
+            ..wgpu::Limits::default()
+        };
+
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("quicklime_device"),
             required_features: wgpu::Features::empty(),
-            required_limits: wgpu::Limits::default(),
+            required_limits: limits,
             experimental_features: wgpu::ExperimentalFeatures::disabled(),
             memory_hints: wgpu::MemoryHints::Performance,
             trace: wgpu::Trace::Off,
@@ -383,6 +419,9 @@ pub struct QuicklimeApp {
     active_index: usize,
     active_entry_id: Option<EntryId>,
     active_image: Option<Arc<DecodedImage>>,
+    active_displayed_frame: Option<Arc<DecodedFrame>>,
+    anim_stream: Option<AnimationStreamPlayer>,
+    anim_waiting_frame: Option<usize>,
     anim: AnimPlayback,
     base_zoom_mode: ZoomMode,
     zoom_mode: ZoomMode,
@@ -466,6 +505,9 @@ impl QuicklimeApp {
             active_index: 0,
             active_entry_id: None,
             active_image: None,
+            active_displayed_frame: None,
+            anim_stream: None,
+            anim_waiting_frame: None,
             anim: AnimPlayback::default(),
             base_zoom_mode: loaded_settings.zoom_mode,
             zoom_mode: loaded_settings.zoom_mode,
@@ -775,8 +817,7 @@ impl QuicklimeApp {
 
         if is_empty {
             self.active_entry_id = None;
-            self.active_image = None;
-            self.anim = AnimPlayback::default();
+            self.clear_active_media();
             self.ui_state.active_path = empty_folder_path;
             self.ui_state.display_name = None;
             self.ui_state.entry_index = 0;
@@ -838,8 +879,7 @@ impl QuicklimeApp {
         self.active_archive_path = None;
         self.active_index = 0;
         self.active_entry_id = None;
-        self.active_image = None;
-        self.anim = AnimPlayback::default();
+        self.clear_active_media();
         self.ui_state.password_prompt = None;
         self.ui_state.active_path = Some(path);
         self.ui_state.source_label = None;
@@ -904,8 +944,7 @@ impl QuicklimeApp {
         self.active_entry_id = source.entry_id(index);
         self.pending_reload_notice_key = None;
         self.pending_write_retry_key = None;
-        self.active_image = None;
-        self.anim = AnimPlayback::default();
+        self.clear_active_media();
         self.zoom_mode = self.base_zoom_mode;
         self.pan_offset = [0.0, 0.0];
 
@@ -949,8 +988,32 @@ impl QuicklimeApp {
         self.request_redraw();
     }
 
+    fn clear_active_media(&mut self) {
+        self.active_image = None;
+        self.active_displayed_frame = None;
+        self.anim_stream = None;
+        self.anim_waiting_frame = None;
+        self.anim = AnimPlayback::default();
+        self.sync_anim_seeking_ui();
+    }
+
+    fn sync_anim_seeking_ui(&mut self) {
+        self.ui_state.anim_seeking = self.anim_waiting_frame.is_some();
+        self.ui_state.anim_seek_progress = if self.ui_state.anim_seeking {
+            self.anim_stream
+                .as_ref()
+                .and_then(AnimationStreamPlayer::seek_progress)
+        } else {
+            None
+        };
+    }
+
     fn activate_decoded_image(&mut self, img: Arc<DecodedImage>) {
-        let Some(frame) = img.frames.first() else {
+        self.anim_stream = None;
+        self.anim_waiting_frame = None;
+        self.sync_anim_seeking_ui();
+
+        let Some(frame) = img.frames.first().cloned() else {
             return;
         };
         let mut downscaled_notice = None;
@@ -972,17 +1035,33 @@ impl QuicklimeApp {
             }
         }
 
+        let total_frames = img.frame_count();
         let now = Instant::now();
         self.anim =
-            AnimPlayback::reset_for_image(img.frames.len(), frame.delay, img.is_multi_page, now);
+            AnimPlayback::reset_for_image(total_frames, frame.delay, img.is_multi_page, now);
+        self.active_displayed_frame = Some(Arc::new(frame.clone()));
+
+        if let Some(spec) = img.stream.clone() {
+            let proxy = self.proxy.clone();
+            let on_ready = Arc::new(move || {
+                let _ = proxy.send_event(AppEvent::AnimFrameReady);
+            });
+            let stream = AnimationStreamPlayer::new(spec, frame, on_ready);
+            self.ui_state.anim_frame_count = stream.total_frames();
+            self.anim_stream = Some(stream);
+        } else {
+            self.ui_state.anim_frame_count = img.frames.len();
+        }
 
         self.ui_state.loading = false;
         self.ui_state.error_title = None;
         self.ui_state.error_message = None;
-        self.ui_state.image_dimensions = Some((frame.width, frame.height));
+        self.ui_state.image_dimensions = Some((
+            self.active_displayed_frame.as_ref().map_or(0, |f| f.width),
+            self.active_displayed_frame.as_ref().map_or(0, |f| f.height),
+        ));
         self.ui_state.format_name = Some(img.format_name);
         self.ui_state.anim_frame_index = 0;
-        self.ui_state.anim_frame_count = img.frames.len();
         self.ui_state.anim_playing = self.anim.playing;
         self.ui_state.anim_is_multi_page = img.is_multi_page;
 
@@ -994,7 +1073,7 @@ impl QuicklimeApp {
         } else if img.truncated_frames {
             self.ui_state.show_toast(
                 format!(
-                    "Animation truncated at {} frames to fit memory limit",
+                    "Animation stopped early at {} frames due to a corrupt stream",
                     img.frames.len()
                 ),
                 Duration::from_secs(3),
@@ -1018,11 +1097,16 @@ impl QuicklimeApp {
             return;
         };
 
-        let (iw, ih) = img
-            .frames
-            .get(self.anim.frame_index)
-            .or_else(|| img.frames.first())
+        let (iw, ih) = self
+            .active_displayed_frame
+            .as_ref()
             .map(|f| (f.width, f.height))
+            .or_else(|| {
+                img.frames
+                    .get(self.anim.frame_index)
+                    .or_else(|| img.frames.first())
+                    .map(|f| (f.width, f.height))
+            })
             .unwrap_or_else(|| img.dimensions());
         let vp = [
             self.last_viewport_rect.width,
@@ -1149,11 +1233,16 @@ impl QuicklimeApp {
         let Some(img) = &self.active_image else {
             return;
         };
-        let (iw, ih) = img
-            .frames
-            .get(self.anim.frame_index)
-            .or_else(|| img.frames.first())
+        let (iw, ih) = self
+            .active_displayed_frame
+            .as_ref()
             .map(|f| (f.width, f.height))
+            .or_else(|| {
+                img.frames
+                    .get(self.anim.frame_index)
+                    .or_else(|| img.frames.first())
+                    .map(|f| (f.width, f.height))
+            })
             .unwrap_or_else(|| img.dimensions());
         let vp = [
             self.last_viewport_rect.width,
@@ -1182,8 +1271,32 @@ impl QuicklimeApp {
         if img.is_multi_page {
             return;
         }
-        let restarted = self.anim.toggle_play(Instant::now(), &img.frames);
+        let frame_count = self
+            .anim_stream
+            .as_ref()
+            .map(AnimationStreamPlayer::total_frames)
+            .unwrap_or(img.frames.len());
+        let current_delay = self
+            .active_displayed_frame
+            .as_ref()
+            .map(|f| f.delay)
+            .unwrap_or(Duration::from_millis(100));
+        let restarted =
+            self.anim
+                .toggle_play_with_delay(Instant::now(), frame_count, current_delay);
         self.ui_state.anim_playing = self.anim.playing;
+        if self.anim.playing {
+            self.anim_waiting_frame = None;
+            if let Some(stream) = &self.anim_stream {
+                stream.set_cursor(self.anim.frame_index, true);
+            }
+        } else {
+            self.anim_waiting_frame = None;
+            if let Some(stream) = &self.anim_stream {
+                stream.set_cursor(self.anim.frame_index, false);
+            }
+        }
+        self.sync_anim_seeking_ui();
         if restarted {
             self.upload_current_anim_frame(&img);
         }
@@ -1194,16 +1307,23 @@ impl QuicklimeApp {
         let Some(img) = self.active_image.clone() else {
             return;
         };
-        self.anim.step(delta, img.frames.len());
+        let total = self
+            .anim_stream
+            .as_ref()
+            .map(AnimationStreamPlayer::total_frames)
+            .unwrap_or(img.frames.len());
+        self.anim.step(delta, total);
         self.ui_state.anim_playing = false;
+        self.ui_state.anim_frame_index = self.anim.frame_index;
+        self.ui_state.anim_frame_count = total;
+        if let Some(stream) = &self.anim_stream {
+            stream.set_cursor(self.anim.frame_index, false);
+        }
         self.upload_current_anim_frame(&img);
         self.request_redraw();
     }
 
-    fn upload_current_anim_frame(&mut self, img: &DecodedImage) {
-        let Some(frame) = img.frames.get(self.anim.frame_index) else {
-            return;
-        };
+    fn upload_frame_to_gpu(&mut self, frame: Arc<DecodedFrame>, frame_index: usize) {
         if let Some(gpu) = &mut self.gpu
             && let Err(err) = gpu.frame_renderer.viewport_mut().update_image_pixels(
                 &gpu.device,
@@ -1216,8 +1336,29 @@ impl QuicklimeApp {
             self.ui_state.error_message = Some(err);
         }
         self.ui_state.image_dimensions = Some((frame.width, frame.height));
-        self.ui_state.anim_frame_index = self.anim.frame_index;
+        self.ui_state.anim_frame_index = frame_index;
+        self.active_displayed_frame = Some(frame);
         self.sync_camera_transform();
+    }
+
+    fn upload_current_anim_frame(&mut self, img: &DecodedImage) {
+        let target_idx = self.anim.frame_index;
+        if let Some(stream) = &self.anim_stream {
+            if let Some(frame) = stream.get_frame(target_idx) {
+                self.anim_waiting_frame = None;
+                self.sync_anim_seeking_ui();
+                self.upload_frame_to_gpu(frame, target_idx);
+            } else {
+                self.anim_waiting_frame = Some(target_idx);
+                self.ui_state.anim_frame_index = target_idx;
+                self.sync_anim_seeking_ui();
+            }
+            return;
+        }
+        let Some(frame) = img.frames.get(target_idx).cloned() else {
+            return;
+        };
+        self.upload_frame_to_gpu(Arc::new(frame), target_idx);
     }
 
     fn advance_animation_if_due(&mut self, now: Instant) -> AnimTick {
@@ -1235,6 +1376,74 @@ impl QuicklimeApp {
                 next_deadline: None,
             };
         };
+
+        if let Some(stream) = &self.anim_stream {
+            let total_frames = stream.total_frames();
+            self.ui_state.anim_frame_count = total_frames;
+            if total_frames <= 1 || self.anim_waiting_frame.is_some() {
+                return AnimTick {
+                    frame_changed: false,
+                    playback_changed: false,
+                    next_deadline: None,
+                };
+            }
+            let Some(deadline) = self.anim.next_frame_at else {
+                return AnimTick {
+                    frame_changed: false,
+                    playback_changed: false,
+                    next_deadline: None,
+                };
+            };
+            if now < deadline {
+                return AnimTick {
+                    frame_changed: false,
+                    playback_changed: false,
+                    next_deadline: Some(deadline),
+                };
+            }
+
+            let Some(next_idx) = self.anim.next_stream_target(total_frames, img.loop_count) else {
+                self.anim.playing = false;
+                self.anim.completed = true;
+                self.anim.next_frame_at = None;
+                self.ui_state.anim_playing = false;
+                stream.set_cursor(self.anim.frame_index, false);
+                return AnimTick {
+                    frame_changed: false,
+                    playback_changed: true,
+                    next_deadline: None,
+                };
+            };
+
+            let wrapped = next_idx == 0;
+            if let Some(frame) = stream.get_frame(next_idx) {
+                if wrapped {
+                    self.anim.loops_done += 1;
+                }
+                self.anim.frame_index = next_idx;
+                let next_deadline = now + frame.delay;
+                self.anim.next_frame_at = Some(next_deadline);
+                stream.set_cursor(next_idx, true);
+                self.upload_frame_to_gpu(frame, next_idx);
+                return AnimTick {
+                    frame_changed: true,
+                    playback_changed: false,
+                    next_deadline: Some(next_deadline),
+                };
+            }
+
+            // Hold cleanly at current frame until the streamer decodes `next_idx`.
+            self.anim_waiting_frame = Some(next_idx);
+            self.anim.next_frame_at = None;
+            stream.set_cursor(next_idx, true);
+            self.sync_anim_seeking_ui();
+            return AnimTick {
+                frame_changed: false,
+                playback_changed: false,
+                next_deadline: None,
+            };
+        }
+
         let tick = self.anim.tick(now, &img.frames, img.loop_count);
         if tick.frame_changed {
             self.upload_current_anim_frame(&img);
@@ -1243,6 +1452,50 @@ impl QuicklimeApp {
             self.ui_state.anim_playing = self.anim.playing;
         }
         tick
+    }
+
+    fn handle_anim_frame_ready(&mut self) {
+        let Some(stream) = &self.anim_stream else {
+            return;
+        };
+        let total = stream.total_frames();
+        self.ui_state.anim_frame_count = total;
+        if let Some(err) = stream.take_error() {
+            self.anim.playing = false;
+            self.anim.next_frame_at = None;
+            self.anim_waiting_frame = None;
+            self.sync_anim_seeking_ui();
+            self.ui_state.anim_playing = false;
+            self.ui_state.show_toast(
+                format!("Animation stream stopped: {err}"),
+                Duration::from_secs(4),
+            );
+            self.request_redraw();
+            return;
+        }
+
+        let Some(target_idx) = self.anim_waiting_frame else {
+            return;
+        };
+        let wrapped = target_idx == 0 && self.anim.frame_index > 0;
+        let Some(frame) = stream.get_frame(target_idx) else {
+            self.sync_anim_seeking_ui();
+            self.request_redraw();
+            return;
+        };
+
+        self.anim_waiting_frame = None;
+        self.sync_anim_seeking_ui();
+        if self.anim.playing && wrapped {
+            self.anim.loops_done += 1;
+        }
+        self.anim.frame_index = target_idx;
+        let delay = frame.delay;
+        self.upload_frame_to_gpu(frame, target_idx);
+        if self.anim.playing {
+            self.anim.next_frame_at = Some(Instant::now() + delay);
+        }
+        self.request_redraw();
     }
 
     fn active_cache_key(&self) -> Option<crate::cache::CacheKey> {
@@ -1388,6 +1641,9 @@ impl QuicklimeApp {
 
     /// Exports the currently displayed frame as tightly packed RGBA8 pixels.
     fn export_active_rgba(&self) -> Option<(u32, u32, Vec<u8>)> {
+        if let Some(frame) = &self.active_displayed_frame {
+            return Some((frame.width, frame.height, frame.rgba.clone()));
+        }
         let img = self.active_image.as_ref()?;
         let frame = img
             .frames
@@ -1522,6 +1778,7 @@ impl QuicklimeApp {
                     loop_count: LoopCount::Infinite,
                     is_multi_page: false,
                     truncated_frames: false,
+                    stream: None,
                 });
                 let source: Arc<dyn ImageSource> = Arc::new(MemorySource::from_rgba_buffer(
                     "Clipboard",
@@ -2610,8 +2867,7 @@ impl QuicklimeApp {
     fn enter_empty_folder_state(&mut self) {
         self.active_index = 0;
         self.active_entry_id = None;
-        self.active_image = None;
-        self.anim = AnimPlayback::default();
+        self.clear_active_media();
         self.ui_state.active_path = None;
         self.ui_state.active_full_label = None;
         self.ui_state.display_name = None;
@@ -3228,6 +3484,7 @@ impl ApplicationHandler<AppEvent> for QuicklimeApp {
     fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: AppEvent) {
         match event {
             AppEvent::DecodeReady => self.handle_decode_ready(),
+            AppEvent::AnimFrameReady => self.handle_anim_frame_ready(),
             AppEvent::SourceOpened => self.handle_source_opened(),
             AppEvent::OpenFileDialog => self.open_file_dialog(),
             AppEvent::StartDragOut => self.run_drag_out(),

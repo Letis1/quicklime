@@ -11,8 +11,8 @@ use super::{
     SortKey, SourceCapabilities, SourceError, is_supported_image_extension, normalized_path_id,
 };
 
-/// Maximum encoded file size loaded from disk per image (256 MiB).
-pub const MAX_ENCODED_FILE_BYTES: u64 = 256 * 1024 * 1024;
+/// Maximum encoded file size loaded from disk per image (2 GiB).
+pub const MAX_ENCODED_FILE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 struct FolderEntry {

@@ -48,8 +48,8 @@ impl ArchiveFileStamp {
     }
 }
 
-/// Maximum encoded size allowed for a single extracted archive entry (256 MiB).
-pub const MAX_ARCHIVE_ENTRY_BYTES: u64 = 256 * 1024 * 1024;
+/// Maximum encoded size allowed for a single extracted archive entry (2 GiB).
+pub const MAX_ARCHIVE_ENTRY_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
 /// RAM budget for retaining raw bytes decoded from solid 7z/RAR blocks (128 MiB).
 pub const SOLID_CACHE_BUDGET_BYTES: usize = 128 * 1024 * 1024;

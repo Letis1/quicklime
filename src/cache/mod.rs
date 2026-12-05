@@ -528,6 +528,7 @@ mod tests {
             loop_count: LoopCount::Infinite,
             is_multi_page: false,
             truncated_frames: false,
+            stream: None,
         })
     }
 

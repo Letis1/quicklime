@@ -1090,4 +1090,39 @@ mod tests {
         );
         maybe_dump_png("phase3e_windows_integration", width, height, &rgba_integ);
     }
+
+    #[test]
+    fn headless_render_anim_seeking_indicator() {
+        let width = 1280u32;
+        let height = 800u32;
+        let img_w = 320u32;
+        let img_h = 240u32;
+        let rgba_img = [58, 128, 185, 255].repeat((img_w * img_h) as usize);
+
+        let mut seek_state = UiState {
+            source_label: Some(r"C:\Animations".to_owned()),
+            active_path: Some(PathBuf::from(r"C:\Animations\long_clip.gif")),
+            display_name: Some("long_clip.gif".to_owned()),
+            entry_index: 0,
+            entry_count: 1,
+            image_dimensions: Some((img_w, img_h)),
+            file_size: Some(48_500_000),
+            format_name: Some("GIF"),
+            anim_frame_index: 499,
+            anim_frame_count: 500,
+            anim_playing: false,
+            anim_seeking: true,
+            anim_seek_progress: Some(0.45),
+            ..Default::default()
+        };
+
+        let (rgba_seek, _) = render_offscreen_frame(
+            width,
+            height,
+            &mut seek_state,
+            Some((img_w, img_h, &rgba_img)),
+            ViewportTransform::default(),
+        );
+        maybe_dump_png("phase3e_anim_seeking", width, height, &rgba_seek);
+    }
 }

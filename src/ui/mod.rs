@@ -199,6 +199,8 @@ pub struct UiState {
     pub anim_frame_count: usize,
     pub anim_playing: bool,
     pub anim_is_multi_page: bool,
+    pub anim_seeking: bool,
+    pub anim_seek_progress: Option<f32>,
     pub can_delete_entry: bool,
     pub can_rename_entry: bool,
     pub can_resort: bool,
@@ -254,6 +256,8 @@ impl Default for UiState {
             anim_frame_count: 0,
             anim_playing: false,
             anim_is_multi_page: false,
+            anim_seeking: false,
+            anim_seek_progress: None,
             can_delete_entry: false,
             can_rename_entry: false,
             can_resort: false,
@@ -788,6 +792,7 @@ pub fn build_ui(ui: &mut egui::Ui, state: &mut UiState) -> UiFrameOutput {
             }
 
             build_toast(ui, rect, state, &mut actions);
+            build_anim_seek_indicator(ui, rect, state);
             rect
         })
         .inner;
@@ -1234,13 +1239,36 @@ fn build_bottom_bar(
                         Pos2::new(pill_x + pill_w * 0.5, bar_rect.center().y),
                         Vec2::new(pill_w, 24.0),
                     );
+                    let pill_stroke = if state.anim_seeking {
+                        Stroke::new(1.0, ACCENT)
+                    } else {
+                        Stroke::new(1.0, BORDER_SUBTLE)
+                    };
                     ui.painter().rect(
                         pill_rect,
                         CornerRadius::same(6),
                         WELL_BG,
-                        Stroke::new(1.0, BORDER_SUBTLE),
+                        pill_stroke,
                         egui::StrokeKind::Inside,
                     );
+                    if state.anim_seeking {
+                        let frac = state.anim_seek_progress.unwrap_or(0.0).clamp(0.0, 1.0);
+                        let track_rect = Rect::from_min_max(
+                            Pos2::new(pill_rect.min.x + 2.0, pill_rect.max.y - 2.5),
+                            Pos2::new(pill_rect.max.x - 2.0, pill_rect.max.y - 0.5),
+                        );
+                        if frac > 0.0 {
+                            let fill_rect = Rect::from_min_max(
+                                track_rect.min,
+                                Pos2::new(
+                                    track_rect.min.x + track_rect.width() * frac,
+                                    track_rect.max.y,
+                                ),
+                            );
+                            ui.painter()
+                                .rect_filled(fill_rect, CornerRadius::same(1), ACCENT);
+                        }
+                    }
                     let inner = pill_rect.shrink2(Vec2::new(6.0, 2.0));
                     ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
                         ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
@@ -1283,10 +1311,15 @@ fn build_bottom_bar(
                                 ui.allocate_exact_size(Vec2::new(counter_w, 20.0), Sense::hover());
                             if ui.is_rect_visible(counter_rect) {
                                 let painter = ui.painter();
+                                let cur_color = if state.anim_seeking {
+                                    ACCENT
+                                } else {
+                                    TEXT_SECONDARY
+                                };
                                 let cur_galley = painter.layout_no_wrap(
                                     current_str,
                                     counter_font.clone(),
-                                    TEXT_SECONDARY,
+                                    cur_color,
                                 );
                                 let slash_galley = painter.layout_no_wrap(
                                     "/".to_owned(),
@@ -1304,7 +1337,7 @@ fn build_bottom_bar(
                                         counter_rect.center().y - cur_galley.size().y * 0.5,
                                     ),
                                     cur_galley,
-                                    TEXT_SECONDARY,
+                                    cur_color,
                                 );
                                 painter.galley(
                                     Pos2::new(
@@ -1344,6 +1377,8 @@ fn build_bottom_bar(
                             status_chip(ui, opening, TEXT_SECONDARY);
                         } else if state.loading {
                             status_chip(ui, "Loading...", TEXT_SECONDARY);
+                        } else if state.anim_seeking {
+                            status_chip(ui, "Seeking...", ACCENT);
                         } else if state.error_message.is_some() {
                             status_chip(ui, "Error", Color32::from_rgb(235, 118, 118));
                         }
@@ -2291,6 +2326,82 @@ fn build_toast(ui: &mut egui::Ui, rect: Rect, state: &UiState, actions: &mut Vec
                             .corner_radius(CornerRadius::same(5));
                             if ui.add(undo_btn).clicked() {
                                 actions.push(UiAction::RestoreLastDeleted);
+                            }
+                        }
+                    });
+                });
+        });
+}
+
+fn build_anim_seek_indicator(ui: &mut egui::Ui, rect: Rect, state: &UiState) {
+    if !state.anim_seeking {
+        return;
+    }
+
+    let y_offset = if state.toast.is_some() { 68.0 } else { 22.0 };
+    let pos = Pos2::new(rect.center().x, rect.bottom() - y_offset);
+    let target_num = state.anim_frame_index + 1;
+    let noun = if state.anim_is_multi_page {
+        "page"
+    } else {
+        "frame"
+    };
+    let frac = state.anim_seek_progress.unwrap_or(0.0).clamp(0.0, 1.0);
+    let pct = (frac * 100.0).round() as u32;
+
+    egui::Area::new(ui.scope_id().with("viewport_anim_seek"))
+        .order(egui::Order::Foreground)
+        .fade_in(false)
+        .fixed_pos(pos)
+        .pivot(egui::Align2::CENTER_BOTTOM)
+        .interactable(false)
+        .show(ui.ctx(), |ui| {
+            Frame::NONE
+                .fill(POPUP_BG)
+                .stroke(Stroke::new(1.0, BORDER_STRONG))
+                .corner_radius(CornerRadius::same(8))
+                .shadow(egui::epaint::Shadow {
+                    offset: [0, 4],
+                    blur: 14,
+                    spread: 0,
+                    color: Color32::from_rgba_unmultiplied(0, 0, 0, 120),
+                })
+                .inner_margin(Margin::symmetric(14, 8))
+                .show(ui, |ui| {
+                    let bar_w = 160.0f32;
+                    ui.set_width(bar_w);
+                    ui.vertical(|ui| {
+                        ui.spacing_mut().item_spacing.y = 5.0;
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                egui::RichText::new(format!("Seeking {noun} {target_num}..."))
+                                    .color(TEXT_PRIMARY),
+                            );
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.label(
+                                        egui::RichText::new(format!("{pct}%"))
+                                            .small()
+                                            .color(TEXT_MUTED),
+                                    );
+                                },
+                            );
+                        });
+                        let (track_rect, _) =
+                            ui.allocate_exact_size(Vec2::new(bar_w, 3.0), Sense::hover());
+                        if ui.is_rect_visible(track_rect) {
+                            let painter = ui.painter();
+                            painter.rect_filled(track_rect, CornerRadius::same(2), WELL_BG);
+                            if frac > 0.0 {
+                                let fill_rect = Rect::from_min_max(
+                                    track_rect.min,
+                                    Pos2::new(
+                                        track_rect.min.x + track_rect.width() * frac,
+                                        track_rect.max.y,
+                                    ),
+                                );
+                                painter.rect_filled(fill_rect, CornerRadius::same(2), ACCENT);
                             }
                         }
                     });

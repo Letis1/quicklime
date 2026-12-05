@@ -1,7 +1,8 @@
+pub mod stream;
 #[cfg(windows)]
 mod wic;
 
-use std::io::Cursor;
+use std::io::{Cursor, Read, Seek};
 use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
@@ -9,8 +10,23 @@ use image::metadata::LoopCount as ImageLoopCount;
 use image::{AnimationDecoder, DynamicImage, ImageDecoder, ImageFormat, ImageReader, Limits};
 use jxl_oxide::image::ExtraChannelType;
 
-/// Maximum decoded RGBA bytes allowed per image/animation decode (256 MiB).
-pub const MAX_DECODED_IMAGE_BYTES: usize = 256 * 1024 * 1024;
+use stream::{
+    StreamFormat, StreamingAnimationSpec, count_apng_frames, count_gif_frames, count_tiff_pages,
+    count_webp_frames,
+};
+
+/// Maximum decoded RGBA bytes allowed per single static image or animation frame (2 GiB).
+pub const MAX_DECODED_IMAGE_BYTES: usize = 2 * 1024 * 1024 * 1024;
+
+/// RAM threshold above which multi-frame animations switch to streaming playback (128 MiB).
+pub const ANIMATION_IN_MEMORY_BUDGET_BYTES: usize = 128 * 1024 * 1024;
+
+/// Byte limits controlling single-frame safety caps vs. eager animation buffering.
+#[derive(Debug, Clone, Copy)]
+pub struct DecodeBudgets {
+    pub max_single_frame: usize,
+    pub max_anim_eager: usize,
+}
 
 /// Repetition policy for animated images.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -28,7 +44,7 @@ pub struct DecodedFrame {
     pub delay: Duration,
 }
 
-/// Decoded static or animated image ready for GPU upload.
+/// Decoded static, in-memory animated, or stream-backed image ready for GPU upload.
 #[derive(Debug, Clone)]
 pub struct DecodedImage {
     pub frames: Vec<DecodedFrame>,
@@ -36,13 +52,23 @@ pub struct DecodedImage {
     pub loop_count: LoopCount,
     pub is_multi_page: bool,
     pub truncated_frames: bool,
+    pub stream: Option<StreamingAnimationSpec>,
 }
 
 impl DecodedImage {
-    /// Returns true if the image contains more than one frame.
+    /// Returns true if the image contains more than one frame or streams multiple frames.
     #[allow(dead_code)]
     pub fn is_animated(&self) -> bool {
-        self.frames.len() > 1
+        self.frame_count() > 1
+    }
+
+    /// Returns total frame or page count (accounting for stream-backed animations).
+    pub fn frame_count(&self) -> usize {
+        self.stream
+            .as_ref()
+            .map(|s| s.total_frames.max(self.frames.len()))
+            .unwrap_or(self.frames.len())
+            .max(1)
     }
 
     /// Returns the dimensions of the first frame.
@@ -53,22 +79,47 @@ impl DecodedImage {
             .unwrap_or((0, 0))
     }
 
-    /// Returns the approximate heap memory occupied by all decoded frames.
+    /// Returns the approximate heap memory occupied by decoded frames and any compressed stream buffer.
     pub fn approx_byte_size(&self) -> usize {
-        self.frames.iter().map(|f| f.rgba.len()).sum()
+        let frames_bytes: usize = self.frames.iter().map(|f| f.rgba.len()).sum();
+        let stream_bytes = self.stream.as_ref().map_or(0, |s| s.bytes.len());
+        frames_bytes.saturating_add(stream_bytes)
     }
 }
 
-/// Decodes raw image bytes into RGBA8 frames using the default memory budget.
+/// Decodes raw image bytes into RGBA8 frames, streaming large animations without truncation.
 pub fn decode_bytes(bytes: &[u8], ext_hint: Option<&str>) -> Result<DecodedImage, String> {
-    decode_bytes_with_limit(bytes, ext_hint, MAX_DECODED_IMAGE_BYTES)
+    decode_bytes_with_budgets(
+        bytes,
+        ext_hint,
+        DecodeBudgets {
+            max_single_frame: MAX_DECODED_IMAGE_BYTES,
+            max_anim_eager: ANIMATION_IN_MEMORY_BUDGET_BYTES,
+        },
+    )
 }
 
-/// Decodes raw image bytes into RGBA8 frames while enforcing `max_bytes` across all frames.
+/// Decodes raw image bytes into RGBA8 frames using `max_bytes` for both frame and eager-animation caps.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn decode_bytes_with_limit(
     bytes: &[u8],
     ext_hint: Option<&str>,
     max_bytes: usize,
+) -> Result<DecodedImage, String> {
+    decode_bytes_with_budgets(
+        bytes,
+        ext_hint,
+        DecodeBudgets {
+            max_single_frame: max_bytes,
+            max_anim_eager: max_bytes,
+        },
+    )
+}
+
+fn decode_bytes_with_budgets(
+    bytes: &[u8],
+    ext_hint: Option<&str>,
+    budgets: DecodeBudgets,
 ) -> Result<DecodedImage, String> {
     if bytes.is_empty() {
         return Err("File is empty (0 bytes)".to_owned());
@@ -78,39 +129,39 @@ pub fn decode_bytes_with_limit(
     let ext = ext_lower.as_deref();
 
     if is_jxl_magic(bytes) {
-        return decode_jxl(bytes, max_bytes);
+        return decode_jxl(bytes, budgets);
     }
 
     if is_svg_content(bytes) {
-        return decode_svg(bytes, max_bytes);
+        return decode_svg(bytes, budgets.max_single_frame);
     }
 
     if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
-        return decode_with_wic_fallback(bytes, ext, max_bytes, || decode_gif(bytes, max_bytes));
+        return decode_with_wic_fallback(bytes, ext, budgets, || decode_gif(bytes, budgets));
     }
 
     if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
-        return decode_with_wic_fallback(bytes, ext, max_bytes, || decode_webp(bytes, max_bytes));
+        return decode_with_wic_fallback(bytes, ext, budgets, || decode_webp(bytes, budgets));
     }
 
     if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
-        return decode_with_wic_fallback(bytes, ext, max_bytes, || {
-            decode_png_or_apng(bytes, max_bytes)
+        return decode_with_wic_fallback(bytes, ext, budgets, || {
+            decode_png_or_apng(bytes, budgets)
         });
     }
 
     if is_tiff_magic(bytes)
-        && let Ok(decoded) = decode_tiff(bytes, max_bytes)
+        && let Ok(decoded) = decode_tiff(bytes, budgets)
     {
         return Ok(decoded);
     }
 
-    if let Some(specialty_res) = try_extension_specialty(bytes, ext, max_bytes) {
+    if let Some(specialty_res) = try_extension_specialty(bytes, ext, budgets) {
         match specialty_res {
             Ok(img) => return Ok(img),
             Err(specialty_err) => {
                 // Misnamed files (e.g. a PNG saved with a .jxl or .svg extension) fall through to magic-byte / WIC decoding.
-                if let Ok(img) = decode_generic_and_wic(bytes, ext, max_bytes) {
+                if let Ok(img) = decode_generic_and_wic(bytes, ext, budgets) {
                     return Ok(img);
                 }
                 return Err(specialty_err);
@@ -118,19 +169,19 @@ pub fn decode_bytes_with_limit(
         }
     }
 
-    decode_generic_and_wic(bytes, ext, max_bytes)
+    decode_generic_and_wic(bytes, ext, budgets)
 }
 
 fn try_extension_specialty(
     bytes: &[u8],
     ext: Option<&str>,
-    max_bytes: usize,
+    budgets: DecodeBudgets,
 ) -> Option<Result<DecodedImage, String>> {
     match ext {
-        Some("jxl") => Some(decode_jxl(bytes, max_bytes)),
-        Some("svg" | "svgz") => Some(decode_svg(bytes, max_bytes)),
-        Some("pcx") => Some(decode_pcx(bytes, max_bytes)),
-        Some("tif" | "tiff") => Some(decode_tiff(bytes, max_bytes)),
+        Some("jxl") => Some(decode_jxl(bytes, budgets)),
+        Some("svg" | "svgz") => Some(decode_svg(bytes, budgets.max_single_frame)),
+        Some("pcx") => Some(decode_pcx(bytes, budgets.max_single_frame)),
+        Some("tif" | "tiff") => Some(decode_tiff(bytes, budgets)),
         _ => None,
     }
 }
@@ -138,7 +189,7 @@ fn try_extension_specialty(
 fn decode_with_wic_fallback(
     bytes: &[u8],
     ext: Option<&str>,
-    max_bytes: usize,
+    budgets: DecodeBudgets,
     primary: impl FnOnce() -> Result<DecodedImage, String>,
 ) -> Result<DecodedImage, String> {
     match primary() {
@@ -146,13 +197,13 @@ fn decode_with_wic_fallback(
         Err(primary_err) => {
             #[cfg(windows)]
             {
-                wic::decode_with_wic(bytes, ext, max_bytes)
+                wic::decode_with_wic(bytes, ext, budgets)
                     .map(|img| apply_exif_if_static(img, bytes))
                     .map_err(|_| primary_err)
             }
             #[cfg(not(windows))]
             {
-                let _ = (ext, max_bytes);
+                let _ = (ext, budgets);
                 Err(primary_err)
             }
         }
@@ -162,14 +213,14 @@ fn decode_with_wic_fallback(
 fn decode_generic_and_wic(
     bytes: &[u8],
     ext: Option<&str>,
-    max_bytes: usize,
+    budgets: DecodeBudgets,
 ) -> Result<DecodedImage, String> {
-    match decode_via_image_crate(bytes, ext, max_bytes) {
+    match decode_via_image_crate(bytes, ext, budgets.max_single_frame) {
         Ok(decoded) => Ok(decoded),
         Err(image_err) => {
             #[cfg(windows)]
             {
-                wic::decode_with_wic(bytes, ext, max_bytes)
+                wic::decode_with_wic(bytes, ext, budgets)
                     .map(|img| apply_exif_if_static(img, bytes))
                     .map_err(|wic_err| format!("{image_err} (WIC fallback: {wic_err})"))
             }
@@ -200,7 +251,7 @@ fn is_svg_content(bytes: &[u8]) -> bool {
     prefix.starts_with("<svg") || (prefix.starts_with("<?xml") && prefix.contains("<svg"))
 }
 
-fn decode_jxl(bytes: &[u8], max_bytes: usize) -> Result<DecodedImage, String> {
+fn decode_jxl(bytes: &[u8], budgets: DecodeBudgets) -> Result<DecodedImage, String> {
     let mut image = jxl_oxide::JxlImage::builder()
         .read(Cursor::new(bytes))
         .map_err(|err| format!("JXL decode failed: {err}"))?;
@@ -212,13 +263,7 @@ fn decode_jxl(bytes: &[u8], max_bytes: usize) -> Result<DecodedImage, String> {
     let header = image.image_header();
     let header_w = header.size.width;
     let header_h = header.size.height;
-    let est_frame_bytes = (header_w as usize)
-        .checked_mul(header_h as usize)
-        .and_then(|px| px.checked_mul(4))
-        .ok_or_else(|| "JXL image dimensions overflow RGBA byte count".to_owned())?;
-    if est_frame_bytes > max_bytes {
-        return Err("JXL frame exceeds decoded memory limit".to_owned());
-    }
+    let est_frame_bytes = check_frame_byte_limit(header_w, header_h, budgets.max_single_frame)?;
 
     let ec_alpha: Option<(usize, bool)> =
         header
@@ -231,8 +276,8 @@ fn decode_jxl(bytes: &[u8], max_bytes: usize) -> Result<DecodedImage, String> {
                 _ => None,
             });
     let ec_count = header.metadata.ec_info.len();
-    // Account for the full float planar buffer jxl-oxide materializes before RGBA8 conversion.
-    let max_working_bytes = max_bytes.saturating_mul(2);
+    // Allow 4 bytes per f32 channel against the single-frame RGBA8 limit.
+    let max_working_bytes = budgets.max_single_frame.saturating_mul(4);
     let est_float_bytes = (header_w as usize)
         .checked_mul(header_h as usize)
         .and_then(|px| px.checked_mul(4usize.saturating_add(ec_count)))
@@ -255,62 +300,109 @@ fn decode_jxl(bytes: &[u8], max_bytes: usize) -> Result<DecodedImage, String> {
     };
 
     let keyframe_count = image.num_loaded_keyframes();
-    let mut frames = Vec::with_capacity(keyframe_count.clamp(1, 64));
-    let mut decoded_bytes = 0usize;
-    let mut truncated_frames = false;
+    if keyframe_count == 0 {
+        return Err("JXL image contains zero keyframes".to_owned());
+    }
 
-    for idx in 0..keyframe_count {
-        if idx > 0 && decoded_bytes.saturating_add(est_frame_bytes) > max_bytes {
-            truncated_frames = true;
-            break;
-        }
+    let should_stream_early = keyframe_count > 1
+        && est_frame_bytes.saturating_mul(keyframe_count) > budgets.max_anim_eager;
 
-        let render = image
-            .render_frame(idx)
-            .map_err(|err| format!("JXL frame {idx} render failed: {err}"))?;
-        let fb = render.image_all_channels();
-        let width = fb.width() as u32;
-        let height = fb.height() as u32;
-        let channels = fb.channels();
-        let buf = fb.buf();
-
-        let frame_bytes = (width as usize)
-            .checked_mul(height as usize)
-            .and_then(|px| px.checked_mul(4))
-            .ok_or_else(|| "JXL frame dimensions overflow RGBA byte count".to_owned())?;
-        if decoded_bytes.saturating_add(frame_bytes) > max_bytes {
-            if frames.is_empty() {
-                return Err("JXL frame exceeds decoded memory limit".to_owned());
-            }
-            truncated_frames = true;
-            break;
-        }
-
-        let color_channels = channels.saturating_sub(ec_count);
-        let alpha_channel = ec_alpha.map(|(ec_idx, assoc)| (color_channels + ec_idx, assoc));
-        let rgba =
-            jxl_channels_to_rgba8(buf, width, height, channels, color_channels, alpha_channel);
-
-        let ticks = render.duration();
-        let ms = if keyframe_count > 1 {
-            let raw_ms = (f64::from(ticks) * f64::from(tps_den) / f64::from(tps_num) * 1000.0)
-                .round() as u64;
-            raw_ms.max(16)
-        } else {
-            100
+    let decode_one_jxl_frame =
+        |img_handle: &mut jxl_oxide::JxlImage, idx: usize| -> Result<DecodedFrame, String> {
+            let render = img_handle
+                .render_frame(idx)
+                .map_err(|err| format!("JXL frame {idx} render failed: {err}"))?;
+            let fb = render.image_all_channels();
+            let width = fb.width() as u32;
+            let height = fb.height() as u32;
+            check_frame_byte_limit(width, height, budgets.max_single_frame)?;
+            let channels = fb.channels();
+            let color_channels = channels.saturating_sub(ec_count);
+            let alpha_channel = ec_alpha.map(|(ec_idx, assoc)| (color_channels + ec_idx, assoc));
+            let rgba = jxl_channels_to_rgba8(
+                fb.buf(),
+                width,
+                height,
+                channels,
+                color_channels,
+                alpha_channel,
+            );
+            let ticks = render.duration();
+            let ms = if keyframe_count > 1 {
+                let raw_ms = (f64::from(ticks) * f64::from(tps_den) / f64::from(tps_num) * 1000.0)
+                    .round() as u64;
+                raw_ms.max(16)
+            } else {
+                100
+            };
+            Ok(DecodedFrame {
+                width,
+                height,
+                rgba,
+                delay: Duration::from_millis(ms),
+            })
         };
 
-        decoded_bytes += rgba.len();
-        frames.push(DecodedFrame {
-            width,
-            height,
-            rgba,
-            delay: Duration::from_millis(ms),
+    if should_stream_early {
+        let first = decode_one_jxl_frame(&mut image, 0)?;
+        return Ok(DecodedImage {
+            frames: vec![first],
+            format_name: "JXL",
+            loop_count,
+            is_multi_page: false,
+            truncated_frames: false,
+            stream: Some(StreamingAnimationSpec {
+                bytes: Arc::from(bytes),
+                format: StreamFormat::Jxl,
+                total_frames: keyframe_count,
+                is_multi_page: false,
+                max_frame_bytes: budgets.max_single_frame,
+            }),
         });
     }
 
-    if frames.is_empty() {
-        return Err("JXL image contains zero keyframes".to_owned());
+    let mut frames = Vec::with_capacity(keyframe_count.clamp(1, 64));
+    let mut decoded_bytes = 0usize;
+
+    for idx in 0..keyframe_count {
+        if idx > 0 && decoded_bytes.saturating_add(est_frame_bytes) > budgets.max_anim_eager {
+            let first = frames.swap_remove(0);
+            return Ok(DecodedImage {
+                frames: vec![first],
+                format_name: "JXL",
+                loop_count,
+                is_multi_page: false,
+                truncated_frames: false,
+                stream: Some(StreamingAnimationSpec {
+                    bytes: Arc::from(bytes),
+                    format: StreamFormat::Jxl,
+                    total_frames: keyframe_count,
+                    is_multi_page: false,
+                    max_frame_bytes: budgets.max_single_frame,
+                }),
+            });
+        }
+
+        let frame = decode_one_jxl_frame(&mut image, idx)?;
+        if idx > 0 && decoded_bytes.saturating_add(frame.rgba.len()) > budgets.max_anim_eager {
+            let first = frames.swap_remove(0);
+            return Ok(DecodedImage {
+                frames: vec![first],
+                format_name: "JXL",
+                loop_count,
+                is_multi_page: false,
+                truncated_frames: false,
+                stream: Some(StreamingAnimationSpec {
+                    bytes: Arc::from(bytes),
+                    format: StreamFormat::Jxl,
+                    total_frames: keyframe_count,
+                    is_multi_page: false,
+                    max_frame_bytes: budgets.max_single_frame,
+                }),
+            });
+        }
+        decoded_bytes += frame.rgba.len();
+        frames.push(frame);
     }
 
     Ok(DecodedImage {
@@ -318,11 +410,12 @@ fn decode_jxl(bytes: &[u8], max_bytes: usize) -> Result<DecodedImage, String> {
         format_name: "JXL",
         loop_count,
         is_multi_page: false,
-        truncated_frames,
+        truncated_frames: false,
+        stream: None,
     })
 }
 
-fn jxl_channels_to_rgba8(
+pub(crate) fn jxl_channels_to_rgba8(
     buf: &[f32],
     width: u32,
     height: u32,
@@ -364,6 +457,18 @@ fn jxl_channels_to_rgba8(
     }
 
     rgba
+}
+
+pub(crate) fn check_frame_byte_limit(
+    width: u32,
+    height: u32,
+    max_bytes: usize,
+) -> Result<usize, String> {
+    let bytes = checked_rgba_bytes(width, height)?;
+    if bytes > max_bytes {
+        return Err("image frame exceeds decoded memory limit".to_owned());
+    }
+    Ok(bytes)
 }
 
 fn checked_rgba_bytes(width: u32, height: u32) -> Result<usize, String> {
@@ -507,27 +612,30 @@ fn decode_svg(bytes: &[u8], max_bytes: usize) -> Result<DecodedImage, String> {
         loop_count: LoopCount::Infinite,
         is_multi_page: false,
         truncated_frames: false,
+        stream: None,
     })
 }
 
-fn decode_gif(bytes: &[u8], max_bytes: usize) -> Result<DecodedImage, String> {
+fn decode_gif(bytes: &[u8], budgets: DecodeBudgets) -> Result<DecodedImage, String> {
     let decoder = image::codecs::gif::GifDecoder::new(Cursor::new(bytes))
         .map_err(|err| format!("GIF decode failed: {err}"))?;
     let (width, height) = decoder.dimensions();
     let canvas_bytes = checked_rgba_bytes(width, height)?;
     let loop_count = parse_gif_loop_count(bytes);
-    let (frames, truncated_frames) =
-        collect_image_frames(decoder.into_frames(), canvas_bytes, max_bytes)?;
-    Ok(DecodedImage {
-        frames,
-        format_name: "GIF",
+    let est_frames = count_gif_frames(bytes);
+    collect_animation_or_promote(
+        decoder.into_frames(),
+        bytes,
+        StreamFormat::Gif,
+        "GIF",
         loop_count,
-        is_multi_page: false,
-        truncated_frames,
-    })
+        est_frames,
+        canvas_bytes,
+        budgets,
+    )
 }
 
-fn decode_webp(bytes: &[u8], max_bytes: usize) -> Result<DecodedImage, String> {
+fn decode_webp(bytes: &[u8], budgets: DecodeBudgets) -> Result<DecodedImage, String> {
     let decoder = image::codecs::webp::WebPDecoder::new(Cursor::new(bytes))
         .map_err(|err| format!("WebP decode failed: {err}"))?;
     let (width, height) = decoder.dimensions();
@@ -535,17 +643,19 @@ fn decode_webp(bytes: &[u8], max_bytes: usize) -> Result<DecodedImage, String> {
 
     if decoder.has_animation() {
         let loop_count = map_image_loop_count(decoder.loop_count());
-        let (frames, truncated_frames) =
-            collect_image_frames(decoder.into_frames(), canvas_bytes, max_bytes)?;
-        Ok(DecodedImage {
-            frames,
-            format_name: "WebP",
+        let est_frames = count_webp_frames(bytes);
+        collect_animation_or_promote(
+            decoder.into_frames(),
+            bytes,
+            StreamFormat::WebP,
+            "WebP",
             loop_count,
-            is_multi_page: false,
-            truncated_frames,
-        })
+            est_frames,
+            canvas_bytes,
+            budgets,
+        )
     } else {
-        if canvas_bytes > max_bytes {
+        if canvas_bytes > budgets.max_single_frame {
             return Err("WebP image exceeds decoded memory limit".to_owned());
         }
         let rgba_img = DynamicImage::from_decoder(decoder)
@@ -553,7 +663,7 @@ fn decode_webp(bytes: &[u8], max_bytes: usize) -> Result<DecodedImage, String> {
             .into_rgba8();
         let (width, height) = rgba_img.dimensions();
         let raw = rgba_img.into_raw();
-        if raw.len() > max_bytes {
+        if raw.len() > budgets.max_single_frame {
             return Err("WebP image exceeds decoded memory limit".to_owned());
         }
         Ok(apply_exif_if_static(
@@ -568,13 +678,14 @@ fn decode_webp(bytes: &[u8], max_bytes: usize) -> Result<DecodedImage, String> {
                 loop_count: LoopCount::Infinite,
                 is_multi_page: false,
                 truncated_frames: false,
+                stream: None,
             },
             bytes,
         ))
     }
 }
 
-fn decode_png_or_apng(bytes: &[u8], max_bytes: usize) -> Result<DecodedImage, String> {
+fn decode_png_or_apng(bytes: &[u8], budgets: DecodeBudgets) -> Result<DecodedImage, String> {
     let decoder = image::codecs::png::PngDecoder::new(Cursor::new(bytes))
         .map_err(|err| format!("PNG decode failed: {err}"))?;
     let (width, height) = decoder.dimensions();
@@ -589,17 +700,19 @@ fn decode_png_or_apng(bytes: &[u8], max_bytes: usize) -> Result<DecodedImage, St
             .apng()
             .map_err(|err| format!("APNG decode failed: {err}"))?;
         let loop_count = map_image_loop_count(apng.loop_count());
-        let (frames, truncated_frames) =
-            collect_image_frames(apng.into_frames(), canvas_bytes, max_bytes)?;
-        Ok(DecodedImage {
-            frames,
-            format_name: "APNG",
+        let est_frames = count_apng_frames(bytes);
+        collect_animation_or_promote(
+            apng.into_frames(),
+            bytes,
+            StreamFormat::Apng,
+            "APNG",
             loop_count,
-            is_multi_page: false,
-            truncated_frames,
-        })
+            est_frames,
+            canvas_bytes,
+            budgets,
+        )
     } else {
-        if canvas_bytes > max_bytes {
+        if canvas_bytes > budgets.max_single_frame {
             return Err("PNG image exceeds decoded memory limit".to_owned());
         }
         let rgba_img = DynamicImage::from_decoder(decoder)
@@ -607,7 +720,7 @@ fn decode_png_or_apng(bytes: &[u8], max_bytes: usize) -> Result<DecodedImage, St
             .into_rgba8();
         let (width, height) = rgba_img.dimensions();
         let raw = rgba_img.into_raw();
-        if raw.len() > max_bytes {
+        if raw.len() > budgets.max_single_frame {
             return Err("PNG image exceeds decoded memory limit".to_owned());
         }
         Ok(apply_exif_if_static(
@@ -622,6 +735,7 @@ fn decode_png_or_apng(bytes: &[u8], max_bytes: usize) -> Result<DecodedImage, St
                 loop_count: LoopCount::Infinite,
                 is_multi_page: false,
                 truncated_frames: false,
+                stream: None,
             },
             bytes,
         ))
@@ -700,110 +814,158 @@ fn decode_pcx(bytes: &[u8], max_bytes: usize) -> Result<DecodedImage, String> {
         loop_count: LoopCount::Infinite,
         is_multi_page: false,
         truncated_frames: false,
+        stream: None,
     })
 }
 
-fn decode_tiff(bytes: &[u8], max_bytes: usize) -> Result<DecodedImage, String> {
+pub(crate) fn decode_current_tiff_page<R: Read + Seek>(
+    decoder: &mut tiff::decoder::Decoder<R>,
+    max_frame_bytes: usize,
+) -> Result<DecodedFrame, String> {
     use tiff::ColorType as TiffColorType;
-    use tiff::decoder::{Decoder, DecodingResult};
+    use tiff::decoder::DecodingResult;
 
+    let (width, height) = decoder
+        .dimensions()
+        .map_err(|err| format!("TIFF dimensions failed: {err}"))?;
+    let page_bytes = checked_rgba_bytes(width, height)?;
+    if page_bytes > max_frame_bytes {
+        return Err("TIFF page exceeds decoded memory limit".to_owned());
+    }
+
+    let colortype = decoder
+        .colortype()
+        .map_err(|err| format!("TIFF colortype failed: {err}"))?;
+    let result = decoder
+        .read_image()
+        .map_err(|err| format!("TIFF read failed: {err}"))?;
+    let px_count = (width as usize) * (height as usize);
+    let rgba = match (colortype, result) {
+        (TiffColorType::RGBA(8), DecodingResult::U8(v)) if v.len() >= px_count * 4 => {
+            v[..px_count * 4].to_vec()
+        }
+        (TiffColorType::RGB(8), DecodingResult::U8(v)) if v.len() >= px_count * 3 => {
+            let mut out = Vec::with_capacity(px_count * 4);
+            for rgb in v[..px_count * 3].as_chunks::<3>().0 {
+                out.extend_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
+            }
+            out
+        }
+        (TiffColorType::Gray(8), DecodingResult::U8(v)) if v.len() >= px_count => {
+            let mut out = Vec::with_capacity(px_count * 4);
+            for &g in &v[..px_count] {
+                out.extend_from_slice(&[g, g, g, 255]);
+            }
+            out
+        }
+        (TiffColorType::GrayA(8), DecodingResult::U8(v)) if v.len() >= px_count * 2 => {
+            let mut out = Vec::with_capacity(px_count * 4);
+            for ga in v[..px_count * 2].as_chunks::<2>().0 {
+                out.extend_from_slice(&[ga[0], ga[0], ga[0], ga[1]]);
+            }
+            out
+        }
+        (TiffColorType::RGBA(16), DecodingResult::U16(v)) if v.len() >= px_count * 4 => {
+            let mut out = Vec::with_capacity(px_count * 4);
+            for px in v[..px_count * 4].as_chunks::<4>().0 {
+                out.extend_from_slice(&[
+                    (px[0] >> 8) as u8,
+                    (px[1] >> 8) as u8,
+                    (px[2] >> 8) as u8,
+                    (px[3] >> 8) as u8,
+                ]);
+            }
+            out
+        }
+        (TiffColorType::RGB(16), DecodingResult::U16(v)) if v.len() >= px_count * 3 => {
+            let mut out = Vec::with_capacity(px_count * 4);
+            for rgb in v[..px_count * 3].as_chunks::<3>().0 {
+                out.extend_from_slice(&[
+                    (rgb[0] >> 8) as u8,
+                    (rgb[1] >> 8) as u8,
+                    (rgb[2] >> 8) as u8,
+                    255,
+                ]);
+            }
+            out
+        }
+        (TiffColorType::Gray(16), DecodingResult::U16(v)) if v.len() >= px_count => {
+            let mut out = Vec::with_capacity(px_count * 4);
+            for &g in &v[..px_count] {
+                let g8 = (g >> 8) as u8;
+                out.extend_from_slice(&[g8, g8, g8, 255]);
+            }
+            out
+        }
+        (other, _) => return Err(format!("unsupported TIFF pixel format {other:?}")),
+    };
+
+    Ok(DecodedFrame {
+        width,
+        height,
+        rgba,
+        delay: Duration::from_millis(100),
+    })
+}
+
+fn decode_tiff(bytes: &[u8], budgets: DecodeBudgets) -> Result<DecodedImage, String> {
+    use tiff::decoder::Decoder;
+
+    let total_pages = count_tiff_pages(bytes).unwrap_or(1);
     let mut decoder =
         Decoder::new(Cursor::new(bytes)).map_err(|err| format!("TIFF decode failed: {err}"))?;
-    let mut frames = Vec::new();
-    let mut total_bytes = 0usize;
-    let mut truncated_frames = false;
+    let first_page = decode_current_tiff_page(&mut decoder, budgets.max_single_frame)?;
+    let first_bytes = first_page.rgba.len();
 
-    loop {
+    if total_pages > 1 && first_bytes.saturating_mul(total_pages) > budgets.max_anim_eager {
+        return Ok(DecodedImage {
+            frames: vec![first_page],
+            format_name: "TIFF",
+            loop_count: LoopCount::Finite(1),
+            is_multi_page: true,
+            truncated_frames: false,
+            stream: Some(StreamingAnimationSpec {
+                bytes: Arc::from(bytes),
+                format: StreamFormat::Tiff,
+                total_frames: total_pages,
+                is_multi_page: true,
+                max_frame_bytes: budgets.max_single_frame,
+            }),
+        });
+    }
+
+    let mut frames = vec![first_page];
+    let mut total_bytes = first_bytes;
+
+    while decoder.more_images() {
+        if decoder.next_image().is_err() {
+            break;
+        }
         let (width, height) = decoder
             .dimensions()
             .map_err(|err| format!("TIFF dimensions failed: {err}"))?;
-        let page_bytes = checked_rgba_bytes(width, height)?;
-        if total_bytes.saturating_add(page_bytes) > max_bytes {
-            if frames.is_empty() {
-                return Err("TIFF page exceeds decoded memory limit".to_owned());
-            }
-            truncated_frames = true;
-            break;
+        let page_bytes = check_frame_byte_limit(width, height, budgets.max_single_frame)?;
+        if total_bytes.saturating_add(page_bytes) > budgets.max_anim_eager {
+            let first = frames.swap_remove(0);
+            return Ok(DecodedImage {
+                frames: vec![first],
+                format_name: "TIFF",
+                loop_count: LoopCount::Finite(1),
+                is_multi_page: true,
+                truncated_frames: false,
+                stream: Some(StreamingAnimationSpec {
+                    bytes: Arc::from(bytes),
+                    format: StreamFormat::Tiff,
+                    total_frames: total_pages.max(frames.len() + 2),
+                    is_multi_page: true,
+                    max_frame_bytes: budgets.max_single_frame,
+                }),
+            });
         }
 
-        let colortype = decoder
-            .colortype()
-            .map_err(|err| format!("TIFF colortype failed: {err}"))?;
-        let result = decoder
-            .read_image()
-            .map_err(|err| format!("TIFF read failed: {err}"))?;
-        let px_count = (width as usize) * (height as usize);
-        let rgba = match (colortype, result) {
-            (TiffColorType::RGBA(8), DecodingResult::U8(v)) if v.len() >= px_count * 4 => {
-                v[..px_count * 4].to_vec()
-            }
-            (TiffColorType::RGB(8), DecodingResult::U8(v)) if v.len() >= px_count * 3 => {
-                let mut out = Vec::with_capacity(px_count * 4);
-                for rgb in v[..px_count * 3].as_chunks::<3>().0 {
-                    out.extend_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
-                }
-                out
-            }
-            (TiffColorType::Gray(8), DecodingResult::U8(v)) if v.len() >= px_count => {
-                let mut out = Vec::with_capacity(px_count * 4);
-                for &g in &v[..px_count] {
-                    out.extend_from_slice(&[g, g, g, 255]);
-                }
-                out
-            }
-            (TiffColorType::GrayA(8), DecodingResult::U8(v)) if v.len() >= px_count * 2 => {
-                let mut out = Vec::with_capacity(px_count * 4);
-                for ga in v[..px_count * 2].as_chunks::<2>().0 {
-                    out.extend_from_slice(&[ga[0], ga[0], ga[0], ga[1]]);
-                }
-                out
-            }
-            (TiffColorType::RGBA(16), DecodingResult::U16(v)) if v.len() >= px_count * 4 => {
-                let mut out = Vec::with_capacity(px_count * 4);
-                for px in v[..px_count * 4].as_chunks::<4>().0 {
-                    out.extend_from_slice(&[
-                        (px[0] >> 8) as u8,
-                        (px[1] >> 8) as u8,
-                        (px[2] >> 8) as u8,
-                        (px[3] >> 8) as u8,
-                    ]);
-                }
-                out
-            }
-            (TiffColorType::RGB(16), DecodingResult::U16(v)) if v.len() >= px_count * 3 => {
-                let mut out = Vec::with_capacity(px_count * 4);
-                for rgb in v[..px_count * 3].as_chunks::<3>().0 {
-                    out.extend_from_slice(&[
-                        (rgb[0] >> 8) as u8,
-                        (rgb[1] >> 8) as u8,
-                        (rgb[2] >> 8) as u8,
-                        255,
-                    ]);
-                }
-                out
-            }
-            (TiffColorType::Gray(16), DecodingResult::U16(v)) if v.len() >= px_count => {
-                let mut out = Vec::with_capacity(px_count * 4);
-                for &g in &v[..px_count] {
-                    let g8 = (g >> 8) as u8;
-                    out.extend_from_slice(&[g8, g8, g8, 255]);
-                }
-                out
-            }
-            (other, _) => return Err(format!("unsupported TIFF pixel format {other:?}")),
-        };
-
-        total_bytes += rgba.len();
-        frames.push(DecodedFrame {
-            width,
-            height,
-            rgba,
-            delay: Duration::from_millis(100),
-        });
-
-        if !decoder.more_images() || decoder.next_image().is_err() {
-            break;
-        }
+        let page = decode_current_tiff_page(&mut decoder, budgets.max_single_frame)?;
+        total_bytes += page.rgba.len();
+        frames.push(page);
     }
 
     let is_multi_page = frames.len() > 1;
@@ -812,7 +974,8 @@ fn decode_tiff(bytes: &[u8], max_bytes: usize) -> Result<DecodedImage, String> {
         format_name: "TIFF",
         loop_count: LoopCount::Finite(1),
         is_multi_page,
-        truncated_frames,
+        truncated_frames: false,
+        stream: None,
     };
     Ok(apply_exif_if_static(img, bytes))
 }
@@ -876,6 +1039,7 @@ fn decode_via_image_crate(
             loop_count: LoopCount::Infinite,
             is_multi_page: false,
             truncated_frames: false,
+            stream: None,
         },
         bytes,
     ))
@@ -932,58 +1096,118 @@ fn map_image_loop_count(lc: ImageLoopCount) -> LoopCount {
     }
 }
 
-fn collect_image_frames<'a>(
+#[allow(clippy::too_many_arguments)]
+fn collect_animation_or_promote<'a>(
     mut frames: image::Frames<'a>,
+    bytes: &[u8],
+    format: StreamFormat,
+    format_name: &'static str,
+    loop_count: LoopCount,
+    estimated_frames: Option<usize>,
     canvas_bytes: usize,
-    max_bytes: usize,
-) -> Result<(Vec<DecodedFrame>, bool), String> {
-    let mut out = Vec::new();
+    budgets: DecodeBudgets,
+) -> Result<DecodedImage, String> {
+    if canvas_bytes > budgets.max_single_frame {
+        return Err("image frame exceeds decoded memory limit".to_owned());
+    }
+
+    let decode_next =
+        |stream_frames: &mut image::Frames<'a>| -> Result<Option<DecodedFrame>, String> {
+            let Some(frame_res) = stream_frames.next() else {
+                return Ok(None);
+            };
+            let frame = frame_res.map_err(|err| format!("animation frame decode failed: {err}"))?;
+            let (num, den) = frame.delay().numer_denom_ms();
+            let ms = if den == 0 {
+                100
+            } else {
+                u64::from(num) / u64::from(den)
+            };
+            let buf = frame.into_buffer();
+            let (width, height) = buf.dimensions();
+            let raw = buf.into_raw();
+            if raw.len() > budgets.max_single_frame {
+                return Err("image frame exceeds decoded memory limit".to_owned());
+            }
+            Ok(Some(DecodedFrame {
+                width,
+                height,
+                rgba: raw,
+                delay: Duration::from_millis(ms),
+            }))
+        };
+
+    if let Some(total_frames) = estimated_frames
+        && total_frames > 1
+        && canvas_bytes.saturating_mul(total_frames) > budgets.max_anim_eager
+    {
+        let mut first =
+            decode_next(&mut frames)?.ok_or_else(|| "image contains zero frames".to_owned())?;
+        if first.delay < Duration::from_millis(10) {
+            first.delay = Duration::from_millis(100);
+        }
+        return Ok(DecodedImage {
+            frames: vec![first],
+            format_name,
+            loop_count,
+            is_multi_page: false,
+            truncated_frames: false,
+            stream: Some(StreamingAnimationSpec {
+                bytes: Arc::from(bytes),
+                format,
+                total_frames,
+                is_multi_page: false,
+                max_frame_bytes: budgets.max_single_frame,
+            }),
+        });
+    }
+
+    let mut out: Vec<DecodedFrame> = Vec::new();
     let mut total_bytes = 0usize;
     let mut truncated = false;
 
     loop {
-        if out.is_empty() && canvas_bytes > max_bytes {
-            return Err("image frame exceeds decoded memory limit".to_owned());
-        }
-
-        let Some(frame_res) = frames.next() else {
-            break;
-        };
-        let frame = match frame_res {
-            Ok(frame) => frame,
+        let frame = match decode_next(&mut frames) {
+            Ok(Some(frame)) => frame,
+            Ok(None) => break,
             Err(err) => {
                 if !out.is_empty() {
                     truncated = true;
                     break;
                 }
-                return Err(format!("animation frame decode failed: {err}"));
+                return Err(err);
             }
         };
-        let (num, den) = frame.delay().numer_denom_ms();
-        let ms = if den == 0 {
-            100
-        } else {
-            u64::from(num) / u64::from(den)
-        };
-        let buf = frame.into_buffer();
-        let (width, height) = buf.dimensions();
-        let raw = buf.into_raw();
 
-        if total_bytes.saturating_add(raw.len()) > max_bytes {
-            if out.is_empty() {
-                return Err("image frame exceeds decoded memory limit".to_owned());
+        if !out.is_empty() && total_bytes.saturating_add(frame.rgba.len()) > budgets.max_anim_eager
+        {
+            let mut remaining = 1usize;
+            while frames.next().is_some() {
+                remaining += 1;
             }
-            truncated = true;
-            break;
+            let total_frames = estimated_frames.unwrap_or(out.len() + remaining);
+            let mut first = out.swap_remove(0);
+            if total_frames > 1 && first.delay < Duration::from_millis(10) {
+                first.delay = Duration::from_millis(100);
+            }
+            return Ok(DecodedImage {
+                frames: vec![first],
+                format_name,
+                loop_count,
+                is_multi_page: false,
+                truncated_frames: false,
+                stream: Some(StreamingAnimationSpec {
+                    bytes: Arc::from(bytes),
+                    format,
+                    total_frames,
+                    is_multi_page: false,
+                    max_frame_bytes: budgets.max_single_frame,
+                }),
+            });
         }
 
-        total_bytes += raw.len();
-        out.push(DecodedFrame {
-            width,
-            height,
-            rgba: raw,
-            delay: Duration::from_millis(ms),
-        });
+        total_bytes += frame.rgba.len();
+        out.push(frame);
     }
 
     if out.is_empty() {
@@ -999,7 +1223,14 @@ fn collect_image_frames<'a>(
         }
     }
 
-    Ok((out, truncated))
+    Ok(DecodedImage {
+        frames: out,
+        format_name,
+        loop_count,
+        is_multi_page: false,
+        truncated_frames: truncated,
+        stream: None,
+    })
 }
 
 fn apply_exif_if_static(mut img: DecodedImage, bytes: &[u8]) -> DecodedImage {
@@ -1136,7 +1367,7 @@ mod tests {
     }
 
     #[test]
-    fn animation_decode_truncates_when_memory_limit_reached() {
+    fn animation_decode_promotes_to_streaming_when_budget_exceeded() {
         let mut gif_bytes = Vec::new();
         {
             let mut encoder = image::codecs::gif::GifEncoder::new(&mut gif_bytes);
@@ -1153,12 +1384,153 @@ mod tests {
             }
         }
 
-        // Each 10x10 RGBA frame is 400 bytes; allow at most 900 bytes (2 frames).
+        // Each 10x10 RGBA frame is 400 bytes; a 900-byte eager budget triggers streaming instead of truncating.
         let decoded = decode_bytes_with_limit(&gif_bytes, Some("gif"), 900)
-            .expect("GIF decode should succeed");
-        assert_eq!(decoded.frames.len(), 2);
-        assert!(decoded.truncated_frames);
+            .expect("GIF decode should succeed via streaming");
+        assert!(!decoded.truncated_frames);
+        assert_eq!(decoded.frames.len(), 1);
+        assert_eq!(decoded.frame_count(), 4);
         assert_eq!(decoded.frames[0].delay, Duration::from_millis(100));
+
+        let spec = decoded.stream.expect("large animation should stream");
+        assert_eq!(spec.total_frames, 4);
+
+        let notify = std::sync::Arc::new(|| {});
+        let player = super::stream::AnimationStreamPlayer::with_window_budget(
+            spec,
+            decoded.frames[0].clone(),
+            1600, // 4 frames
+            notify,
+        );
+        for target in 0..4usize {
+            player.set_cursor(target, true);
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            let frame = loop {
+                if let Some(f) = player.get_frame(target) {
+                    break f;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "timed out waiting for streamed frame {target}"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            };
+            assert_eq!(frame.rgba[0], (target as u8) * 50);
+        }
+
+        // Verify backward step to frame 0 hits cleanly.
+        player.set_cursor(0, false);
+        let deadline = std::time::Instant::now() + Duration::from_secs(2);
+        let f0 = loop {
+            if let Some(f) = player.get_frame(0) {
+                break f;
+            }
+            assert!(std::time::Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(5));
+        };
+        assert_eq!(f0.rgba[0], 0);
+    }
+
+    #[test]
+    fn streaming_animation_loops_and_seeks_backward_beyond_sliding_window() {
+        let mut gif_bytes = Vec::new();
+        {
+            let mut encoder = image::codecs::gif::GifEncoder::new(&mut gif_bytes);
+            for i in 0..10u8 {
+                let frame_img =
+                    image::RgbaImage::from_pixel(10, 10, image::Rgba([i * 25, 90, 160, 255]));
+                encoder
+                    .encode_frame(image::Frame::from_parts(
+                        frame_img,
+                        0,
+                        0,
+                        image::Delay::from_numer_denom_ms(100, 1),
+                    ))
+                    .expect("encode gif frame");
+            }
+        }
+
+        // 10 frames * 400 bytes = 4000 bytes; 900-byte budget triggers streaming with a 4-frame window.
+        let decoded = decode_bytes_with_limit(&gif_bytes, Some("gif"), 900)
+            .expect("GIF decode should stream");
+        assert_eq!(decoded.frame_count(), 10);
+        let spec = decoded.stream.expect("10-frame GIF should stream");
+
+        let player = super::stream::AnimationStreamPlayer::with_window_budget(
+            spec,
+            decoded.frames[0].clone(),
+            1600, // 4 frames max in RAM
+            std::sync::Arc::new(|| {}),
+        );
+
+        let wait_for = |target: usize| -> std::sync::Arc<super::DecodedFrame> {
+            let deadline = std::time::Instant::now() + Duration::from_secs(2);
+            loop {
+                if let Some(f) = player.get_frame(target) {
+                    return f;
+                }
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "timed out waiting for frame {target}"
+                );
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        };
+
+        // Play through all 10 frames and wrap smoothly back to frame 0.
+        for target in (0..10usize).chain(std::iter::once(0)) {
+            player.set_cursor(target, true);
+            let frame = wait_for(target);
+            assert_eq!(frame.rgba[0], (target as u8) * 25);
+        }
+
+        // Advance to frame 9, pause, then seek backward past the 4-frame window to frame 2.
+        player.set_cursor(9, true);
+        assert_eq!(wait_for(9).rgba[0], 9 * 25);
+
+        player.set_cursor(2, false);
+        assert_eq!(wait_for(2).rgba[0], 2 * 25);
+        // Trailing frames before 2 should remain resident in RAM for immediate step-back.
+        assert_eq!(
+            player
+                .get_frame(1)
+                .expect("preceding frame 1 should remain cached after backward seek")
+                .rgba[0],
+            25
+        );
+    }
+
+    #[test]
+    fn fast_header_counters_match_animation_frames_and_tiff_pages() {
+        let mut gif_bytes = Vec::new();
+        {
+            let mut encoder = image::codecs::gif::GifEncoder::new(&mut gif_bytes);
+            for i in 0..5u8 {
+                let img = image::RgbaImage::from_pixel(2, 2, image::Rgba([i * 40, 20, 30, 255]));
+                encoder
+                    .encode_frame(image::Frame::from_parts(
+                        img,
+                        0,
+                        0,
+                        image::Delay::from_numer_denom_ms(100, 1),
+                    ))
+                    .expect("encode gif");
+            }
+        }
+        assert_eq!(super::stream::count_gif_frames(&gif_bytes), Some(5));
+
+        let mut tiff_bytes = Vec::new();
+        {
+            use tiff::encoder::TiffEncoder;
+            use tiff::encoder::colortype::RGB8;
+            let mut enc =
+                TiffEncoder::new(std::io::Cursor::new(&mut tiff_bytes)).expect("create tiff");
+            for _ in 0..3 {
+                enc.write_image::<RGB8>(2, 2, &[1, 2, 3].repeat(4))
+                    .expect("write tiff page");
+            }
+        }
+        assert_eq!(super::stream::count_tiff_pages(&tiff_bytes), Some(3));
     }
 
     #[test]

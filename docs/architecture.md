@@ -62,7 +62,7 @@ Built targeting `x86_64-pc-windows-msvc` with a pragmatic mix of pure-Rust crate
 | Metadata & Color | EXIF, XMP, ICC | `kamadak-exif` / `little_exif`, `moxcms` |
 | Archives & Comics | `.zip`/`.cbz`, `.7z`/`.cb7`, `.rar`/`.cbr` | `zip 9` (`aes-crypto`), `sevenz-rust2 0.26` (`aes256`), `unrar 0.5` |
 
-- **Resource & Safety Guards:** Static and animated decoders enforce a 256 MiB per-image decoded-byte budget before allocating full-frame buffers (truncating oversized animations gracefully), and oversized textures clamp to `max_texture_dimension_2d` using a streaming premultiplied-alpha box downscaler. Archive readers enforce a 256 MiB per-entry encoded extraction limit and spill overflowing solid-block entries from a 128 MiB RAM LRU into a bounded 2 GiB temporary disk cache cleaned up on close.
+- **Resource & Safety Guards:** Static images enforce a 2 GiB decoded-byte guard (including `f32` working buffers for JXL), and individual disk files / extracted archive entries allow up to 2 GiB so large images and long animations open cleanly. Animations exceeding 128 MiB of decoded RGBA frames automatically stream from compressed memory via a bounded 128 MiB sliding RAM window without frame truncation, providing instant local forward/backward stepping and zero-disk background seek for deep backward jumps. Static images exceeding the GPU's `max_texture_dimension_2d` (requested up to `16384`) downscale on CPU with a streaming premultiplied-alpha box downscaler, and solid-block archives spill overflowing entries from a 128 MiB RAM LRU into a bounded 2 GiB temporary disk cache cleaned up on close.
 
 ---
 
