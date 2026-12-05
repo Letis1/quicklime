@@ -1,14 +1,18 @@
 use std::cmp::Ordering;
 use std::collections::HashMap;
 use std::ffi::OsStr;
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use super::natural_sort::natural_cmp;
 use super::{
     EntryId, EntryMeta, EntryRevision, EntrySummary, FolderSortOrder, ImageSource, SortDirection,
     SortKey, SourceCapabilities, SourceError, is_supported_image_extension, normalized_path_id,
 };
+
+/// Maximum encoded file size loaded from disk per image (256 MiB).
+pub const MAX_ENCODED_FILE_BYTES: u64 = 256 * 1024 * 1024;
 
 #[derive(Debug, Clone)]
 struct FolderEntry {
@@ -194,7 +198,7 @@ impl FolderSource {
         };
 
         let meta = std::fs::metadata(&abs_path)
-            .map_err(|err| format!("failed to open {}: {err}", abs_path.display()))?;
+            .map_err(|err| format_fs_open_error("open", &abs_path, &err))?;
 
         let (dir, target_file) = if meta.is_dir() {
             (abs_path, None)
@@ -213,14 +217,17 @@ impl FolderSource {
             .map(OsStr::to_os_string);
 
         let read_dir = std::fs::read_dir(&dir)
-            .map_err(|err| format!("failed to read directory {}: {err}", dir.display()))?;
+            .map_err(|err| format_fs_open_error("read directory", &dir, &err))?;
 
         let mut entries = Vec::new();
         for dir_entry in read_dir.flatten() {
             let Ok(file_type) = dir_entry.file_type() else {
                 continue;
             };
-            if !file_type.is_file() {
+            let is_file_or_file_symlink = file_type.is_file()
+                || (file_type.is_symlink()
+                    && std::fs::metadata(dir_entry.path()).is_ok_and(|m| m.is_file()));
+            if !is_file_or_file_symlink {
                 continue;
             }
 
@@ -347,9 +354,7 @@ impl ImageSource for FolderSource {
             .entries
             .get(index)
             .ok_or_else(|| SourceError::Other(format!("entry index {index} out of bounds")))?;
-        std::fs::read(&entry.path).map_err(|err| {
-            SourceError::Other(format!("failed to read {}: {err}", entry.path.display()))
-        })
+        read_bytes_with_limit(&entry.path, MAX_ENCODED_FILE_BYTES)
     }
 
     fn entry_path(&self, index: usize) -> Option<PathBuf> {
@@ -391,6 +396,94 @@ impl ImageSource for FolderSource {
                 byte_size: e.byte_size,
             })
             .collect()
+    }
+}
+
+fn format_fs_open_error(op: &str, path: &Path, err: &std::io::Error) -> String {
+    if err.kind() == std::io::ErrorKind::NotFound {
+        format!("path not found: {}", path.display())
+    } else if is_permission_or_lock_error(err) {
+        format!(
+            "access denied while trying to {op} {}: {err}",
+            path.display()
+        )
+    } else {
+        format!("failed to {op} {}: {err}", path.display())
+    }
+}
+
+fn is_sharing_or_lock_error(err: &std::io::Error) -> bool {
+    #[cfg(windows)]
+    {
+        matches!(err.raw_os_error(), Some(32 | 33))
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = err;
+        false
+    }
+}
+
+fn is_permission_or_lock_error(err: &std::io::Error) -> bool {
+    err.kind() == std::io::ErrorKind::PermissionDenied
+        || is_sharing_or_lock_error(err)
+        || (cfg!(windows) && err.raw_os_error() == Some(5))
+}
+
+fn classify_fs_read_error(path: &Path, err: &std::io::Error) -> SourceError {
+    if err.kind() == std::io::ErrorKind::NotFound {
+        SourceError::NotFound(format!("File no longer exists: {}", path.display()))
+    } else if is_permission_or_lock_error(err) {
+        SourceError::PermissionDenied(format!(
+            "Access denied or file is locked: {}",
+            path.display()
+        ))
+    } else {
+        SourceError::Other(format!("failed to read {}: {err}", path.display()))
+    }
+}
+
+fn read_bytes_with_limit(path: &Path, max_bytes: u64) -> Result<Vec<u8>, SourceError> {
+    let mut delays_ms = [40u64, 80, 160].into_iter();
+
+    loop {
+        let attempt_res = (|| -> std::io::Result<Result<Vec<u8>, SourceError>> {
+            let file = std::fs::File::open(path)?;
+            let meta = file.metadata()?;
+            if meta.len() > max_bytes {
+                return Ok(Err(SourceError::TooLarge(format!(
+                    "{} ({:.1} MiB) exceeds {} MiB limit",
+                    path.display(),
+                    meta.len() as f64 / (1024.0 * 1024.0),
+                    max_bytes / (1024 * 1024)
+                ))));
+            }
+            let cap = (meta.len() as usize).min(max_bytes as usize);
+            let mut buf = Vec::with_capacity(cap);
+            file.take(max_bytes.saturating_add(1))
+                .read_to_end(&mut buf)?;
+            if buf.len() as u64 > max_bytes {
+                return Ok(Err(SourceError::TooLarge(format!(
+                    "{} exceeds {} MiB limit",
+                    path.display(),
+                    max_bytes / (1024 * 1024)
+                ))));
+            }
+            Ok(Ok(buf))
+        })();
+
+        match attempt_res {
+            Ok(inner) => return inner,
+            Err(err) => {
+                if is_permission_or_lock_error(&err)
+                    && let Some(delay) = delays_ms.next()
+                {
+                    std::thread::sleep(Duration::from_millis(delay));
+                    continue;
+                }
+                return Err(classify_fs_read_error(path, &err));
+            }
+        }
     }
 }
 
@@ -739,6 +832,46 @@ mod tests {
         assert_eq!(
             names(&restored),
             vec!["large.png", "medium.png", "small.png"]
+        );
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn read_bytes_reports_not_found_and_too_large() {
+        use std::time::UNIX_EPOCH;
+
+        use super::read_bytes_with_limit;
+        use crate::source::SourceError;
+
+        let unique = format!(
+            "quicklime_read_limits_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        let temp_dir = std::env::temp_dir().join(unique);
+        std::fs::create_dir_all(&temp_dir).expect("create temp dir");
+
+        let missing = temp_dir.join("missing.png");
+        assert!(matches!(
+            read_bytes_with_limit(&missing, 1024),
+            Err(SourceError::NotFound(_))
+        ));
+
+        let big = temp_dir.join("big.bin");
+        std::fs::write(&big, vec![0u8; 2048]).expect("write big file");
+        assert!(matches!(
+            read_bytes_with_limit(&big, 1024),
+            Err(SourceError::TooLarge(_))
+        ));
+        assert_eq!(
+            read_bytes_with_limit(&big, 4096)
+                .expect("within limit")
+                .len(),
+            2048
         );
 
         let _ = std::fs::remove_dir_all(&temp_dir);

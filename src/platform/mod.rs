@@ -149,8 +149,10 @@ pub fn restore_from_recycle_bin(item: &RecycledItem) -> Result<PathBuf, RestoreE
 
 /// Permanently deletes `path` from disk.
 pub fn delete_permanently(path: &Path) -> Result<(), String> {
-    if !path.is_file() {
-        return Err(format!("file does not exist: {}", path.display()));
+    let meta = std::fs::symlink_metadata(path)
+        .map_err(|err| format!("failed to inspect {}: {err}", path.display()))?;
+    if meta.is_dir() || std::fs::metadata(path).is_ok_and(|m| m.is_dir()) {
+        return Err(format!("refusing to delete directory: {}", path.display()));
     }
     std::fs::remove_file(path)
         .map_err(|err| format!("failed to permanently delete {}: {err}", path.display()))

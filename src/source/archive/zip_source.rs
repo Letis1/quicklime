@@ -483,6 +483,9 @@ fn map_zip_read_error(err: SourceError, encrypted: bool) -> ArchiveOpenError {
     match err {
         SourceError::PasswordRequired => ArchiveOpenError::PasswordRequired,
         SourceError::WrongPassword => ArchiveOpenError::WrongPassword,
+        SourceError::NotFound(msg)
+        | SourceError::PermissionDenied(msg)
+        | SourceError::TooLarge(msg) => ArchiveOpenError::Other(msg),
         SourceError::Other(msg) => {
             let lower = msg.to_ascii_lowercase();
             if encrypted

@@ -702,18 +702,24 @@ pub fn build_ui(ui: &mut egui::Ui, state: &mut UiState) -> UiFrameOutput {
                 ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
                     ui.vertical_centered(|ui| {
                         ui.add_space((rect.height() * 0.40).max(0.0));
-                        ui.colored_label(
-                            Color32::from_rgb(235, 118, 118),
-                            egui::RichText::new(
-                                state
-                                    .error_title
-                                    .as_deref()
-                                    .unwrap_or("Unable to decode image"),
+                        ui.set_max_width(480.0);
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(
+                                    state
+                                        .error_title
+                                        .as_deref()
+                                        .unwrap_or("Unable to decode image"),
+                                )
+                                .color(Color32::from_rgb(235, 118, 118))
+                                .strong(),
                             )
-                            .strong(),
+                            .wrap(),
                         );
                         ui.add_space(6.0);
-                        ui.label(egui::RichText::new(err).color(TEXT_SECONDARY));
+                        ui.add(
+                            egui::Label::new(egui::RichText::new(err).color(TEXT_SECONDARY)).wrap(),
+                        );
                     });
                 });
             } else if let Some(opening) = &state.opening_label {

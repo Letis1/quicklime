@@ -439,7 +439,14 @@ fn worker_loop(shared: Arc<SharedState>, notify: Arc<dyn Fn() + Send + Sync>) {
             continue;
         }
 
-        let decoded = decode_from_source(&*job.source, job.index).map(Arc::new);
+        let decoded = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            decode_from_source(&*job.source, job.index)
+        })) {
+            Ok(res) => res.map(Arc::new),
+            Err(_) => Err(DecodeError::Codec(
+                "decoder panicked on malformed image data".to_owned(),
+            )),
+        };
         let post_stale = if job.is_prefetch {
             let queue = shared.queue.lock().expect("decode queue lock poisoned");
             let active_gen = shared.current_generation.load(Ordering::Acquire);
@@ -747,5 +754,94 @@ mod tests {
             !recorded.contains(&4),
             "last entry was read during page 1 prefetch: {recorded:?}"
         );
+    }
+
+    #[test]
+    fn worker_recovers_from_panicking_source_without_stranding_subsequent_jobs() {
+        use std::sync::mpsc;
+
+        use super::DecodeError;
+
+        struct MixedSource {
+            valid_png: Vec<u8>,
+        }
+        impl ImageSource for MixedSource {
+            fn source_label(&self) -> &str {
+                "mixed"
+            }
+            fn len(&self) -> usize {
+                2
+            }
+            fn entry_meta(&self, index: usize) -> Option<crate::source::EntryMeta> {
+                Some(crate::source::EntryMeta {
+                    display_name: format!("{index}.png"),
+                    full_label: format!("{index}.png"),
+                    byte_size: Some(self.valid_png.len() as u64),
+                    extension: Some("png".to_owned()),
+                })
+            }
+            fn read_bytes(&self, index: usize) -> Result<Vec<u8>, SourceError> {
+                if index == 0 {
+                    panic!("simulated decoder panic");
+                }
+                Ok(self.valid_png.clone())
+            }
+            fn entry_path(&self, _index: usize) -> Option<PathBuf> {
+                None
+            }
+            fn entry_id(&self, index: usize) -> Option<EntryId> {
+                (index < 2).then_some(EntryId::ArchiveMember(index))
+            }
+        }
+
+        let mut png_bytes = Vec::new();
+        image::RgbaImage::from_pixel(2, 2, image::Rgba([20, 40, 60, 255]))
+            .write_to(
+                &mut std::io::Cursor::new(&mut png_bytes),
+                image::ImageFormat::Png,
+            )
+            .expect("encode png");
+
+        let source: Arc<dyn ImageSource> = Arc::new(MixedSource {
+            valid_png: png_bytes,
+        });
+        let (tx, rx) = mpsc::channel();
+        let mut cache = ImageCache::with_workers(1024 * 1024, 1, move || {
+            let _ = tx.send(());
+        });
+
+        // Index 0 panics inside the single worker thread.
+        cache.request_and_prefetch(&source, SourceId(1), 0);
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        let mut panic_err = None;
+        while panic_err.is_none() {
+            let rem = deadline.saturating_duration_since(std::time::Instant::now());
+            assert!(!rem.is_zero(), "timed out waiting for panic decode result");
+            let _ = rx.recv_timeout(rem);
+            for res in cache.poll_results() {
+                if res.key.entry_id == EntryId::ArchiveMember(0) && !res.cancelled {
+                    panic_err = Some(res.result);
+                }
+            }
+        }
+        assert!(matches!(panic_err, Some(Err(DecodeError::Codec(_)))));
+
+        // The single worker thread must remain alive and decode index 1 cleanly.
+        let key1 = CacheKey {
+            source_id: SourceId(1),
+            entry_id: EntryId::ArchiveMember(1),
+            revision: EntryRevision::default(),
+        };
+        cache.request_and_prefetch(&source, SourceId(1), 1);
+        let deadline2 = std::time::Instant::now() + Duration::from_secs(3);
+        while cache.get(&key1).is_none() {
+            let rem = deadline2.saturating_duration_since(std::time::Instant::now());
+            assert!(
+                !rem.is_zero(),
+                "worker thread died after panic; index 1 never completed"
+            );
+            let _ = rx.recv_timeout(rem);
+            let _ = cache.poll_results();
+        }
     }
 }

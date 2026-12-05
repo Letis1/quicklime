@@ -120,6 +120,9 @@ pub struct EntrySummary {
 pub enum SourceError {
     PasswordRequired,
     WrongPassword,
+    NotFound(String),
+    PermissionDenied(String),
+    TooLarge(String),
     Other(String),
 }
 
@@ -128,6 +131,9 @@ impl fmt::Display for SourceError {
         match self {
             Self::PasswordRequired => write!(f, "archive password required"),
             Self::WrongPassword => write!(f, "incorrect archive password"),
+            Self::NotFound(msg) | Self::PermissionDenied(msg) | Self::TooLarge(msg) => {
+                f.write_str(msg)
+            }
             Self::Other(msg) => f.write_str(msg),
         }
     }

@@ -70,39 +70,100 @@ pub fn decode_bytes_with_limit(
     ext_hint: Option<&str>,
     max_bytes: usize,
 ) -> Result<DecodedImage, String> {
+    if bytes.is_empty() {
+        return Err("File is empty (0 bytes)".to_owned());
+    }
+
     let ext_lower = ext_hint.map(str::to_ascii_lowercase);
     let ext = ext_lower.as_deref();
 
-    if is_jxl(bytes, ext) {
+    if is_jxl_magic(bytes) {
         return decode_jxl(bytes, max_bytes);
     }
 
-    if is_svg(bytes, ext) {
+    if is_svg_content(bytes) {
         return decode_svg(bytes, max_bytes);
     }
 
     if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
-        return decode_gif(bytes, max_bytes);
+        return decode_with_wic_fallback(bytes, ext, max_bytes, || decode_gif(bytes, max_bytes));
     }
 
     if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
-        return decode_webp(bytes, max_bytes);
+        return decode_with_wic_fallback(bytes, ext, max_bytes, || decode_webp(bytes, max_bytes));
     }
 
     if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
-        return decode_png_or_apng(bytes, max_bytes);
+        return decode_with_wic_fallback(bytes, ext, max_bytes, || {
+            decode_png_or_apng(bytes, max_bytes)
+        });
     }
 
-    if ext == Some("pcx") {
-        return decode_pcx(bytes, max_bytes);
-    }
-
-    if is_tiff(bytes, ext)
+    if is_tiff_magic(bytes)
         && let Ok(decoded) = decode_tiff(bytes, max_bytes)
     {
         return Ok(decoded);
     }
 
+    if let Some(specialty_res) = try_extension_specialty(bytes, ext, max_bytes) {
+        match specialty_res {
+            Ok(img) => return Ok(img),
+            Err(specialty_err) => {
+                // Misnamed files (e.g. a PNG saved with a .jxl or .svg extension) fall through to magic-byte / WIC decoding.
+                if let Ok(img) = decode_generic_and_wic(bytes, ext, max_bytes) {
+                    return Ok(img);
+                }
+                return Err(specialty_err);
+            }
+        }
+    }
+
+    decode_generic_and_wic(bytes, ext, max_bytes)
+}
+
+fn try_extension_specialty(
+    bytes: &[u8],
+    ext: Option<&str>,
+    max_bytes: usize,
+) -> Option<Result<DecodedImage, String>> {
+    match ext {
+        Some("jxl") => Some(decode_jxl(bytes, max_bytes)),
+        Some("svg" | "svgz") => Some(decode_svg(bytes, max_bytes)),
+        Some("pcx") => Some(decode_pcx(bytes, max_bytes)),
+        Some("tif" | "tiff") => Some(decode_tiff(bytes, max_bytes)),
+        _ => None,
+    }
+}
+
+fn decode_with_wic_fallback(
+    bytes: &[u8],
+    ext: Option<&str>,
+    max_bytes: usize,
+    primary: impl FnOnce() -> Result<DecodedImage, String>,
+) -> Result<DecodedImage, String> {
+    match primary() {
+        Ok(img) => Ok(img),
+        Err(primary_err) => {
+            #[cfg(windows)]
+            {
+                wic::decode_with_wic(bytes, ext, max_bytes)
+                    .map(|img| apply_exif_if_static(img, bytes))
+                    .map_err(|_| primary_err)
+            }
+            #[cfg(not(windows))]
+            {
+                let _ = (ext, max_bytes);
+                Err(primary_err)
+            }
+        }
+    }
+}
+
+fn decode_generic_and_wic(
+    bytes: &[u8],
+    ext: Option<&str>,
+    max_bytes: usize,
+) -> Result<DecodedImage, String> {
     match decode_via_image_crate(bytes, ext, max_bytes) {
         Ok(decoded) => Ok(decoded),
         Err(image_err) => {
@@ -120,24 +181,19 @@ pub fn decode_bytes_with_limit(
     }
 }
 
-fn is_jxl(bytes: &[u8], ext: Option<&str>) -> bool {
+fn is_jxl_magic(bytes: &[u8]) -> bool {
     bytes.starts_with(&[0xFF, 0x0A])
         || (bytes.len() >= 12 && &bytes[0..12] == b"\x00\x00\x00\x0cJXL \x0d\x0a\x87\x0a")
-        || ext == Some("jxl")
 }
 
-fn is_tiff(bytes: &[u8], ext: Option<&str>) -> bool {
+fn is_tiff_magic(bytes: &[u8]) -> bool {
     bytes.starts_with(b"II\x2A\x00")
         || bytes.starts_with(b"MM\x00\x2A")
         || bytes.starts_with(b"II\x2B\x00")
         || bytes.starts_with(b"MM\x00\x2B")
-        || matches!(ext, Some("tif" | "tiff"))
 }
 
-fn is_svg(bytes: &[u8], ext: Option<&str>) -> bool {
-    if matches!(ext, Some("svg" | "svgz")) {
-        return true;
-    }
+fn is_svg_content(bytes: &[u8]) -> bool {
     let prefix = std::str::from_utf8(&bytes[..bytes.len().min(256)])
         .unwrap_or("")
         .trim_start();
@@ -893,7 +949,16 @@ fn collect_image_frames<'a>(
         let Some(frame_res) = frames.next() else {
             break;
         };
-        let frame = frame_res.map_err(|err| format!("animation frame decode failed: {err}"))?;
+        let frame = match frame_res {
+            Ok(frame) => frame,
+            Err(err) => {
+                if !out.is_empty() {
+                    truncated = true;
+                    break;
+                }
+                return Err(format!("animation frame decode failed: {err}"));
+            }
+        };
         let (num, den) = frame.delay().numer_denom_ms();
         let ms = if den == 0 {
             100
@@ -1177,5 +1242,41 @@ mod tests {
         assert_eq!((decoded.frames[1].width, decoded.frames[1].height), (5, 2));
         assert_eq!(&decoded.frames[0].rgba[0..4], &[200, 40, 20, 255]);
         assert_eq!(&decoded.frames[1].rgba[0..4], &[10, 180, 220, 255]);
+    }
+
+    #[test]
+    fn empty_file_and_misnamed_extensions_decode_or_error_cleanly() {
+        let empty_err = decode_bytes(b"", Some("png")).expect_err("empty file must error");
+        assert!(empty_err.contains("empty"), "got {empty_err}");
+
+        let mut png_bytes = Vec::new();
+        image::RgbaImage::from_pixel(2, 2, image::Rgba([40, 120, 200, 255]))
+            .write_to(
+                &mut std::io::Cursor::new(&mut png_bytes),
+                image::ImageFormat::Png,
+            )
+            .expect("encode png");
+
+        for wrong_ext in ["jxl", "svg", "pcx", "tif"] {
+            let decoded = decode_bytes(&png_bytes, Some(wrong_ext))
+                .expect("PNG magic bytes should override mismatched extension");
+            assert_eq!(decoded.format_name, "PNG");
+            assert_eq!(decoded.dimensions(), (2, 2));
+        }
+
+        let mut jpeg_bytes = Vec::new();
+        image::RgbImage::from_pixel(2, 2, image::Rgb([180, 60, 30]))
+            .write_to(
+                &mut std::io::Cursor::new(&mut jpeg_bytes),
+                image::ImageFormat::Jpeg,
+            )
+            .expect("encode jpeg");
+
+        for wrong_ext in ["jxl", "pcx"] {
+            let decoded = decode_bytes(&jpeg_bytes, Some(wrong_ext))
+                .expect("JPEG magic bytes should override mismatched specialty extension");
+            assert_eq!(decoded.format_name, "JPEG");
+            assert_eq!(decoded.dimensions(), (2, 2));
+        }
     }
 }

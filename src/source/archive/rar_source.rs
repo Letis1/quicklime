@@ -182,7 +182,10 @@ impl RarSource {
             source.extract_entry(enc_idx).map_err(|err| match err {
                 SourceError::PasswordRequired => ArchiveOpenError::PasswordRequired,
                 SourceError::WrongPassword => ArchiveOpenError::WrongPassword,
-                SourceError::Other(msg) => ArchiveOpenError::Other(msg),
+                SourceError::NotFound(msg)
+                | SourceError::PermissionDenied(msg)
+                | SourceError::TooLarge(msg)
+                | SourceError::Other(msg) => ArchiveOpenError::Other(msg),
             })?;
         }
 

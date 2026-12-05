@@ -265,6 +265,14 @@ impl GpuState {
             force_fallback_adapter: false,
             apply_limit_buckets: false,
         }))
+        .or_else(|_| {
+            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::LowPower,
+                compatible_surface: Some(&surface),
+                force_fallback_adapter: true,
+                apply_limit_buckets: false,
+            }))
+        })
         .expect("failed to find a suitable GPU adapter");
 
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
@@ -277,13 +285,24 @@ impl GpuState {
         }))
         .expect("failed to create wgpu device");
 
+        device.on_uncaptured_error(Arc::new(|err| {
+            eprintln!("wgpu uncaptured error: {err}");
+        }));
+
         let caps = surface.get_capabilities(&adapter);
         let format = caps
             .formats
             .iter()
             .copied()
             .find(wgpu::TextureFormat::is_srgb)
-            .unwrap_or(caps.formats[0]);
+            .or_else(|| caps.formats.first().copied())
+            .expect("surface reported no supported texture formats");
+
+        let alpha_mode = caps
+            .alpha_modes
+            .first()
+            .copied()
+            .expect("surface reported no supported alpha modes");
 
         let config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
@@ -292,7 +311,7 @@ impl GpuState {
             width: size.width.max(1),
             height: size.height.max(1),
             present_mode: wgpu::PresentMode::Fifo,
-            alpha_mode: caps.alpha_modes[0],
+            alpha_mode,
             view_formats: vec![],
             desired_maximum_frame_latency: 2,
         };
@@ -346,6 +365,7 @@ pub struct QuicklimeApp {
     folder_rescan_pending: bool,
     folder_rescan_results: FolderRescanResults,
     pending_reload_notice_key: Option<CacheKey>,
+    pending_write_retry_key: Option<CacheKey>,
     active_archive_path: Option<PathBuf>,
     drag_temp_dir: Option<PathBuf>,
     drag_temp_seq: u64,
@@ -369,6 +389,8 @@ pub struct QuicklimeApp {
     settings: Settings,
     last_saved_settings: Settings,
     settings_dirty_at: Option<Instant>,
+    settings_load_error: Option<String>,
+    settings_save_warned: bool,
 }
 
 impl QuicklimeApp {
@@ -378,10 +400,10 @@ impl QuicklimeApp {
         ui::apply_theme(&egui_ctx);
 
         let settings_path = settings::default_settings_path();
-        let loaded_settings = settings_path
-            .as_deref()
-            .map(|p| settings::load_from_path(p).0)
-            .unwrap_or_default();
+        let (loaded_settings, settings_load_error) = match settings_path.as_deref() {
+            Some(p) => settings::load_from_path(p),
+            None => (Settings::default(), None),
+        };
 
         let ui_state = UiState {
             zoom_mode: loaded_settings.zoom_mode,
@@ -426,6 +448,7 @@ impl QuicklimeApp {
             folder_rescan_pending: false,
             folder_rescan_results: Arc::new(Mutex::new(Vec::new())),
             pending_reload_notice_key: None,
+            pending_write_retry_key: None,
             active_archive_path: None,
             drag_temp_dir: None,
             drag_temp_seq: 0,
@@ -449,6 +472,8 @@ impl QuicklimeApp {
             last_saved_settings: loaded_settings.clone(),
             settings: loaded_settings,
             settings_dirty_at: None,
+            settings_load_error,
+            settings_save_warned: false,
         }
     }
 
@@ -694,6 +719,7 @@ impl QuicklimeApp {
         self.wheel_nav_accum = 0.0;
         self.source_id = SourceId(self.source_id.0 + 1);
         self.pending_reload_notice_key = None;
+        self.pending_write_retry_key = None;
         self.folder_rescan_at = None;
         self.folder_rescan_pending = false;
         let same_folder = self
@@ -772,6 +798,15 @@ impl QuicklimeApp {
     }
 
     fn apply_open_error(&mut self, path: PathBuf, err: String) {
+        self.ui_state.opening_label = None;
+        if self.source.is_some() {
+            self.ui_state.loading =
+                self.active_image.is_none() && self.ui_state.error_message.is_none();
+            self.ui_state.show_toast(err, Duration::from_secs(4));
+            self.request_redraw();
+            return;
+        }
+
         // Invalidate any in-flight decode from the previous source so it cannot overwrite the error.
         self.source_id = SourceId(self.source_id.0 + 1);
         self.source = None;
@@ -780,6 +815,7 @@ impl QuicklimeApp {
         self.folder_rescan_at = None;
         self.folder_rescan_pending = false;
         self.pending_reload_notice_key = None;
+        self.pending_write_retry_key = None;
         self.active_file_op_id = None;
         self.ui_state.file_op_label = None;
         self.ui_state.delete_confirm = None;
@@ -791,7 +827,6 @@ impl QuicklimeApp {
         self.active_image = None;
         self.anim = AnimPlayback::default();
         self.ui_state.password_prompt = None;
-        self.ui_state.opening_label = None;
         self.ui_state.active_path = Some(path);
         self.ui_state.source_label = None;
         self.ui_state.active_full_label = None;
@@ -852,6 +887,8 @@ impl QuicklimeApp {
         let index = index.min(source.len() - 1);
         self.active_index = index;
         self.active_entry_id = source.entry_id(index);
+        self.pending_reload_notice_key = None;
+        self.pending_write_retry_key = None;
         self.active_image = None;
         self.anim = AnimPlayback::default();
         self.zoom_mode = self.base_zoom_mode;
@@ -1040,6 +1077,10 @@ impl QuicklimeApp {
 
     fn flush_settings_if_dirty(&mut self) {
         self.settings_dirty_at = None;
+        if self.settings_load_error.is_some() {
+            // Preserve the user's unreadable/corrupt settings file rather than overwriting it with defaults.
+            return;
+        }
         if self.settings == self.last_saved_settings {
             return;
         }
@@ -1048,8 +1089,16 @@ impl QuicklimeApp {
         };
         if let Err(err) = settings::save_to_path(&self.settings, path) {
             eprintln!("warning: {err}");
+            if !self.settings_save_warned {
+                self.settings_save_warned = true;
+                self.ui_state.show_toast(
+                    format!("Could not save settings: {err}"),
+                    Duration::from_secs(4),
+                );
+            }
         } else {
             self.last_saved_settings = self.settings.clone();
+            self.settings_save_warned = false;
         }
     }
 
@@ -1209,6 +1258,7 @@ impl QuicklimeApp {
                 Ok(img) => {
                     let is_reload =
                         self.pending_reload_notice_key.take().as_ref() == Some(&res.key);
+                    self.pending_write_retry_key = None;
                     self.activate_decoded_image(img);
                     if is_reload {
                         self.ui_state
@@ -1243,7 +1293,51 @@ impl QuicklimeApp {
                     }
                     self.request_redraw();
                 }
+                Err(DecodeError::Source(SourceError::NotFound(msg))) => {
+                    self.pending_reload_notice_key = None;
+                    self.ui_state.loading = false;
+                    self.ui_state.error_title = Some("File not found".to_owned());
+                    self.ui_state.error_message = Some(msg);
+                    if let Some(gpu) = &mut self.gpu {
+                        gpu.frame_renderer.viewport_mut().clear_image();
+                    }
+                    if self.active_folder.is_some() {
+                        self.schedule_folder_rescan(self.source_id);
+                    }
+                    self.request_redraw();
+                }
+                Err(DecodeError::Source(SourceError::PermissionDenied(msg))) => {
+                    self.pending_reload_notice_key = None;
+                    self.ui_state.loading = false;
+                    self.ui_state.error_title = Some("Permission denied".to_owned());
+                    self.ui_state.error_message = Some(msg);
+                    if let Some(gpu) = &mut self.gpu {
+                        gpu.frame_renderer.viewport_mut().clear_image();
+                    }
+                    self.request_redraw();
+                }
+                Err(DecodeError::Source(SourceError::TooLarge(msg))) => {
+                    self.pending_reload_notice_key = None;
+                    self.ui_state.loading = false;
+                    self.ui_state.error_title = Some("File too large".to_owned());
+                    self.ui_state.error_message = Some(msg);
+                    if let Some(gpu) = &mut self.gpu {
+                        gpu.frame_renderer.viewport_mut().clear_image();
+                    }
+                    self.request_redraw();
+                }
                 Err(err) => {
+                    // An external writer may have been mid-flush when the 180 ms rescan fired; schedule one retry.
+                    let is_reload = self.pending_reload_notice_key.as_ref() == Some(&res.key);
+                    if is_reload
+                        && self.active_folder.is_some()
+                        && self.pending_write_retry_key.as_ref() != Some(&res.key)
+                    {
+                        self.pending_write_retry_key = Some(res.key.clone());
+                        self.folder_rescan_at = Some(Instant::now() + Duration::from_millis(450));
+                    } else {
+                        self.pending_reload_notice_key = None;
+                    }
                     self.ui_state.loading = false;
                     self.ui_state.error_title = Some("Unable to decode image".to_owned());
                     self.ui_state.error_message = Some(err.to_string());
@@ -1670,7 +1764,11 @@ impl QuicklimeApp {
     }
 
     fn request_delete_active(&mut self, permanent: bool) {
-        if self.has_file_op_in_flight() || self.ui_state.has_modal() {
+        if self.has_file_op_in_flight()
+            || self.ui_state.has_modal()
+            || self.ui_state.opening_label.is_some()
+            || self.ui_state.loading
+        {
             return;
         }
         let Some(source) = &self.source else {
@@ -1804,7 +1902,10 @@ impl QuicklimeApp {
     }
 
     fn request_restore_last_deleted(&mut self) {
-        if self.has_file_op_in_flight() || self.ui_state.has_modal() {
+        if self.has_file_op_in_flight()
+            || self.ui_state.has_modal()
+            || self.ui_state.opening_label.is_some()
+        {
             return;
         }
         let Some(folder) = &self.active_folder else {
@@ -2142,8 +2243,30 @@ impl QuicklimeApp {
             if source_id != self.source_id {
                 continue;
             }
-            let Ok(rescanned) = res else {
-                continue;
+            let rescanned = match res {
+                Ok(rescanned) => rescanned,
+                Err(err) => {
+                    let Some(prev_folder) = self.active_folder.clone() else {
+                        continue;
+                    };
+                    let dir = prev_folder.dir_path();
+                    if !dir.is_dir() || std::fs::read_dir(dir).is_err() {
+                        self.folder_watcher = None;
+                        self.folder_rescan_at = None;
+                        self.folder_rescan_pending = false;
+                        self.pending_reload_notice_key = None;
+                        self.pending_write_retry_key = None;
+                        self.enter_empty_folder_state();
+                        self.ui_state.clear_entries();
+                        self.ui_state.error_title = Some("Folder unavailable".to_owned());
+                        self.ui_state.error_message = Some(err.clone());
+                        if let Some(gpu) = &mut self.gpu {
+                            gpu.frame_renderer.viewport_mut().clear_image();
+                        }
+                        self.ui_state.show_toast(err, Duration::from_secs(4));
+                    }
+                    continue;
+                }
             };
             let Some(prev_folder) = self.active_folder.clone() else {
                 continue;
@@ -2715,6 +2838,13 @@ impl ApplicationHandler<AppEvent> for QuicklimeApp {
         self.egui_state = Some(egui_state);
         self.update_window_title();
 
+        if let Some(msg) = &self.settings_load_error {
+            self.ui_state.show_toast(
+                format!("Settings not loaded (keeping file untouched): {msg}"),
+                Duration::from_secs(5),
+            );
+        }
+
         if let Some(path) = self.initial_path.take() {
             self.open_path(path);
         } else {
@@ -2915,9 +3045,12 @@ fn delete_permanently_if_revision_matches(
     path: &Path,
     expected: EntryRevision,
 ) -> Result<(), String> {
-    let meta = std::fs::metadata(path)
+    let meta = std::fs::symlink_metadata(path)
         .map_err(|err| format!("failed to inspect {}: {err}", path.display()))?;
-    if !meta.is_file() {
+    if meta.is_dir() || std::fs::metadata(path).is_ok_and(|m| m.is_dir()) {
+        return Err(format!("refusing to delete directory: {}", path.display()));
+    }
+    if !meta.is_file() && !meta.file_type().is_symlink() {
         return Err(format!("file does not exist: {}", path.display()));
     }
     let current = EntryRevision {
@@ -3187,6 +3320,13 @@ mod tests {
         let res = super::delete_permanently_if_revision_matches(&file, expected);
         assert!(res.is_err(), "modified file must not be deleted");
         assert!(file.exists(), "replacement file must remain on disk");
+
+        let dir_res = super::delete_permanently_if_revision_matches(
+            &dir,
+            crate::source::EntryRevision::default(),
+        );
+        assert!(dir_res.is_err(), "directory paths must be rejected");
+        assert!(dir.is_dir(), "directory must remain intact");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

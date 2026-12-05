@@ -664,7 +664,7 @@ pub fn move_to_recycle_bin(path: &Path) -> Result<RecycleOutcome, String> {
 }
 
 pub fn restore_from_recycle_bin(item: &RecycledItem) -> Result<PathBuf, RestoreError> {
-    if item.original_path.exists() {
+    if std::fs::symlink_metadata(&item.original_path).is_ok() {
         return Err(RestoreError::Collision(
             "a file with that name already exists".to_string(),
         ));

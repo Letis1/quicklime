@@ -350,6 +350,9 @@ impl SevenZSource {
                 .map_err(|err| match err {
                     SourceError::PasswordRequired => ArchiveOpenError::PasswordRequired,
                     SourceError::WrongPassword => ArchiveOpenError::WrongPassword,
+                    SourceError::NotFound(msg)
+                    | SourceError::PermissionDenied(msg)
+                    | SourceError::TooLarge(msg) => ArchiveOpenError::Other(msg),
                     SourceError::Other(msg) => {
                         if looks_like_password_failure(&msg) {
                             ArchiveOpenError::WrongPassword
