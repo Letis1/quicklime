@@ -1,9 +1,9 @@
 use super::{ViewportRect, ViewportRenderer, ViewportTransform};
 
 const CLEAR_COLOR: wgpu::Color = wgpu::Color {
-    r: 0.0080,
-    g: 0.0086,
-    b: 0.0103,
+    r: 0.0056,
+    g: 0.0060,
+    b: 0.0075,
     a: 1.0,
 };
 
@@ -397,14 +397,14 @@ mod tests {
             ViewportTransform::default(),
         );
         assert_eq!(rect_empty.x, 0);
-        assert_eq!(rect_empty.y, 36);
+        assert_eq!(rect_empty.y, 40);
         assert_eq!(rect_empty.width, width);
         assert!(
-            rect_empty.y + rect_empty.height < height && rect_empty.height >= height - 70,
+            rect_empty.y + rect_empty.height < height && rect_empty.height >= height - 76,
             "expected viewport between top toolbar and bottom status bar, got {rect_empty:?}"
         );
 
-        let toolbar_has_bright_glyphs = rgba_empty[..(width * 36 * 4) as usize]
+        let toolbar_has_bright_glyphs = rgba_empty[..(width * 40 * 4) as usize]
             .as_chunks::<4>()
             .0
             .iter()
@@ -887,26 +887,48 @@ mod tests {
 
         let mut state = UiState {
             source_label: Some(r"C:\Pictures\Vacation".to_owned()),
-            active_path: Some(PathBuf::from(r"C:\Pictures\Vacation\photo_02.png")),
-            display_name: Some("photo_02.png".to_owned()),
+            active_path: Some(PathBuf::from(
+                r"C:\Pictures\Vacation\Vacation_2026_Okinawa_Coastal_Walkway_Sunset_Frame_0002.png",
+            )),
+            display_name: Some(
+                "Vacation_2026_Okinawa_Coastal_Walkway_Sunset_Frame_0002.png".to_owned(),
+            ),
             entry_index: 1,
             entry_count: 12,
             image_dimensions: Some((img_w, img_h)),
             file_size: Some(1_240_500),
             format_name: Some("PNG"),
+            files_sidebar_open: true,
             can_delete_entry: true,
             can_resort: true,
             sort_order: crate::source::FolderSortOrder {
                 key: crate::source::SortKey::DateModified,
                 direction: crate::source::SortDirection::Descending,
             },
+            sort_matched_explorer: true,
             undo_delete_name: Some("photo_01.png".to_owned()),
             toast: Some(ui::Toast {
-                message: "Moved photo_01.png to Recycle Bin — Ctrl+Z to undo".to_owned(),
+                message: "Moved photo_01.png to Recycle Bin".to_owned(),
                 expires_at: std::time::Instant::now() + std::time::Duration::from_secs(10),
+                show_undo: true,
             }),
             ..Default::default()
         };
+        state.set_entries(vec![
+            crate::source::EntrySummary {
+                display_path: "Vacation_2026_0001.png".to_owned(),
+                byte_size: Some(980_000),
+            },
+            crate::source::EntrySummary {
+                display_path: "Vacation_2026_Okinawa_Coastal_Walkway_Sunset_Frame_0002.png"
+                    .to_owned(),
+                byte_size: Some(1_240_500),
+            },
+            crate::source::EntrySummary {
+                display_path: "Vacation_2026_0003.png".to_owned(),
+                byte_size: Some(1_110_200),
+            },
+        ]);
 
         let (rgba_toolbar, _) = render_offscreen_frame(
             width,
@@ -915,16 +937,18 @@ mod tests {
             Some((img_w, img_h, &rgba_img)),
             ViewportTransform::default(),
         );
-        let toolbar_has_bright_glyphs = rgba_toolbar[..(width * 36 * 4) as usize]
+        let toolbar_has_bright_glyphs = rgba_toolbar[..(width * 40 * 4) as usize]
             .as_chunks::<4>()
             .0
             .iter()
             .any(|px| px[0] > 140 || px[1] > 140 || px[2] > 140);
         assert!(
             toolbar_has_bright_glyphs,
-            "expected rasterized toolbar icons including Trash and Undo"
+            "expected rasterized toolbar icons and File Pill glyphs"
         );
         maybe_dump_png("phase3b_delete_toolbar", width, height, &rgba_toolbar);
+
+        state.files_sidebar_open = false;
 
         state.toast = None;
         state.delete_confirm = Some(ui::DeleteConfirmState {
@@ -955,5 +979,46 @@ mod tests {
             "expected opaque permanent-delete modal over screen center, got {modal_center_px:?}"
         );
         maybe_dump_png("phase3b_delete_confirm_modal", width, height, &rgba_modal);
+    }
+
+    #[test]
+    fn headless_render_context_menu_stays_compact() {
+        let width = 1280u32;
+        let height = 800u32;
+        let img_w = 320u32;
+        let img_h = 240u32;
+        let rgba_img = [58, 128, 185, 255].repeat((img_w * img_h) as usize);
+
+        let mut state = UiState {
+            source_label: Some(r"C:\Pictures\Vacation".to_owned()),
+            active_path: Some(PathBuf::from(r"C:\Pictures\Vacation\photo_02.png")),
+            display_name: Some("photo_02.png".to_owned()),
+            entry_index: 1,
+            entry_count: 12,
+            image_dimensions: Some((img_w, img_h)),
+            file_size: Some(1_240_500),
+            format_name: Some("PNG"),
+            can_delete_entry: true,
+            can_resort: true,
+            context_menu_pos: Some(egui::pos2(380.0, 180.0)),
+            ..Default::default()
+        };
+
+        let (rgba, _) = render_offscreen_frame(
+            width,
+            height,
+            &mut state,
+            Some((img_w, img_h, &rgba_img)),
+            ViewportTransform::default(),
+        );
+
+        // At x=720, y=220 (far right of a compact ~252px menu anchored at x=380), pixel should remain dark canvas.
+        let idx = ((220 * width + 720) * 4) as usize;
+        let px = &rgba[idx..idx + 4];
+        assert!(
+            px[0] < 24 && px[1] < 24 && px[2] < 28,
+            "context menu leaked past compact width at x=720: {px:?}"
+        );
+        maybe_dump_png("phase3d_context_menu", width, height, &rgba);
     }
 }

@@ -1,15 +1,16 @@
 pub mod icons;
 
 use std::collections::{HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use egui::{
-    Color32, CornerRadius, FontData, FontDefinitions, FontFamily, Frame, Margin, Stroke, Vec2,
+    Color32, CornerRadius, FontData, FontDefinitions, FontFamily, FontId, Frame, Margin, Pos2,
+    Rect, Sense, Stroke, TextStyle, Vec2,
 };
 
-use self::icons::{Icon, drag_icon_button, draw_icon, icon_button};
+use self::icons::{Icon, draw_icon, icon_button, pill_toggle_button};
 use crate::render::ZoomMode;
 use crate::settings::{
     FILES_SIDEBAR_DEFAULT_WIDTH, FILES_SIDEBAR_MAX_WIDTH, FILES_SIDEBAR_MIN_WIDTH,
@@ -18,6 +19,21 @@ use crate::settings::{
 use crate::source::{
     EntryId, EntryRevision, EntrySummary, FolderSortOrder, SortDirection, SortKey,
 };
+
+// Layered darkroom surface & text palette.
+const CHROME_BG: Color32 = Color32::from_rgb(26, 28, 33);
+const WELL_BG: Color32 = Color32::from_rgb(18, 20, 24);
+const ELEVATED_BG: Color32 = Color32::from_rgb(35, 38, 46);
+const ELEVATED_HOVER_BG: Color32 = Color32::from_rgb(45, 49, 59);
+const ACTIVE_PILL_BG: Color32 = Color32::from_rgb(50, 55, 67);
+const POPUP_BG: Color32 = Color32::from_rgb(30, 33, 40);
+const BORDER_SUBTLE: Color32 = Color32::from_rgb(42, 46, 56);
+const BORDER_STRONG: Color32 = Color32::from_rgb(64, 70, 84);
+const TEXT_PRIMARY: Color32 = Color32::from_rgb(232, 236, 244);
+const TEXT_SECONDARY: Color32 = Color32::from_rgb(154, 162, 178);
+const TEXT_MUTED: Color32 = Color32::from_rgb(104, 111, 126);
+const ACCENT: Color32 = Color32::from_rgb(120, 172, 232);
+const MENU_WIDTH: f32 = 240.0;
 
 /// High-level actions emitted by the UI chrome and handled by the application controller.
 #[derive(Debug, Clone)]
@@ -33,6 +49,7 @@ pub enum UiAction {
     ZoomActual,
     ToggleSmooth,
     CopyImage,
+    PasteImage,
     StartDragOut,
     DeleteImage,
     RestoreLastDeleted,
@@ -60,6 +77,7 @@ pub enum UiAction {
 pub struct Toast {
     pub message: String,
     pub expires_at: Instant,
+    pub show_undo: bool,
 }
 
 /// Reason a file deletion requires explicit permanent-delete confirmation.
@@ -156,6 +174,7 @@ pub struct UiState {
     pub undo_delete_name: Option<String>,
     pub file_op_label: Option<&'static str>,
     pub toast: Option<Toast>,
+    pub context_menu_pos: Option<Pos2>,
     pub password_prompt: Option<PasswordPromptState>,
     pub delete_confirm: Option<DeleteConfirmState>,
 }
@@ -207,6 +226,7 @@ impl Default for UiState {
             undo_delete_name: None,
             file_op_label: None,
             toast: None,
+            context_menu_pos: None,
             password_prompt: None,
             delete_confirm: None,
         }
@@ -322,11 +342,22 @@ impl UiState {
             }
         }
     }
+
     /// Displays a transient toast notification for `duration`.
     pub fn show_toast(&mut self, message: impl Into<String>, duration: Duration) {
         self.toast = Some(Toast {
             message: message.into(),
             expires_at: Instant::now() + duration,
+            show_undo: false,
+        });
+    }
+
+    /// Displays a transient toast notification with an inline clickable Undo button.
+    pub fn show_undo_toast(&mut self, message: impl Into<String>, duration: Duration) {
+        self.toast = Some(Toast {
+            message: message.into(),
+            expires_at: Instant::now() + duration,
+            show_undo: true,
         });
     }
 
@@ -343,6 +374,29 @@ impl UiState {
             None
         }
     }
+
+    fn active_file_name(&self) -> Option<&str> {
+        self.display_name.as_deref().or_else(|| {
+            self.active_path
+                .as_deref()
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str())
+        })
+    }
+
+    fn copyable_location(&self) -> Option<String> {
+        if self.archive_format.is_some() {
+            self.active_full_label
+                .clone()
+                .or_else(|| self.source_label.clone())
+        } else {
+            self.active_path
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .or_else(|| self.active_full_label.clone())
+                .or_else(|| self.source_label.clone())
+        }
+    }
 }
 
 /// Output collected from a single UI layout pass.
@@ -354,38 +408,79 @@ pub struct UiFrameOutput {
     /// True when the user double-clicked directly on the image viewport.
     pub canvas_double_clicked: bool,
     /// Logical drag delta while dragging the primary button inside the image viewport.
-    pub canvas_drag_delta: egui::Vec2,
+    pub canvas_drag_delta: Vec2,
 }
 
 /// Configures Quicklime's dark, low-glare desktop theme on `ctx`.
 pub fn apply_theme(ctx: &egui::Context) {
     let mut visuals = egui::Visuals::dark();
-    visuals.panel_fill = Color32::from_rgb(28, 30, 35);
-    visuals.window_fill = Color32::from_rgb(32, 34, 40);
-    visuals.extreme_bg_color = Color32::from_rgb(20, 21, 25);
-    visuals.faint_bg_color = Color32::from_rgb(36, 39, 46);
+    visuals.panel_fill = CHROME_BG;
+    visuals.window_fill = POPUP_BG;
+    visuals.extreme_bg_color = WELL_BG;
+    visuals.faint_bg_color = ELEVATED_BG;
+    visuals.override_text_color = Some(TEXT_PRIMARY);
+    visuals.window_corner_radius = CornerRadius::same(8);
+    visuals.window_stroke = Stroke::new(1.0, BORDER_STRONG);
+    visuals.menu_corner_radius = CornerRadius::same(8);
+    visuals.popup_shadow = egui::epaint::Shadow {
+        offset: [0, 6],
+        blur: 18,
+        spread: 0,
+        color: Color32::from_rgba_unmultiplied(0, 0, 0, 140),
+    };
+    visuals.window_shadow = visuals.popup_shadow;
 
-    let border = Stroke::new(1.0, Color32::from_rgb(48, 52, 61));
-    visuals.widgets.noninteractive.bg_stroke = border;
-    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, Color32::from_rgb(205, 210, 220));
-    visuals.widgets.inactive.bg_fill = Color32::from_rgb(38, 41, 48);
-    visuals.widgets.inactive.weak_bg_fill = Color32::from_rgb(34, 37, 44);
-    visuals.widgets.inactive.bg_stroke = Stroke::NONE;
-    visuals.widgets.inactive.corner_radius = CornerRadius::same(4);
-    visuals.widgets.hovered.bg_fill = Color32::from_rgb(52, 57, 68);
-    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, Color32::from_rgb(88, 102, 130));
-    visuals.widgets.hovered.corner_radius = CornerRadius::same(4);
-    visuals.widgets.active.bg_fill = Color32::from_rgb(66, 86, 122);
-    visuals.widgets.active.bg_stroke = Stroke::new(1.0, Color32::from_rgb(122, 152, 206));
-    visuals.widgets.active.corner_radius = CornerRadius::same(4);
-    visuals.selection.bg_fill = Color32::from_rgb(56, 84, 132);
-    visuals.selection.stroke = Stroke::new(1.0, Color32::from_rgb(140, 174, 232));
+    visuals.widgets.noninteractive.bg_fill = CHROME_BG;
+    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, BORDER_SUBTLE);
+    visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, TEXT_SECONDARY);
+    visuals.widgets.noninteractive.corner_radius = CornerRadius::same(6);
+
+    visuals.widgets.inactive.bg_fill = ELEVATED_BG;
+    visuals.widgets.inactive.weak_bg_fill = ELEVATED_BG;
+    visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, BORDER_SUBTLE);
+    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, TEXT_PRIMARY);
+    visuals.widgets.inactive.corner_radius = CornerRadius::same(6);
+
+    visuals.widgets.hovered.bg_fill = ELEVATED_HOVER_BG;
+    visuals.widgets.hovered.weak_bg_fill = ELEVATED_HOVER_BG;
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, BORDER_STRONG);
+    visuals.widgets.hovered.fg_stroke = Stroke::new(1.0, Color32::WHITE);
+    visuals.widgets.hovered.corner_radius = CornerRadius::same(6);
+
+    visuals.widgets.active.bg_fill = ACTIVE_PILL_BG;
+    visuals.widgets.active.weak_bg_fill = ACTIVE_PILL_BG;
+    visuals.widgets.active.bg_stroke = Stroke::new(1.0, BORDER_STRONG);
+    visuals.widgets.active.fg_stroke = Stroke::new(1.0, Color32::WHITE);
+    visuals.widgets.active.corner_radius = CornerRadius::same(6);
+
+    visuals.selection.bg_fill = Color32::from_rgba_unmultiplied(120, 172, 232, 36);
+    visuals.selection.stroke = Stroke::new(1.0, ACCENT);
 
     ctx.set_theme(egui::Theme::Dark);
     ctx.style_mut_of(egui::Theme::Dark, |style| {
         style.visuals = visuals;
         style.spacing.item_spacing = Vec2::new(6.0, 4.0);
-        style.spacing.button_padding = Vec2::new(8.0, 4.0);
+        style.spacing.button_padding = Vec2::new(10.0, 5.0);
+        style.spacing.menu_margin = Margin::same(6);
+        style
+            .text_styles
+            .insert(TextStyle::Body, FontId::new(13.0, FontFamily::Proportional));
+        style.text_styles.insert(
+            TextStyle::Button,
+            FontId::new(12.5, FontFamily::Proportional),
+        );
+        style.text_styles.insert(
+            TextStyle::Small,
+            FontId::new(11.5, FontFamily::Proportional),
+        );
+        style.text_styles.insert(
+            TextStyle::Heading,
+            FontId::new(20.0, FontFamily::Proportional),
+        );
+        style.text_styles.insert(
+            TextStyle::Monospace,
+            FontId::new(12.0, FontFamily::Monospace),
+        );
     });
     configure_fonts(ctx);
 }
@@ -500,455 +595,16 @@ fn system_font_candidates() -> (Vec<PathBuf>, Vec<PathBuf>, Vec<PathBuf>, Vec<Pa
 /// Builds the non-occluding chrome and returns the unobstructed central viewport rect.
 pub fn build_ui(ui: &mut egui::Ui, state: &mut UiState) -> UiFrameOutput {
     let mut actions = Vec::new();
-    let can_navigate = state.entry_count > 1;
-    let has_image = state.image_dimensions.is_some();
     let has_modal = state.has_modal();
 
     if !state.fullscreen {
-        let toolbar_frame = Frame::NONE
-            .fill(Color32::from_rgb(28, 30, 35))
-            .inner_margin(Margin::symmetric(8, 4));
-        let tool_btn_size = Vec2::splat(26.0);
-
-        egui::Panel::top("top_toolbar")
-            .exact_size(36.0)
-            .frame(toolbar_frame)
-            .show(ui, |ui| {
-                if has_modal {
-                    ui.disable();
-                }
-                ui.horizontal_centered(|ui| {
-                    ui.spacing_mut().item_spacing.x = 4.0;
-
-                    if icon_button(
-                        ui,
-                        Icon::SidebarLeft,
-                        tool_btn_size,
-                        state.files_sidebar_open,
-                        true,
-                        "Files & archive tree (B)",
-                    )
-                    .clicked()
-                    {
-                        actions.push(UiAction::ToggleFilesSidebar);
-                    }
-
-                    ui.separator();
-
-                    if icon_button(
-                        ui,
-                        Icon::FolderOpen,
-                        tool_btn_size,
-                        false,
-                        true,
-                        "Open image, archive, or folder (Ctrl+O)",
-                    )
-                    .clicked()
-                    {
-                        actions.push(UiAction::OpenFileDialog);
-                    }
-
-                    ui.separator();
-
-                    if icon_button(
-                        ui,
-                        Icon::ChevronLeft,
-                        tool_btn_size,
-                        false,
-                        can_navigate,
-                        "Previous image (Left / Wheel Up)",
-                    )
-                    .clicked()
-                    {
-                        actions.push(UiAction::PrevImage);
-                    }
-                    if icon_button(
-                        ui,
-                        Icon::ChevronRight,
-                        tool_btn_size,
-                        false,
-                        can_navigate,
-                        "Next image (Right / Wheel Down)",
-                    )
-                    .clicked()
-                    {
-                        actions.push(UiAction::NextImage);
-                    }
-
-                    ui.separator();
-
-                    if icon_button(
-                        ui,
-                        Icon::ZoomOut,
-                        tool_btn_size,
-                        false,
-                        has_image,
-                        "Zoom out (-)",
-                    )
-                    .clicked()
-                    {
-                        actions.push(UiAction::ZoomOut);
-                    }
-                    if icon_button(
-                        ui,
-                        Icon::ZoomShrinkToFit,
-                        tool_btn_size,
-                        has_image && state.zoom_mode == ZoomMode::ShrinkToFit,
-                        has_image,
-                        "Shrink to fit (0 / /)",
-                    )
-                    .clicked()
-                    {
-                        actions.push(UiAction::ZoomShrinkToFit);
-                    }
-                    if icon_button(
-                        ui,
-                        Icon::ZoomFitWindow,
-                        tool_btn_size,
-                        has_image && state.zoom_mode == ZoomMode::FitToWindow,
-                        has_image,
-                        "Fit to window — scale up & down (Shift+0)",
-                    )
-                    .clicked()
-                    {
-                        actions.push(UiAction::ZoomFitWindow);
-                    }
-                    if icon_button(
-                        ui,
-                        Icon::ZoomActual,
-                        tool_btn_size,
-                        has_image && state.zoom_mode == ZoomMode::ActualSize,
-                        has_image,
-                        "Actual size 100% (1 / *)",
-                    )
-                    .clicked()
-                    {
-                        actions.push(UiAction::ZoomActual);
-                    }
-                    if icon_button(
-                        ui,
-                        Icon::ZoomIn,
-                        tool_btn_size,
-                        false,
-                        has_image,
-                        "Zoom in (+)",
-                    )
-                    .clicked()
-                    {
-                        actions.push(UiAction::ZoomIn);
-                    }
-                    if icon_button(
-                        ui,
-                        Icon::Smooth,
-                        tool_btn_size,
-                        state.smooth_scaling,
-                        true,
-                        "Smooth scaling (S) — off for crisp pixels",
-                    )
-                    .clicked()
-                    {
-                        actions.push(UiAction::ToggleSmooth);
-                    }
-
-                    ui.separator();
-
-                    if icon_button(
-                        ui,
-                        Icon::Copy,
-                        tool_btn_size,
-                        false,
-                        has_image,
-                        "Copy image to clipboard (Ctrl+C)",
-                    )
-                    .clicked()
-                    {
-                        actions.push(UiAction::CopyImage);
-                    }
-                    if drag_icon_button(
-                        ui,
-                        Icon::DragOut,
-                        tool_btn_size,
-                        has_image,
-                        "Drag file out to another app (or Alt+Drag image)",
-                    )
-                    .drag_started_by(egui::PointerButton::Primary)
-                    {
-                        actions.push(UiAction::StartDragOut);
-                    }
-
-                    ui.separator();
-
-                    let can_delete_now = state.can_delete_entry
-                        && state.entry_count > 0
-                        && state.file_op_label.is_none();
-                    let delete_tip = if state.archive_format.is_some() {
-                        "Delete is disabled inside archives"
-                    } else if state.entry_count > 0 && !state.can_delete_entry {
-                        "Delete is only available for files on disk"
-                    } else {
-                        "Move to Recycle Bin (Delete; Shift+Delete for permanent)"
-                    };
-                    if icon_button(
-                        ui,
-                        Icon::Trash,
-                        tool_btn_size,
-                        false,
-                        can_delete_now,
-                        delete_tip,
-                    )
-                    .clicked()
-                    {
-                        actions.push(UiAction::DeleteImage);
-                    }
-
-                    let can_undo_now =
-                        state.undo_delete_name.is_some() && state.file_op_label.is_none();
-                    let undo_tip = match &state.undo_delete_name {
-                        Some(name) => format!("Restore {name} from Recycle Bin (Ctrl+Z)"),
-                        None => "Restore last deleted image (Ctrl+Z)".to_owned(),
-                    };
-                    if icon_button(
-                        ui,
-                        Icon::Undo,
-                        tool_btn_size,
-                        false,
-                        can_undo_now,
-                        &undo_tip,
-                    )
-                    .clicked()
-                    {
-                        actions.push(UiAction::RestoreLastDeleted);
-                    }
-
-                    ui.separator();
-
-                    let sort_tip = if state.can_resort {
-                        if state.sort_matched_explorer {
-                            format!(
-                                "Sort: {} ({}) — matched Explorer",
-                                state.sort_order.key.label(),
-                                state.sort_order.direction.short_label()
-                            )
-                        } else {
-                            format!(
-                                "Sort: {} ({})",
-                                state.sort_order.key.label(),
-                                state.sort_order.direction.short_label()
-                            )
-                        }
-                    } else {
-                        "Sort order is available for folders".to_owned()
-                    };
-                    let sort_resp = icon_button(
-                        ui,
-                        Icon::Sort,
-                        tool_btn_size,
-                        false,
-                        state.can_resort,
-                        &sort_tip,
-                    );
-                    if state.can_resort && !has_modal {
-                        egui::Popup::menu(&sort_resp).show(|ui| {
-                            ui.set_min_width(190.0);
-                            for key in [
-                                SortKey::Name,
-                                SortKey::DateModified,
-                                SortKey::Size,
-                                SortKey::Type,
-                            ] {
-                                if ui
-                                    .selectable_label(state.sort_order.key == key, key.label())
-                                    .clicked()
-                                {
-                                    actions.push(UiAction::SetSortKey(key));
-                                }
-                            }
-                            ui.separator();
-                            for dir in [SortDirection::Ascending, SortDirection::Descending] {
-                                if ui
-                                    .selectable_label(
-                                        state.sort_order.direction == dir,
-                                        dir.label(),
-                                    )
-                                    .clicked()
-                                {
-                                    actions.push(UiAction::SetSortDirection(dir));
-                                }
-                            }
-                            ui.separator();
-                            let mut match_exp = state.match_explorer_sort;
-                            if ui
-                                .checkbox(&mut match_exp, "Match Explorer sort on open")
-                                .clicked()
-                            {
-                                actions.push(UiAction::ToggleMatchExplorerSort);
-                            }
-                        });
-                    }
-
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 4.0;
-                        if icon_button(
-                            ui,
-                            Icon::Fullscreen,
-                            tool_btn_size,
-                            false,
-                            true,
-                            "Toggle fullscreen (F / F11)",
-                        )
-                        .clicked()
-                        {
-                            actions.push(UiAction::ToggleFullscreen);
-                        }
-
-                        if icon_button(
-                            ui,
-                            Icon::Info,
-                            tool_btn_size,
-                            state.info_panel_open,
-                            true,
-                            "Image info (I)",
-                        )
-                        .clicked()
-                        {
-                            actions.push(UiAction::ToggleInfoPanel);
-                        }
-                    });
-                });
-            });
-
-        let status_frame = Frame::NONE
-            .fill(Color32::from_rgb(26, 28, 33))
-            .inner_margin(Margin::symmetric(10, 3));
-
-        egui::Panel::bottom("status_bar")
-            .exact_size(30.0)
-            .frame(status_frame)
-            .show(ui, |ui| {
-                if has_modal {
-                    ui.disable();
-                }
-                ui.horizontal_centered(|ui| {
-                    let file_label = state
-                        .display_name
-                        .as_deref()
-                        .or_else(|| {
-                            state
-                                .active_path
-                                .as_deref()
-                                .and_then(|p| p.file_name())
-                                .and_then(|n| n.to_str())
-                        })
-                        .unwrap_or("No image open");
-
-                    if state.entry_count > 0 {
-                        ui.label(format!(
-                            "{file_label} ({}/{})",
-                            state.entry_index + 1,
-                            state.entry_count
-                        ));
-                    } else {
-                        ui.label(file_label);
-                    }
-
-                    if let Some(arch_fmt) = state.archive_format {
-                        ui.weak(format!("[{arch_fmt}]"));
-                    }
-
-                    if let Some((w, h)) = state.image_dimensions {
-                        ui.separator();
-                        ui.label(format!("{w} x {h}"));
-                    }
-
-                    if let Some(size) = state.file_size {
-                        ui.separator();
-                        ui.label(format_file_size(size));
-                    }
-
-                    if let Some(fmt) = state.format_name {
-                        ui.separator();
-                        ui.label(fmt);
-                    }
-
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(format!("{:.0}%", state.zoom_percent));
-                        ui.separator();
-
-                        let status_text = if let Some(file_op) = state.file_op_label {
-                            file_op
-                        } else if let Some(opening) = &state.opening_label {
-                            opening.as_str()
-                        } else if state.loading {
-                            "Loading..."
-                        } else if state.error_message.is_some() {
-                            "Error"
-                        } else {
-                            "Ready"
-                        };
-                        ui.label(status_text);
-
-                        if state.anim_frame_count > 1 {
-                            ui.separator();
-                            let media_btn_size = Vec2::splat(22.0);
-                            let next_tip = if state.anim_is_multi_page {
-                                "Next page (.)"
-                            } else {
-                                "Next animation frame (.)"
-                            };
-                            if icon_button(
-                                ui,
-                                Icon::StepForward,
-                                media_btn_size,
-                                false,
-                                true,
-                                next_tip,
-                            )
-                            .clicked()
-                            {
-                                actions.push(UiAction::AnimStepNext);
-                            }
-                            if !state.anim_is_multi_page {
-                                let (play_icon, play_tip) = if state.anim_playing {
-                                    (Icon::Pause, "Pause animation (P)")
-                                } else {
-                                    (Icon::Play, "Play animation (P)")
-                                };
-                                if icon_button(ui, play_icon, media_btn_size, false, true, play_tip)
-                                    .clicked()
-                                {
-                                    actions.push(UiAction::AnimTogglePlay);
-                                }
-                            }
-                            let prev_tip = if state.anim_is_multi_page {
-                                "Previous page (,)"
-                            } else {
-                                "Previous animation frame (,)"
-                            };
-                            if icon_button(
-                                ui,
-                                Icon::StepBack,
-                                media_btn_size,
-                                false,
-                                true,
-                                prev_tip,
-                            )
-                            .clicked()
-                            {
-                                actions.push(UiAction::AnimStepPrev);
-                            }
-                            ui.label(format!(
-                                "{}/{}",
-                                state.anim_frame_index + 1,
-                                state.anim_frame_count
-                            ));
-                        }
-                    });
-                });
-            });
+        build_top_bar(ui, state, &mut actions, has_modal);
+        build_bottom_bar(ui, state, &mut actions, has_modal);
 
         if state.files_sidebar_open {
             let sidebar_frame = Frame::NONE
-                .fill(Color32::from_rgb(28, 30, 35))
+                .fill(CHROME_BG)
+                .stroke(Stroke::new(1.0, BORDER_SUBTLE))
                 .inner_margin(Margin::same(10));
 
             let panel_resp = egui::Panel::left("files_sidebar")
@@ -975,7 +631,8 @@ pub fn build_ui(ui: &mut egui::Ui, state: &mut UiState) -> UiFrameOutput {
 
         if state.info_panel_open {
             let info_frame = Frame::NONE
-                .fill(Color32::from_rgb(28, 30, 35))
+                .fill(CHROME_BG)
+                .stroke(Stroke::new(1.0, BORDER_SUBTLE))
                 .inner_margin(Margin::same(10));
 
             let panel_resp = egui::Panel::right("info_panel")
@@ -1009,20 +666,28 @@ pub fn build_ui(ui: &mut egui::Ui, state: &mut UiState) -> UiFrameOutput {
             let response = ui.interact(
                 rect,
                 ui.scope_id().with("viewport_surface"),
-                egui::Sense::click_and_drag(),
+                Sense::click_and_drag(),
             );
+            let menu_open = state.context_menu_pos.is_some() || egui::Popup::is_any_open(ui.ctx());
             if !has_modal {
-                if response.double_clicked() {
-                    canvas_double_clicked = true;
-                }
-                let alt_down = ui.input(|i| i.modifiers.alt);
-                if state.image_dimensions.is_some()
-                    && alt_down
-                    && response.drag_started_by(egui::PointerButton::Primary)
-                {
-                    actions.push(UiAction::StartDragOut);
-                } else if response.dragged_by(egui::PointerButton::Primary) && !alt_down {
-                    canvas_drag_delta = response.drag_delta();
+                if response.secondary_clicked() {
+                    state.context_menu_pos = ui
+                        .ctx()
+                        .pointer_latest_pos()
+                        .or_else(|| response.interact_pointer_pos());
+                } else if !menu_open {
+                    if response.double_clicked() {
+                        canvas_double_clicked = true;
+                    }
+                    let alt_down = ui.input(|i| i.modifiers.alt);
+                    if state.image_dimensions.is_some()
+                        && alt_down
+                        && response.drag_started_by(egui::PointerButton::Primary)
+                    {
+                        actions.push(UiAction::StartDragOut);
+                    } else if response.dragged_by(egui::PointerButton::Primary) && !alt_down {
+                        canvas_drag_delta = response.drag_delta();
+                    }
                 }
             }
 
@@ -1032,41 +697,37 @@ pub fn build_ui(ui: &mut egui::Ui, state: &mut UiState) -> UiFrameOutput {
                 && !state.loading
                 && state.error_message.is_none()
             {
-                ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
-                    ui.vertical_centered(|ui| {
-                        ui.add_space((rect.height() * 0.4).max(0.0));
-                        ui.heading("Quicklime");
-                        ui.add_space(6.0);
-                        ui.weak("Drop an image, archive, or folder here, or press Ctrl+O to choose a file.");
-                    });
-                });
+                build_empty_state(ui, rect, &mut actions);
             } else if let Some(err) = &state.error_message {
                 ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
                     ui.vertical_centered(|ui| {
-                        ui.add_space((rect.height() * 0.4).max(0.0));
+                        ui.add_space((rect.height() * 0.40).max(0.0));
                         ui.colored_label(
-                            Color32::from_rgb(235, 110, 110),
-                            state
-                                .error_title
-                                .as_deref()
-                                .unwrap_or("Unable to decode image"),
+                            Color32::from_rgb(235, 118, 118),
+                            egui::RichText::new(
+                                state
+                                    .error_title
+                                    .as_deref()
+                                    .unwrap_or("Unable to decode image"),
+                            )
+                            .strong(),
                         );
-                        ui.add_space(4.0);
-                        ui.weak(err);
+                        ui.add_space(6.0);
+                        ui.label(egui::RichText::new(err).color(TEXT_SECONDARY));
                     });
                 });
             } else if let Some(opening) = &state.opening_label {
                 ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
                     ui.vertical_centered(|ui| {
                         ui.add_space((rect.height() * 0.45).max(0.0));
-                        ui.weak(opening);
+                        ui.label(egui::RichText::new(opening).color(TEXT_SECONDARY));
                     });
                 });
             } else if state.loading && state.image_dimensions.is_none() {
                 ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
                     ui.vertical_centered(|ui| {
                         ui.add_space((rect.height() * 0.45).max(0.0));
-                        ui.weak("Decoding...");
+                        ui.label(egui::RichText::new("Decoding...").color(TEXT_SECONDARY));
                     });
                 });
             } else if state.source_label.is_some()
@@ -1075,43 +736,15 @@ pub fn build_ui(ui: &mut egui::Ui, state: &mut UiState) -> UiFrameOutput {
                 && state.error_message.is_none()
                 && state.opening_label.is_none()
             {
-                ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
-                    ui.vertical_centered(|ui| {
-                        ui.add_space((rect.height() * 0.4).max(0.0));
-                        ui.heading("No images in folder");
-                        ui.add_space(6.0);
-                        let hint = if state.undo_delete_name.is_some() {
-                            "All images were deleted. Press Ctrl+Z to restore."
-                        } else {
-                            "Drop an image, archive, or folder here, or press Ctrl+O to choose a file."
-                        };
-                        ui.weak(hint);
-                    });
-                });
+                build_empty_folder_state(ui, rect, state, &mut actions);
             }
 
-            if let Some(toast) = &state.toast {
-                let toast_pos = egui::pos2(rect.center().x, rect.bottom() - 28.0);
-                egui::Area::new(ui.scope_id().with("viewport_toast"))
-                    .fixed_pos(toast_pos)
-                    .pivot(egui::Align2::CENTER_BOTTOM)
-                    .interactable(false)
-                    .show(ui.ctx(), |ui| {
-                        Frame::NONE
-                            .fill(Color32::from_rgba_unmultiplied(18, 20, 24, 230))
-                            .stroke(Stroke::new(1.0, Color32::from_rgb(70, 76, 90)))
-                            .corner_radius(CornerRadius::same(6))
-                            .inner_margin(Margin::symmetric(12, 6))
-                            .show(ui, |ui| {
-                                ui.label(&toast.message);
-                            });
-                    });
-            }
-
+            build_toast(ui, rect, state, &mut actions);
             rect
         })
         .inner;
 
+    build_context_menu_overlay(ui, state, &mut actions);
     build_password_modal(ui, state, &mut actions);
     build_delete_confirm_modal(ui, state, &mut actions);
 
@@ -1123,9 +756,1388 @@ pub fn build_ui(ui: &mut egui::Ui, state: &mut UiState) -> UiFrameOutput {
     }
 }
 
-fn build_info_panel(ui: &mut egui::Ui, state: &UiState, actions: &mut Vec<UiAction>) {
+fn build_top_bar(
+    ui: &mut egui::Ui,
+    state: &mut UiState,
+    actions: &mut Vec<UiAction>,
+    has_modal: bool,
+) {
+    let toolbar_frame = Frame::NONE
+        .fill(CHROME_BG)
+        .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+        .inner_margin(Margin::symmetric(10, 0));
+
+    egui::Panel::top("top_toolbar")
+        .exact_size(40.0)
+        .frame(toolbar_frame)
+        .show(ui, |ui| {
+            if has_modal {
+                ui.disable();
+            }
+
+            let bar_rect = ui.max_rect();
+            let wide_labels = bar_rect.width() >= 760.0;
+            let btn_h = 28.0;
+            let icon_btn = Vec2::splat(btn_h);
+
+            // Left zone: Files drawer + Open
+            let left_content_rect = ui
+                .scope_builder(egui::UiBuilder::new().max_rect(bar_rect), |ui| {
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        if pill_toggle_button(
+                            ui,
+                            Icon::SidebarLeft,
+                            wide_labels.then_some("Files"),
+                            btn_h,
+                            state.files_sidebar_open,
+                            true,
+                            "Files & archive tree (B)",
+                        )
+                        .clicked()
+                        {
+                            actions.push(UiAction::ToggleFilesSidebar);
+                        }
+
+                        if pill_toggle_button(
+                            ui,
+                            Icon::FolderOpen,
+                            wide_labels.then_some("Open"),
+                            btn_h,
+                            false,
+                            true,
+                            "Open image, archive, or folder (Ctrl+O)",
+                        )
+                        .clicked()
+                        {
+                            actions.push(UiAction::OpenFileDialog);
+                        }
+                    })
+                    .response
+                    .rect
+                })
+                .inner;
+            let left_end_x = left_content_rect.max.x;
+
+            // Right zone: Info + Fullscreen + Options (⋯)
+            let right_bounds = Rect::from_min_max(
+                Pos2::new((left_end_x + 8.0).min(bar_rect.max.x), bar_rect.min.y),
+                bar_rect.max,
+            );
+            let right_content_rect = ui
+                .scope_builder(egui::UiBuilder::new().max_rect(right_bounds), |ui| {
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+
+                        let more_resp = icon_button(
+                            ui,
+                            Icon::MoreHorizontal,
+                            icon_btn,
+                            false,
+                            true,
+                            "Actions & options",
+                        );
+                        if more_resp.clicked() {
+                            state.context_menu_pos = None;
+                        }
+                        if !has_modal {
+                            egui::Popup::menu(&more_resp)
+                                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                                .show(|ui| {
+                                    ui.set_width(MENU_WIDTH);
+                                    ui.set_max_width(MENU_WIDTH);
+                                    build_more_popover(ui, state, actions);
+                                });
+                        }
+
+                        if icon_button(
+                            ui,
+                            if state.fullscreen {
+                                Icon::ExitFullscreen
+                            } else {
+                                Icon::Fullscreen
+                            },
+                            icon_btn,
+                            false,
+                            true,
+                            "Toggle fullscreen (F / F11)",
+                        )
+                        .clicked()
+                        {
+                            actions.push(UiAction::ToggleFullscreen);
+                        }
+
+                        if pill_toggle_button(
+                            ui,
+                            Icon::Info,
+                            wide_labels.then_some("Info"),
+                            btn_h,
+                            state.info_panel_open,
+                            true,
+                            "Image info (I)",
+                        )
+                        .clicked()
+                        {
+                            actions.push(UiAction::ToggleInfoPanel);
+                        }
+                    })
+                    .response
+                    .rect
+                })
+                .inner;
+            let right_start_x = right_content_rect.min.x;
+
+            // Center zone: <  [Draggable File Pill]  >
+            let has_file_identity = state.entry_count > 0
+                || state.display_name.is_some()
+                || state.active_path.is_some();
+            if has_file_identity {
+                let avail_min_x = left_end_x + 12.0;
+                let avail_max_x = right_start_x - 12.0;
+                let center_avail = (avail_max_x - avail_min_x).max(0.0);
+                let step_w = 26.0;
+                let gap = 4.0;
+                let min_pill_w = 110.0;
+                if center_avail >= step_w * 2.0 + gap * 2.0 + min_pill_w {
+                    let block_w = center_avail.min(520.0);
+                    let ideal_x = bar_rect.center().x - block_w * 0.5;
+                    let block_x =
+                        ideal_x.clamp(avail_min_x, (avail_max_x - block_w).max(avail_min_x));
+                    let center_rect = Rect::from_min_size(
+                        Pos2::new(block_x, bar_rect.min.y),
+                        Vec2::new(block_w, bar_rect.height()),
+                    );
+                    let pill_w = (block_w - step_w * 2.0 - gap * 2.0).max(min_pill_w);
+                    let can_navigate = state.entry_count > 1;
+                    let has_image = state.image_dimensions.is_some();
+
+                    ui.scope_builder(egui::UiBuilder::new().max_rect(center_rect), |ui| {
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = gap;
+                            if icon_button(
+                                ui,
+                                Icon::ChevronLeft,
+                                Vec2::splat(step_w),
+                                false,
+                                can_navigate,
+                                "Previous image (Left / Wheel Up)",
+                            )
+                            .clicked()
+                            {
+                                actions.push(UiAction::PrevImage);
+                            }
+
+                            build_file_pill(ui, state, actions, pill_w, has_image, has_modal);
+
+                            if icon_button(
+                                ui,
+                                Icon::ChevronRight,
+                                Vec2::splat(step_w),
+                                false,
+                                can_navigate,
+                                "Next image (Right / Wheel Down)",
+                            )
+                            .clicked()
+                            {
+                                actions.push(UiAction::NextImage);
+                            }
+                        });
+                    });
+                }
+            }
+        });
+}
+
+fn build_file_pill(
+    ui: &mut egui::Ui,
+    state: &mut UiState,
+    actions: &mut Vec<UiAction>,
+    pill_w: f32,
+    has_image: bool,
+    has_modal: bool,
+) {
+    let pill_h = 26.0;
+    let sense = if has_image {
+        Sense::click_and_drag()
+    } else {
+        Sense::click()
+    };
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(pill_w, pill_h), sense);
+
+    if has_image && resp.hovered() {
+        let cursor = if resp.is_pointer_button_down_on() {
+            egui::CursorIcon::Grabbing
+        } else {
+            egui::CursorIcon::Grab
+        };
+        ui.ctx().set_cursor_icon(cursor);
+    }
+    if !has_modal && has_image && resp.drag_started_by(egui::PointerButton::Primary) {
+        actions.push(UiAction::StartDragOut);
+    }
+
+    if ui.is_rect_visible(rect) {
+        let (bg, border) = if has_image && resp.is_pointer_button_down_on() {
+            (ACTIVE_PILL_BG, Stroke::new(1.0, BORDER_STRONG))
+        } else if resp.hovered() {
+            (ELEVATED_BG, Stroke::new(1.0, BORDER_STRONG))
+        } else {
+            (WELL_BG, Stroke::new(1.0, BORDER_SUBTLE))
+        };
+
+        let painter = ui.painter();
+        painter.rect(
+            rect,
+            CornerRadius::same(6),
+            bg,
+            border,
+            egui::StrokeKind::Inside,
+        );
+
+        let pad_x = 8.0;
+        let mut left_x = rect.min.x + pad_x;
+        let mut right_x = rect.max.x - pad_x;
+
+        if has_image {
+            let grip_side = 12.0;
+            let grip_rect = Rect::from_center_size(
+                Pos2::new(left_x + grip_side * 0.5, rect.center().y),
+                Vec2::splat(grip_side),
+            );
+            draw_icon(
+                ui,
+                grip_rect,
+                Icon::GripDots,
+                if resp.hovered() {
+                    TEXT_SECONDARY
+                } else {
+                    TEXT_MUTED
+                },
+            );
+            left_x += grip_side + 5.0;
+        }
+
+        let small_font = FontId::new(11.5, FontFamily::Proportional);
+        let body_font = FontId::new(12.5, FontFamily::Proportional);
+
+        if state.entry_count > 0 {
+            let idx_text = format!("{} / {}", state.entry_index + 1, state.entry_count);
+            let idx_galley = painter.layout_no_wrap(idx_text, small_font.clone(), TEXT_SECONDARY);
+            let idx_w = idx_galley.size().x;
+            painter.galley(
+                Pos2::new(right_x - idx_w, rect.center().y - idx_galley.size().y * 0.5),
+                idx_galley,
+                TEXT_SECONDARY,
+            );
+            right_x -= idx_w + 8.0;
+        }
+
+        if let Some(arch_fmt) = state.archive_format
+            && right_x - left_x > 80.0
+        {
+            let tag_galley =
+                painter.layout_no_wrap(arch_fmt.to_owned(), small_font, TEXT_SECONDARY);
+            let tag_w = tag_galley.size().x + 10.0;
+            let tag_rect = Rect::from_min_max(
+                Pos2::new(right_x - tag_w, rect.center().y - 8.5),
+                Pos2::new(right_x, rect.center().y + 8.5),
+            );
+            painter.rect(
+                tag_rect,
+                CornerRadius::same(4),
+                ELEVATED_BG,
+                Stroke::new(1.0, BORDER_SUBTLE),
+                egui::StrokeKind::Inside,
+            );
+            painter.galley(
+                Pos2::new(
+                    tag_rect.min.x + 5.0,
+                    tag_rect.center().y - tag_galley.size().y * 0.5,
+                ),
+                tag_galley,
+                TEXT_SECONDARY,
+            );
+            right_x -= tag_w + 8.0;
+        }
+
+        let name = state.active_file_name().unwrap_or("Untitled");
+        let name_avail = (right_x - left_x).max(0.0);
+        if name_avail > 8.0 {
+            let truncated = middle_truncate_to_width(painter, name, &body_font, name_avail);
+            let name_galley = painter.layout_no_wrap(truncated, body_font, TEXT_PRIMARY);
+            let name_y = rect.center().y - name_galley.size().y * 0.5;
+            painter.galley(Pos2::new(left_x, name_y), name_galley, TEXT_PRIMARY);
+        }
+    }
+
+    let tip = {
+        let name = state.active_file_name().unwrap_or("Image");
+        let loc = state.copyable_location();
+        match (loc, has_image) {
+            (Some(path), true) => {
+                format!("{name}\n{path}\n\nDrag to copy file to another app (or Alt+Drag image)")
+            }
+            (Some(path), false) => format!("{name}\n{path}"),
+            (None, true) => {
+                format!("{name}\n\nDrag to copy file to another app (or Alt+Drag image)")
+            }
+            (None, false) => name.to_owned(),
+        }
+    };
+    let resp = resp.on_hover_text(tip);
+    if !has_modal && resp.secondary_clicked() {
+        state.context_menu_pos = ui
+            .ctx()
+            .pointer_latest_pos()
+            .or_else(|| resp.interact_pointer_pos());
+    }
+}
+
+fn build_bottom_bar(
+    ui: &mut egui::Ui,
+    state: &mut UiState,
+    actions: &mut Vec<UiAction>,
+    has_modal: bool,
+) {
+    let status_frame = Frame::NONE
+        .fill(CHROME_BG)
+        .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+        .inner_margin(Margin::symmetric(10, 0));
+
+    egui::Panel::bottom("status_bar")
+        .exact_size(32.0)
+        .frame(status_frame)
+        .show(ui, |ui| {
+            if has_modal {
+                ui.disable();
+            }
+
+            let bar_rect = ui.max_rect();
+            let has_image = state.image_dimensions.is_some();
+            let has_activity = state.file_op_label.is_some()
+                || state.opening_label.is_some()
+                || state.loading
+                || state.error_message.is_some();
+            let has_any_source = state.active_path.is_some()
+                || state.source_label.is_some()
+                || state.entry_count > 0
+                || has_image;
+
+            if !has_any_source && !has_activity {
+                return;
+            }
+
+            // Right zone: unified Zoom + Smooth controls (only when an image is loaded).
+            let right_start_x = if has_image {
+                let right_content_rect = ui
+                    .scope_builder(egui::UiBuilder::new().max_rect(bar_rect), |ui| {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            build_smooth_pill(ui, state, actions);
+                            build_zoom_stepper(ui, state, actions);
+                            build_zoom_mode_segmented(ui, state, actions);
+                        })
+                        .response
+                        .rect
+                    })
+                    .inner;
+                right_content_rect.min.x
+            } else {
+                bar_rect.max.x
+            };
+
+            // Center zone: playback / page pill when frame_count > 1.
+            let mut left_max_x = right_start_x - 10.0;
+            if state.anim_frame_count > 1 {
+                let btn_count = if state.anim_is_multi_page { 2.0 } else { 3.0 };
+                let counter_text =
+                    format!("{}/{}", state.anim_frame_index + 1, state.anim_frame_count);
+                let counter_w = ui
+                    .painter()
+                    .layout_no_wrap(
+                        counter_text.clone(),
+                        FontId::new(11.5, FontFamily::Proportional),
+                        TEXT_SECONDARY,
+                    )
+                    .size()
+                    .x;
+                let pill_w = (btn_count * 20.0 + (btn_count - 1.0) * 2.0 + counter_w + 18.0).ceil();
+                let ideal_x = bar_rect.center().x - pill_w * 0.5;
+                let max_x = right_start_x - pill_w - 10.0;
+                if max_x > bar_rect.min.x + 120.0 {
+                    let pill_x = ideal_x.clamp(bar_rect.min.x + 120.0, max_x);
+                    let pill_rect = Rect::from_center_size(
+                        Pos2::new(pill_x + pill_w * 0.5, bar_rect.center().y),
+                        Vec2::new(pill_w, 24.0),
+                    );
+                    ui.painter().rect(
+                        pill_rect,
+                        CornerRadius::same(6),
+                        WELL_BG,
+                        Stroke::new(1.0, BORDER_SUBTLE),
+                        egui::StrokeKind::Inside,
+                    );
+                    let inner = pill_rect.shrink2(Vec2::new(6.0, 2.0));
+                    ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
+                        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 2.0;
+                            let media_btn = Vec2::splat(20.0);
+                            let prev_tip = if state.anim_is_multi_page {
+                                "Previous page (,)"
+                            } else {
+                                "Previous frame (,)"
+                            };
+                            if icon_button(ui, Icon::StepBack, media_btn, false, true, prev_tip)
+                                .clicked()
+                            {
+                                actions.push(UiAction::AnimStepPrev);
+                            }
+                            if !state.anim_is_multi_page {
+                                let (play_icon, play_tip) = if state.anim_playing {
+                                    (Icon::Pause, "Pause animation (P)")
+                                } else {
+                                    (Icon::Play, "Play animation (P)")
+                                };
+                                if icon_button(ui, play_icon, media_btn, false, true, play_tip)
+                                    .clicked()
+                                {
+                                    actions.push(UiAction::AnimTogglePlay);
+                                }
+                            }
+                            let next_tip = if state.anim_is_multi_page {
+                                "Next page (.)"
+                            } else {
+                                "Next frame (.)"
+                            };
+                            if icon_button(ui, Icon::StepForward, media_btn, false, true, next_tip)
+                                .clicked()
+                            {
+                                actions.push(UiAction::AnimStepNext);
+                            }
+                            ui.add_space(4.0);
+                            ui.label(
+                                egui::RichText::new(counter_text)
+                                    .small()
+                                    .color(TEXT_SECONDARY),
+                            );
+                        });
+                    });
+                    left_max_x = pill_rect.min.x - 10.0;
+                }
+            }
+
+            // Left zone: clean technical metadata + transient activity badge (silent when idle).
+            if left_max_x > bar_rect.min.x + 20.0 {
+                let left_rect =
+                    Rect::from_min_max(bar_rect.min, Pos2::new(left_max_x, bar_rect.max.y));
+                ui.scope_builder(egui::UiBuilder::new().max_rect(left_rect), |ui| {
+                    ui.set_clip_rect(left_rect);
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+
+                        if let Some(op) = state.file_op_label {
+                            status_chip(ui, op, ACCENT);
+                        } else if let Some(opening) = &state.opening_label {
+                            status_chip(ui, opening, TEXT_SECONDARY);
+                        } else if state.loading {
+                            status_chip(ui, "Loading...", TEXT_SECONDARY);
+                        } else if state.error_message.is_some() {
+                            status_chip(ui, "Error", Color32::from_rgb(235, 118, 118));
+                        }
+
+                        let mut parts = Vec::new();
+                        if let Some((w, h)) = state.image_dimensions {
+                            parts.push(format!("{w} × {h}"));
+                        }
+                        if let Some(size) = state.file_size {
+                            parts.push(format_file_size(size));
+                        }
+                        if let Some(fmt) = state.format_name {
+                            parts.push(fmt.to_owned());
+                        }
+                        if !parts.is_empty() {
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(parts.join("  ·  "))
+                                        .small()
+                                        .color(TEXT_SECONDARY),
+                                )
+                                .truncate()
+                                .selectable(false),
+                            );
+                        }
+                    });
+                });
+            }
+        });
+}
+
+fn status_chip(ui: &mut egui::Ui, text: &str, color: Color32) {
+    Frame::NONE
+        .fill(WELL_BG)
+        .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+        .corner_radius(CornerRadius::same(4))
+        .inner_margin(Margin::symmetric(6, 2))
+        .show(ui, |ui| {
+            ui.label(egui::RichText::new(text).small().color(color));
+        });
+}
+
+fn build_zoom_mode_segmented(ui: &mut egui::Ui, state: &UiState, actions: &mut Vec<UiAction>) {
+    let modes = [
+        (
+            ZoomMode::ShrinkToFit,
+            "Shrink",
+            "Shrink large images to fit window (0 / /)",
+            UiAction::ZoomShrinkToFit,
+        ),
+        (
+            ZoomMode::FitToWindow,
+            "Fit",
+            "Scale any image to fill window (Shift+0)",
+            UiAction::ZoomFitWindow,
+        ),
+        (
+            ZoomMode::ActualSize,
+            "1:1",
+            "Actual pixel size 100% (1 / *)",
+            UiAction::ZoomActual,
+        ),
+    ];
+
+    let font = FontId::new(11.5, FontFamily::Proportional);
+    let mut seg_widths = [0.0f32; 3];
+    for (i, (_, label, _, _)) in modes.iter().enumerate() {
+        let text_w = ui
+            .painter()
+            .layout_no_wrap((*label).to_owned(), font.clone(), TEXT_PRIMARY)
+            .size()
+            .x;
+        seg_widths[i] = (text_w + 14.0).ceil();
+    }
+    let total_w = seg_widths.iter().sum::<f32>() + 4.0;
+    let (track_rect, _) = ui.allocate_exact_size(Vec2::new(total_w, 24.0), Sense::hover());
+
+    if ui.is_rect_visible(track_rect) {
+        ui.painter().rect(
+            track_rect,
+            CornerRadius::same(6),
+            WELL_BG,
+            Stroke::new(1.0, BORDER_SUBTLE),
+            egui::StrokeKind::Inside,
+        );
+    }
+
+    let mut cur_x = track_rect.min.x + 2.0;
+    for (i, (mode, label, tip, action)) in modes.iter().enumerate() {
+        let seg_rect = Rect::from_min_size(
+            Pos2::new(cur_x, track_rect.min.y + 2.0),
+            Vec2::new(seg_widths[i], 20.0),
+        );
+        cur_x += seg_widths[i];
+
+        let selected = state.zoom_mode == *mode;
+        let resp = ui.interact(
+            seg_rect,
+            ui.scope_id().with(("zoom_seg", i)),
+            Sense::click(),
+        );
+        if ui.is_rect_visible(seg_rect) {
+            if selected {
+                ui.painter()
+                    .rect_filled(seg_rect, CornerRadius::same(4), ACTIVE_PILL_BG);
+            } else if resp.hovered() {
+                ui.painter()
+                    .rect_filled(seg_rect, CornerRadius::same(4), ELEVATED_BG);
+            }
+            let text_color = if selected {
+                Color32::WHITE
+            } else if resp.hovered() {
+                TEXT_PRIMARY
+            } else {
+                TEXT_SECONDARY
+            };
+            let galley = ui
+                .painter()
+                .layout_no_wrap((*label).to_owned(), font.clone(), text_color);
+            ui.painter().galley(
+                Pos2::new(
+                    seg_rect.center().x - galley.size().x * 0.5,
+                    seg_rect.center().y - galley.size().y * 0.5,
+                ),
+                galley,
+                text_color,
+            );
+        }
+        if resp.on_hover_text(*tip).clicked() {
+            actions.push(action.clone());
+        }
+    }
+}
+
+fn build_zoom_stepper(ui: &mut egui::Ui, state: &UiState, actions: &mut Vec<UiAction>) {
+    let pct_text = format!("{:.0}%", state.zoom_percent);
+    let font = FontId::new(11.5, FontFamily::Proportional);
+    let pct_w = ui
+        .painter()
+        .layout_no_wrap("1000%".to_owned(), font.clone(), TEXT_PRIMARY)
+        .size()
+        .x
+        .max(40.0);
+    let track_w = 20.0 + pct_w + 20.0 + 4.0;
+    let (track_rect, _) = ui.allocate_exact_size(Vec2::new(track_w, 24.0), Sense::hover());
+
+    if ui.is_rect_visible(track_rect) {
+        ui.painter().rect(
+            track_rect,
+            CornerRadius::same(6),
+            WELL_BG,
+            Stroke::new(1.0, BORDER_SUBTLE),
+            egui::StrokeKind::Inside,
+        );
+    }
+
+    let inner = track_rect.shrink2(Vec2::new(2.0, 2.0));
+    ui.scope_builder(egui::UiBuilder::new().max_rect(inner), |ui| {
+        ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+            ui.spacing_mut().item_spacing.x = 0.0;
+
+            if icon_button(
+                ui,
+                Icon::Minus,
+                Vec2::splat(20.0),
+                false,
+                true,
+                "Zoom out (-)",
+            )
+            .clicked()
+            {
+                actions.push(UiAction::ZoomOut);
+            }
+
+            let (pct_rect, pct_resp) =
+                ui.allocate_exact_size(Vec2::new(pct_w, 20.0), Sense::click());
+            if ui.is_rect_visible(pct_rect) {
+                if pct_resp.hovered() {
+                    ui.painter()
+                        .rect_filled(pct_rect, CornerRadius::same(4), ELEVATED_BG);
+                }
+                let color = if pct_resp.hovered() {
+                    Color32::WHITE
+                } else {
+                    TEXT_PRIMARY
+                };
+                let galley = ui.painter().layout_no_wrap(pct_text, font, color);
+                ui.painter().galley(
+                    Pos2::new(
+                        pct_rect.center().x - galley.size().x * 0.5,
+                        pct_rect.center().y - galley.size().y * 0.5,
+                    ),
+                    galley,
+                    color,
+                );
+            }
+            if pct_resp
+                .on_hover_text("Click to toggle 100% / Shrink to fit")
+                .clicked()
+            {
+                if state.zoom_mode == ZoomMode::ActualSize {
+                    actions.push(UiAction::ZoomShrinkToFit);
+                } else {
+                    actions.push(UiAction::ZoomActual);
+                }
+            }
+
+            if icon_button(
+                ui,
+                Icon::Plus,
+                Vec2::splat(20.0),
+                false,
+                true,
+                "Zoom in (+)",
+            )
+            .clicked()
+            {
+                actions.push(UiAction::ZoomIn);
+            }
+        });
+    });
+}
+
+fn build_smooth_pill(ui: &mut egui::Ui, state: &UiState, actions: &mut Vec<UiAction>) {
+    let label = "Smooth";
+    let font = FontId::new(11.5, FontFamily::Proportional);
+    let galley = ui
+        .painter()
+        .layout_no_wrap(label.to_owned(), font, TEXT_PRIMARY);
+    let dot_d = 6.0;
+    let pad_x = 9.0;
+    let gap = 6.0;
+    let width = (pad_x * 2.0 + dot_d + gap + galley.size().x).ceil();
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 24.0), Sense::click());
+
+    if ui.is_rect_visible(rect) {
+        let (bg, border, text_color) = if state.smooth_scaling {
+            (
+                if resp.hovered() {
+                    ELEVATED_HOVER_BG
+                } else {
+                    ELEVATED_BG
+                },
+                Stroke::new(1.0, BORDER_STRONG),
+                TEXT_PRIMARY,
+            )
+        } else {
+            (
+                if resp.hovered() { ELEVATED_BG } else { WELL_BG },
+                Stroke::new(
+                    1.0,
+                    if resp.hovered() {
+                        BORDER_STRONG
+                    } else {
+                        BORDER_SUBTLE
+                    },
+                ),
+                if resp.hovered() {
+                    TEXT_SECONDARY
+                } else {
+                    TEXT_MUTED
+                },
+            )
+        };
+
+        let painter = ui.painter();
+        painter.rect(
+            rect,
+            CornerRadius::same(6),
+            bg,
+            border,
+            egui::StrokeKind::Inside,
+        );
+
+        let dot_center = Pos2::new(rect.min.x + pad_x + dot_d * 0.5, rect.center().y);
+        if state.smooth_scaling {
+            painter.circle_filled(dot_center, dot_d * 0.5, ACCENT);
+        } else {
+            painter.circle_stroke(dot_center, dot_d * 0.5, Stroke::new(1.3, TEXT_MUTED));
+        }
+
+        painter.galley(
+            Pos2::new(
+                rect.min.x + pad_x + dot_d + gap,
+                rect.center().y - galley.size().y * 0.5,
+            ),
+            galley,
+            text_color,
+        );
+    }
+
+    let tip = if state.smooth_scaling {
+        "Smooth scaling: On (S) — click for crisp pixel sampling"
+    } else {
+        "Smooth scaling: Off (S) — crisp nearest-neighbor pixels"
+    };
+    if resp.on_hover_text(tip).clicked() {
+        actions.push(UiAction::ToggleSmooth);
+    }
+}
+
+fn build_more_popover(ui: &mut egui::Ui, state: &UiState, actions: &mut Vec<UiAction>) {
+    let has_image = state.image_dimensions.is_some();
+    let can_delete_now =
+        state.can_delete_entry && state.entry_count > 0 && state.file_op_label.is_none();
+
+    if menu_action_row(ui, MENU_WIDTH, "Open File...", "Ctrl+O", true, false).clicked() {
+        actions.push(UiAction::OpenFileDialog);
+        ui.close();
+    }
+    if menu_action_row(
+        ui,
+        MENU_WIDTH,
+        "Paste from Clipboard",
+        "Ctrl+V",
+        true,
+        false,
+    )
+    .clicked()
+    {
+        actions.push(UiAction::PasteImage);
+        ui.close();
+    }
+
+    ui.separator();
+
+    if menu_action_row(ui, MENU_WIDTH, "Copy Image", "Ctrl+C", has_image, false).clicked() {
+        actions.push(UiAction::CopyImage);
+        ui.close();
+    }
+    if menu_action_row(
+        ui,
+        MENU_WIDTH,
+        "Delete to Recycle Bin",
+        "Del",
+        can_delete_now,
+        false,
+    )
+    .clicked()
+    {
+        actions.push(UiAction::DeleteImage);
+        ui.close();
+    }
+    if let Some(undo_name) = &state.undo_delete_name {
+        let can_undo = state.file_op_label.is_none();
+        let label = format!("Restore {undo_name}");
+        if menu_action_row(ui, MENU_WIDTH, &label, "Ctrl+Z", can_undo, false).clicked() {
+            actions.push(UiAction::RestoreLastDeleted);
+            ui.close();
+        }
+    }
+
+    ui.separator();
+
+    if menu_action_row(
+        ui,
+        MENU_WIDTH,
+        "Smooth scaling",
+        "S",
+        true,
+        state.smooth_scaling,
+    )
+    .clicked()
+    {
+        actions.push(UiAction::ToggleSmooth);
+    }
+    if menu_action_row(
+        ui,
+        MENU_WIDTH,
+        "Match Explorer sort on open",
+        "",
+        true,
+        state.match_explorer_sort,
+    )
+    .clicked()
+    {
+        actions.push(UiAction::ToggleMatchExplorerSort);
+    }
+
+    if state.can_resort {
+        ui.separator();
+        ui.add_space(2.0);
+        ui.horizontal(|ui| {
+            ui.add_space(8.0);
+            ui.label(egui::RichText::new("Folder Sort").small().color(TEXT_MUTED));
+        });
+        ui.add_space(2.0);
+        build_sort_strip(ui, MENU_WIDTH, state, actions);
+    }
+}
+
+fn build_context_menu_overlay(ui: &egui::Ui, state: &mut UiState, actions: &mut Vec<UiAction>) {
+    if state.has_modal() {
+        state.context_menu_pos = None;
+        return;
+    }
+    let Some(pos) = state.context_menu_pos else {
+        return;
+    };
+
+    let mut close_menu = false;
+    if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+        close_menu = true;
+    }
+
+    let has_image = state.image_dimensions.is_some();
+    let can_delete_now =
+        state.can_delete_entry && state.entry_count > 0 && state.file_op_label.is_none();
+    let copy_loc = state.copyable_location();
+    let undo_name = state.undo_delete_name.clone();
+    let mut copied_path_toast = false;
+
+    let area_resp = egui::Area::new(ui.scope_id().with("viewport_context_menu"))
+        .order(egui::Order::Foreground)
+        .fade_in(false)
+        .fixed_pos(pos)
+        .constrain(true)
+        .show(ui.ctx(), |ui| {
+            Frame::NONE
+                .fill(POPUP_BG)
+                .stroke(Stroke::new(1.0, BORDER_STRONG))
+                .corner_radius(CornerRadius::same(8))
+                .shadow(ui.style().visuals.popup_shadow)
+                .inner_margin(Margin::same(6))
+                .show(ui, |ui| {
+                    ui.set_width(MENU_WIDTH);
+                    ui.set_max_width(MENU_WIDTH);
+
+                    if menu_action_row(ui, MENU_WIDTH, "Open File...", "Ctrl+O", true, false)
+                        .clicked()
+                    {
+                        actions.push(UiAction::OpenFileDialog);
+                        close_menu = true;
+                    }
+                    if menu_action_row(
+                        ui,
+                        MENU_WIDTH,
+                        "Paste from Clipboard",
+                        "Ctrl+V",
+                        true,
+                        false,
+                    )
+                    .clicked()
+                    {
+                        actions.push(UiAction::PasteImage);
+                        close_menu = true;
+                    }
+
+                    ui.separator();
+
+                    if menu_action_row(ui, MENU_WIDTH, "Copy Image", "Ctrl+C", has_image, false)
+                        .clicked()
+                    {
+                        actions.push(UiAction::CopyImage);
+                        close_menu = true;
+                    }
+                    if menu_action_row(ui, MENU_WIDTH, "Copy Path", "", copy_loc.is_some(), false)
+                        .clicked()
+                        && let Some(path) = copy_loc.clone()
+                    {
+                        ui.ctx().copy_text(path);
+                        copied_path_toast = true;
+                        close_menu = true;
+                    }
+
+                    ui.separator();
+
+                    if menu_action_row(
+                        ui,
+                        MENU_WIDTH,
+                        "Delete to Recycle Bin",
+                        "Del",
+                        can_delete_now,
+                        false,
+                    )
+                    .clicked()
+                    {
+                        actions.push(UiAction::DeleteImage);
+                        close_menu = true;
+                    }
+                    if let Some(name) = &undo_name {
+                        let can_undo = state.file_op_label.is_none();
+                        let label = format!("Restore {name}");
+                        if menu_action_row(ui, MENU_WIDTH, &label, "Ctrl+Z", can_undo, false)
+                            .clicked()
+                        {
+                            actions.push(UiAction::RestoreLastDeleted);
+                            close_menu = true;
+                        }
+                    }
+
+                    if has_image {
+                        ui.separator();
+                        ui.add_space(2.0);
+                        ui.horizontal(|ui| {
+                            ui.add_space(8.0);
+                            ui.label(egui::RichText::new("Zoom").small().color(TEXT_MUTED));
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    build_zoom_mode_segmented(ui, state, actions);
+                                },
+                            );
+                        });
+                        ui.add_space(2.0);
+                        if menu_action_row(
+                            ui,
+                            MENU_WIDTH,
+                            "Smooth scaling",
+                            "S",
+                            true,
+                            state.smooth_scaling,
+                        )
+                        .clicked()
+                        {
+                            actions.push(UiAction::ToggleSmooth);
+                        }
+                    }
+
+                    if state.can_resort {
+                        ui.separator();
+                        ui.add_space(2.0);
+                        ui.horizontal(|ui| {
+                            ui.add_space(8.0);
+                            ui.label(egui::RichText::new("Sort Folder").small().color(TEXT_MUTED));
+                        });
+                        ui.add_space(2.0);
+                        build_sort_strip(ui, MENU_WIDTH, state, actions);
+                        ui.add_space(2.0);
+                        if menu_action_row(
+                            ui,
+                            MENU_WIDTH,
+                            "Match Explorer sort on open",
+                            "",
+                            true,
+                            state.match_explorer_sort,
+                        )
+                        .clicked()
+                        {
+                            actions.push(UiAction::ToggleMatchExplorerSort);
+                        }
+                    }
+
+                    ui.separator();
+
+                    if menu_action_row(
+                        ui,
+                        MENU_WIDTH,
+                        "Files Sidebar",
+                        "B",
+                        true,
+                        state.files_sidebar_open,
+                    )
+                    .clicked()
+                    {
+                        actions.push(UiAction::ToggleFilesSidebar);
+                        close_menu = true;
+                    }
+                    if menu_action_row(
+                        ui,
+                        MENU_WIDTH,
+                        "Info Panel",
+                        "I",
+                        true,
+                        state.info_panel_open,
+                    )
+                    .clicked()
+                    {
+                        actions.push(UiAction::ToggleInfoPanel);
+                        close_menu = true;
+                    }
+                    if menu_action_row(ui, MENU_WIDTH, "Fullscreen", "F", true, state.fullscreen)
+                        .clicked()
+                    {
+                        actions.push(UiAction::ToggleFullscreen);
+                        close_menu = true;
+                    }
+                });
+        });
+
+    if copied_path_toast {
+        state.show_toast("Copied path to clipboard", Duration::from_secs(2));
+    }
+
+    let menu_rect = area_resp.response.rect;
+    let clicked_outside = ui.input(|i| {
+        let primary_or_middle = i.pointer.button_pressed(egui::PointerButton::Primary)
+            || i.pointer.button_pressed(egui::PointerButton::Middle);
+        if !primary_or_middle {
+            return false;
+        }
+        i.pointer
+            .interact_pos()
+            .is_none_or(|p| !menu_rect.contains(p))
+    });
+    if close_menu || clicked_outside {
+        state.context_menu_pos = None;
+    }
+}
+
+fn menu_action_row(
+    ui: &mut egui::Ui,
+    width: f32,
+    label: &str,
+    shortcut: &str,
+    enabled: bool,
+    checked: bool,
+) -> egui::Response {
+    let w = width.max(180.0);
+    let h = 26.0;
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, h), sense);
+
+    if ui.is_rect_visible(rect) {
+        if enabled && resp.hovered() {
+            ui.painter()
+                .rect_filled(rect, CornerRadius::same(5), ELEVATED_HOVER_BG);
+        }
+
+        let fg = if !enabled {
+            TEXT_MUTED.gamma_multiply(0.55)
+        } else if resp.hovered() {
+            Color32::WHITE
+        } else {
+            TEXT_PRIMARY
+        };
+        let hint_fg = if !enabled {
+            TEXT_MUTED.gamma_multiply(0.45)
+        } else {
+            TEXT_MUTED
+        };
+
+        if checked {
+            let check_rect = Rect::from_center_size(
+                Pos2::new(rect.min.x + 13.0, rect.center().y),
+                Vec2::splat(13.0),
+            );
+            draw_icon(ui, check_rect, Icon::Check, ACCENT);
+        }
+
+        let body_font = FontId::new(12.5, FontFamily::Proportional);
+        let small_font = FontId::new(11.5, FontFamily::Proportional);
+
+        let mut max_label_right = rect.max.x - 8.0;
+        if !shortcut.is_empty() {
+            let sc_galley = ui
+                .painter()
+                .layout_no_wrap(shortcut.to_owned(), small_font, hint_fg);
+            let sc_w = sc_galley.size().x;
+            ui.painter().galley(
+                Pos2::new(
+                    rect.max.x - 8.0 - sc_w,
+                    rect.center().y - sc_galley.size().y * 0.5,
+                ),
+                sc_galley,
+                hint_fg,
+            );
+            max_label_right -= sc_w + 14.0;
+        }
+
+        let label_left = rect.min.x + 26.0;
+        let label_avail = (max_label_right - label_left).max(0.0);
+        let shown = middle_truncate_to_width(ui.painter(), label, &body_font, label_avail);
+        let label_galley = ui.painter().layout_no_wrap(shown, body_font, fg);
+        ui.painter().galley(
+            Pos2::new(label_left, rect.center().y - label_galley.size().y * 0.5),
+            label_galley,
+            fg,
+        );
+    }
+
+    resp
+}
+
+fn build_sort_strip(ui: &mut egui::Ui, width: f32, state: &UiState, actions: &mut Vec<UiAction>) {
+    let keys = [
+        (SortKey::Name, "Name"),
+        (SortKey::DateModified, "Date"),
+        (SortKey::Size, "Size"),
+        (SortKey::Type, "Type"),
+    ];
+    let dir_btn_w = 24.0;
+    let gap = 4.0;
+    let total_w = width.max(160.0);
+    let track_w = (total_w - dir_btn_w - gap).max(120.0);
+    let seg_w = ((track_w - 4.0) / keys.len() as f32).max(24.0);
+    let font = FontId::new(11.5, FontFamily::Proportional);
+
     ui.horizontal(|ui| {
-        ui.strong("Info");
+        ui.spacing_mut().item_spacing.x = gap;
+
+        let (track_rect, _) = ui.allocate_exact_size(Vec2::new(track_w, 24.0), Sense::hover());
+        if ui.is_rect_visible(track_rect) {
+            ui.painter().rect(
+                track_rect,
+                CornerRadius::same(6),
+                WELL_BG,
+                Stroke::new(1.0, BORDER_SUBTLE),
+                egui::StrokeKind::Inside,
+            );
+        }
+
+        let mut cur_x = track_rect.min.x + 2.0;
+        for (i, (key, label)) in keys.iter().enumerate() {
+            let seg_rect = Rect::from_min_size(
+                Pos2::new(cur_x, track_rect.min.y + 2.0),
+                Vec2::new(seg_w, 20.0),
+            );
+            cur_x += seg_w;
+
+            let selected = state.sort_order.key == *key;
+            let resp = ui.interact(
+                seg_rect,
+                ui.scope_id().with(("sort_seg", i)),
+                Sense::click(),
+            );
+            if ui.is_rect_visible(seg_rect) {
+                if selected {
+                    ui.painter()
+                        .rect_filled(seg_rect, CornerRadius::same(4), ACTIVE_PILL_BG);
+                } else if resp.hovered() {
+                    ui.painter()
+                        .rect_filled(seg_rect, CornerRadius::same(4), ELEVATED_BG);
+                }
+                let text_color = if selected {
+                    Color32::WHITE
+                } else if resp.hovered() {
+                    TEXT_PRIMARY
+                } else {
+                    TEXT_SECONDARY
+                };
+                let galley =
+                    ui.painter()
+                        .layout_no_wrap((*label).to_owned(), font.clone(), text_color);
+                ui.painter().galley(
+                    Pos2::new(
+                        seg_rect.center().x - galley.size().x * 0.5,
+                        seg_rect.center().y - galley.size().y * 0.5,
+                    ),
+                    galley,
+                    text_color,
+                );
+            }
+
+            let tip = format!("Sort by {} (click again to flip order)", key.label());
+            if resp.on_hover_text(tip).clicked() {
+                if selected {
+                    let flipped = match state.sort_order.direction {
+                        SortDirection::Ascending => SortDirection::Descending,
+                        SortDirection::Descending => SortDirection::Ascending,
+                    };
+                    actions.push(UiAction::SetSortDirection(flipped));
+                } else {
+                    actions.push(UiAction::SetSortKey(*key));
+                }
+            }
+        }
+
+        let (dir_icon, flipped_dir) = match state.sort_order.direction {
+            SortDirection::Ascending => (Icon::ArrowUp, SortDirection::Descending),
+            SortDirection::Descending => (Icon::ArrowDown, SortDirection::Ascending),
+        };
+        let mut dir_tip = format!(
+            "{} — click for {}",
+            state.sort_order.direction.label(),
+            flipped_dir.label()
+        );
+        if state.sort_matched_explorer {
+            dir_tip.push_str(" (matched Explorer)");
+        }
+        if icon_button(ui, dir_icon, Vec2::splat(dir_btn_w), false, true, &dir_tip).clicked() {
+            actions.push(UiAction::SetSortDirection(flipped_dir));
+        }
+    });
+}
+
+fn build_empty_state(ui: &mut egui::Ui, rect: Rect, actions: &mut Vec<UiAction>) {
+    ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
+        egui::Area::new(ui.scope_id().with("empty_drop_card"))
+            .order(egui::Order::Background)
+            .fade_in(false)
+            .fixed_pos(rect.center())
+            .pivot(egui::Align2::CENTER_CENTER)
+            .show(ui.ctx(), |ui| {
+                Frame::NONE
+                    .fill(CHROME_BG)
+                    .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                    .corner_radius(CornerRadius::same(12))
+                    .inner_margin(Margin::same(28))
+                    .show(ui, |ui| {
+                        ui.set_max_width(300.0);
+                        ui.vertical_centered(|ui| {
+                            let (icon_rect, _) =
+                                ui.allocate_exact_size(Vec2::splat(34.0), Sense::hover());
+                            draw_icon(ui, icon_rect, Icon::FolderOpen, TEXT_SECONDARY);
+                            ui.add_space(10.0);
+                            ui.label(
+                                egui::RichText::new("Quicklime")
+                                    .size(20.0)
+                                    .strong()
+                                    .color(TEXT_PRIMARY),
+                            );
+                            ui.add_space(16.0);
+
+                            let open_btn = egui::Button::new(
+                                egui::RichText::new("Open File...").color(Color32::WHITE),
+                            )
+                            .fill(Color32::from_rgb(44, 62, 86))
+                            .stroke(Stroke::new(1.0, ACCENT.gamma_multiply(0.7)))
+                            .corner_radius(CornerRadius::same(6))
+                            .min_size(Vec2::new(136.0, 32.0));
+                            if ui.add(open_btn).clicked() {
+                                actions.push(UiAction::OpenFileDialog);
+                            }
+                        });
+                    });
+            });
+    });
+}
+
+fn build_empty_folder_state(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    state: &UiState,
+    actions: &mut Vec<UiAction>,
+) {
+    ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
+        ui.vertical_centered(|ui| {
+            ui.add_space((rect.height() * 0.38).max(0.0));
+            ui.label(
+                egui::RichText::new("No images in folder")
+                    .size(18.0)
+                    .strong()
+                    .color(TEXT_PRIMARY),
+            );
+            if state.undo_delete_name.is_some() {
+                ui.add_space(12.0);
+                if ui.button("Restore Deleted File").clicked() {
+                    actions.push(UiAction::RestoreLastDeleted);
+                }
+            }
+        });
+    });
+}
+
+fn build_toast(ui: &mut egui::Ui, rect: Rect, state: &UiState, actions: &mut Vec<UiAction>) {
+    let Some(toast) = &state.toast else {
+        return;
+    };
+
+    let has_undo_btn = toast.show_undo && state.undo_delete_name.is_some();
+    let toast_pos = Pos2::new(rect.center().x, rect.bottom() - 22.0);
+    egui::Area::new(ui.scope_id().with("viewport_toast"))
+        .order(egui::Order::Foreground)
+        .fade_in(false)
+        .fixed_pos(toast_pos)
+        .pivot(egui::Align2::CENTER_BOTTOM)
+        .interactable(has_undo_btn)
+        .show(ui.ctx(), |ui| {
+            Frame::NONE
+                .fill(POPUP_BG)
+                .stroke(Stroke::new(1.0, BORDER_STRONG))
+                .corner_radius(CornerRadius::same(8))
+                .shadow(egui::epaint::Shadow {
+                    offset: [0, 4],
+                    blur: 14,
+                    spread: 0,
+                    color: Color32::from_rgba_unmultiplied(0, 0, 0, 120),
+                })
+                .inner_margin(Margin::symmetric(14, 8))
+                .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 10.0;
+                        ui.label(egui::RichText::new(&toast.message).color(TEXT_PRIMARY));
+                        if has_undo_btn {
+                            let undo_btn = egui::Button::new(
+                                egui::RichText::new("Undo").color(ACCENT).strong(),
+                            )
+                            .fill(ELEVATED_BG)
+                            .stroke(Stroke::new(1.0, BORDER_STRONG))
+                            .corner_radius(CornerRadius::same(5));
+                            if ui.add(undo_btn).clicked() {
+                                actions.push(UiAction::RestoreLastDeleted);
+                            }
+                        }
+                    });
+                });
+        });
+}
+
+fn build_info_panel(ui: &mut egui::Ui, state: &mut UiState, actions: &mut Vec<UiAction>) {
+    ui.horizontal(|ui| {
+        ui.label(egui::RichText::new("Info").strong().color(TEXT_PRIMARY));
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             if icon_button(
                 ui,
@@ -1142,57 +2154,171 @@ fn build_info_panel(ui: &mut egui::Ui, state: &UiState, actions: &mut Vec<UiActi
         });
     });
     ui.separator();
-    ui.add_space(4.0);
+    ui.add_space(6.0);
 
-    if state.active_path.is_some() || state.active_full_label.is_some() {
-        egui::Grid::new("info_grid")
-            .num_columns(2)
-            .spacing([12.0, 5.0])
-            .show(ui, |ui| {
-                if let Some(arch_fmt) = state.archive_format {
-                    ui.weak("Container");
-                    ui.label(arch_fmt);
-                    ui.end_row();
-                }
+    if state.active_path.is_none()
+        && state.active_full_label.is_none()
+        && state.display_name.is_none()
+    {
+        return;
+    }
+
+    // Card 1: File Summary
+    Frame::NONE
+        .fill(WELL_BG)
+        .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::same(10))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            if let Some(name) = state.active_file_name() {
+                ui.add(
+                    egui::Label::new(egui::RichText::new(name).strong().color(TEXT_PRIMARY)).wrap(),
+                );
+                ui.add_space(6.0);
+            }
+
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing.x = 5.0;
                 if let Some(fmt) = state.format_name {
-                    ui.weak("Format");
-                    ui.label(fmt);
-                    ui.end_row();
+                    info_badge(ui, fmt);
                 }
-                if let Some((w, h)) = state.image_dimensions {
-                    ui.weak("Dimensions");
-                    ui.label(format!("{w} x {h}"));
-                    ui.end_row();
-                }
-                if let Some(bytes) = state.file_size {
-                    ui.weak("File size");
-                    ui.label(format_file_size(bytes));
-                    ui.end_row();
-                }
-                if state.anim_frame_count > 1 {
-                    ui.weak("Frames");
-                    ui.label(format!("{}", state.anim_frame_count));
-                    ui.end_row();
+                if let Some(arch) = state.archive_format {
+                    info_badge(ui, arch);
                 }
             });
+            ui.add_space(8.0);
+
+            egui::Grid::new("info_summary_grid")
+                .num_columns(2)
+                .spacing([14.0, 5.0])
+                .show(ui, |ui| {
+                    if let Some((w, h)) = state.image_dimensions {
+                        ui.label(egui::RichText::new("Dimensions").small().color(TEXT_MUTED));
+                        ui.label(
+                            egui::RichText::new(format!("{w} × {h}"))
+                                .small()
+                                .color(TEXT_PRIMARY),
+                        );
+                        ui.end_row();
+                    }
+                    if let Some(bytes) = state.file_size {
+                        ui.label(egui::RichText::new("File size").small().color(TEXT_MUTED));
+                        ui.label(
+                            egui::RichText::new(format_file_size(bytes))
+                                .small()
+                                .color(TEXT_PRIMARY),
+                        );
+                        ui.end_row();
+                    }
+                    if state.anim_frame_count > 1 {
+                        ui.label(egui::RichText::new("Frames").small().color(TEXT_MUTED));
+                        ui.label(
+                            egui::RichText::new(format!("{}", state.anim_frame_count))
+                                .small()
+                                .color(TEXT_PRIMARY),
+                        );
+                        ui.end_row();
+                    }
+                    if state.image_dimensions.is_some() {
+                        ui.label(egui::RichText::new("Zoom").small().color(TEXT_MUTED));
+                        ui.label(
+                            egui::RichText::new(format!("{:.0}%", state.zoom_percent))
+                                .small()
+                                .color(TEXT_PRIMARY),
+                        );
+                        ui.end_row();
+
+                        ui.label(egui::RichText::new("Scaling").small().color(TEXT_MUTED));
+                        ui.label(
+                            egui::RichText::new(if state.smooth_scaling {
+                                "Smooth"
+                            } else {
+                                "Crisp (Nearest)"
+                            })
+                            .small()
+                            .color(TEXT_PRIMARY),
+                        );
+                        ui.end_row();
+                    }
+                });
+        });
+
+    // Card 2: Location + Copy Path
+    if let Some(location) = state.copyable_location() {
         ui.add_space(8.0);
-        if state.archive_format.is_some() {
-            if let Some(src) = &state.source_label {
-                ui.weak("Archive");
-                ui.label(src);
+        Frame::NONE
+            .fill(WELL_BG)
+            .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+            .corner_radius(CornerRadius::same(8))
+            .inner_margin(Margin::same(10))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.horizontal(|ui| {
+                    let heading = if state.archive_format.is_some() {
+                        "Archive Entry"
+                    } else {
+                        "Location"
+                    };
+                    ui.label(egui::RichText::new(heading).small().color(TEXT_MUTED));
+                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                        if icon_button(
+                            ui,
+                            Icon::Copy,
+                            Vec2::splat(20.0),
+                            false,
+                            true,
+                            "Copy path to clipboard",
+                        )
+                        .clicked()
+                        {
+                            ui.ctx().copy_text(location.clone());
+                            state.show_toast("Copied path to clipboard", Duration::from_secs(2));
+                        }
+                    });
+                });
                 ui.add_space(4.0);
-            }
-            if let Some(full) = &state.active_full_label {
-                ui.weak("Entry");
-                ui.label(full);
-            }
-        } else if let Some(path) = &state.active_path {
-            ui.weak("Path");
-            ui.label(path.display().to_string());
-        }
-    } else {
-        ui.weak("Open an image or archive to inspect metadata.");
+                if state.archive_format.is_some() {
+                    if let Some(src) = &state.source_label {
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(src).monospace().color(TEXT_SECONDARY),
+                            )
+                            .wrap(),
+                        );
+                        ui.add_space(4.0);
+                    }
+                    if let Some(full) = &state.active_full_label {
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(full).monospace().color(TEXT_PRIMARY),
+                            )
+                            .wrap(),
+                        );
+                    }
+                } else {
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(&location)
+                                .monospace()
+                                .color(TEXT_SECONDARY),
+                        )
+                        .wrap(),
+                    );
+                }
+            });
     }
+}
+
+fn info_badge(ui: &mut egui::Ui, label: &str) {
+    Frame::NONE
+        .fill(ELEVATED_BG)
+        .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+        .corner_radius(CornerRadius::same(4))
+        .inner_margin(Margin::symmetric(6, 2))
+        .show(ui, |ui| {
+            ui.label(egui::RichText::new(label).small().color(TEXT_SECONDARY));
+        });
 }
 
 fn build_files_sidebar(ui: &mut egui::Ui, state: &mut UiState, actions: &mut Vec<UiAction>) {
@@ -1205,12 +2331,15 @@ fn build_files_sidebar(ui: &mut egui::Ui, state: &mut UiState, actions: &mut Vec
         .iter()
         .any(|n| matches!(n, FileTreeNode::Folder { .. }));
 
+    let header_title = state
+        .source_label
+        .as_deref()
+        .and_then(|s| Path::new(s).file_name().and_then(|n| n.to_str()))
+        .filter(|s| !s.is_empty())
+        .unwrap_or("Files")
+        .to_owned();
+
     ui.horizontal(|ui| {
-        ui.strong("Files");
-        if total_entries > 0 || state.source_label.is_some() {
-            let tag = state.archive_format.unwrap_or(state.source_kind);
-            ui.weak(format!("{tag} · {total_entries}"));
-        }
         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
             ui.spacing_mut().item_spacing.x = 2.0;
             if icon_button(
@@ -1258,32 +2387,48 @@ fn build_files_sidebar(ui: &mut egui::Ui, state: &mut UiState, actions: &mut Vec
                     state.visible_rows_dirty = true;
                 }
             }
+
+            if total_entries > 0 || state.source_label.is_some() {
+                let count_tag = match state.archive_format {
+                    Some(fmt) => format!("{fmt} · {total_entries}"),
+                    None => format!("{total_entries}"),
+                };
+                ui.label(egui::RichText::new(count_tag).small().color(TEXT_MUTED));
+            }
+
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                let title_resp = ui.add(
+                    egui::Label::new(
+                        egui::RichText::new(header_title)
+                            .strong()
+                            .color(TEXT_PRIMARY),
+                    )
+                    .truncate()
+                    .selectable(false),
+                );
+                if let Some(full_src) = &state.source_label {
+                    title_resp.on_hover_text(full_src);
+                }
+            });
         });
     });
     ui.separator();
-    ui.add_space(4.0);
+    ui.add_space(6.0);
 
     if state.entries.is_empty() && state.source_label.is_none() {
-        ui.weak("Open an image, folder, or archive to browse entries.");
         return;
     }
 
     Frame::NONE
-        .fill(Color32::from_rgb(20, 21, 25))
-        .stroke(Stroke::new(1.0, Color32::from_rgb(48, 52, 61)))
-        .corner_radius(CornerRadius::same(4))
-        .inner_margin(Margin::symmetric(6, 3))
+        .fill(WELL_BG)
+        .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+        .corner_radius(CornerRadius::same(6))
+        .inner_margin(Margin::symmetric(8, 4))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 5.0;
-                let (search_rect, _) =
-                    ui.allocate_exact_size(Vec2::splat(14.0), egui::Sense::hover());
-                draw_icon(
-                    ui.painter(),
-                    search_rect,
-                    Icon::Search,
-                    ui.visuals().weak_text_color(),
-                );
+                ui.spacing_mut().item_spacing.x = 6.0;
+                let (search_rect, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
+                draw_icon(ui, search_rect, Icon::Search, TEXT_MUTED);
 
                 let has_filter = !state.file_filter.is_empty();
                 let clear_reserve = if has_filter { 22.0 } else { 0.0 };
@@ -1309,27 +2454,37 @@ fn build_files_sidebar(ui: &mut egui::Ui, state: &mut UiState, actions: &mut Vec
                 }
             });
         });
-    ui.add_space(6.0);
 
+    if state.can_resort {
+        ui.add_space(6.0);
+        let sort_w = ui.available_width();
+        build_sort_strip(ui, sort_w, state, actions);
+    }
+
+    ui.add_space(6.0);
     state.ensure_visible_rows();
 
     if state.visible_rows.is_empty() {
-        ui.weak(if state.entries.is_empty() {
-            "No supported images found."
-        } else {
-            "No matching entries."
-        });
+        ui.label(
+            egui::RichText::new(if state.entries.is_empty() {
+                "No supported images found."
+            } else {
+                "No matching entries."
+            })
+            .color(TEXT_MUTED),
+        );
         return;
     }
 
     let mut toggle_folder: Option<String> = None;
+    let row_height = 24.0;
 
     ui.scope(|ui| {
         ui.spacing_mut().item_spacing.y = 2.0;
         egui::ScrollArea::vertical()
             .id_salt("files_tree_scroll")
             .auto_shrink([false, false])
-            .show_rows(ui, 20.0, state.visible_rows.len(), |ui, row_range| {
+            .show_rows(ui, row_height, state.visible_rows.len(), |ui, row_range| {
                 let row_width = ui.available_width();
 
                 for row in row_range {
@@ -1345,59 +2500,50 @@ fn build_files_sidebar(ui: &mut egui::Ui, state: &mut UiState, actions: &mut Vec
                             let is_expanded =
                                 !needle.is_empty() || state.expanded_folders.contains(path);
                             let (rect, resp) = ui.allocate_exact_size(
-                                Vec2::new(row_width, 20.0),
-                                egui::Sense::click(),
+                                Vec2::new(row_width, row_height),
+                                Sense::click(),
                             );
                             if resp.hovered() {
-                                ui.painter().rect_filled(
-                                    rect,
-                                    4.0,
-                                    ui.visuals().widgets.hovered.bg_fill,
-                                );
+                                ui.painter().rect_filled(rect, 5.0, ELEVATED_BG);
                             }
 
                             let indent = (*depth as f32) * 14.0;
-                            let content_rect = egui::Rect::from_min_max(
-                                egui::pos2((rect.min.x + 4.0 + indent).min(rect.max.x), rect.min.y),
-                                egui::pos2((rect.max.x - 4.0).max(rect.min.x), rect.max.y),
+                            let content_rect = Rect::from_min_max(
+                                Pos2::new((rect.min.x + 6.0 + indent).min(rect.max.x), rect.min.y),
+                                Pos2::new((rect.max.x - 6.0).max(rect.min.x), rect.max.y),
                             );
-                            let count_str = format!("({image_count})");
+                            let count_str = format!("{image_count}");
 
                             ui.scope_builder(egui::UiBuilder::new().max_rect(content_rect), |ui| {
                                 ui.with_layout(
                                     egui::Layout::left_to_right(egui::Align::Center),
                                     |ui| {
-                                        ui.spacing_mut().item_spacing.x = 4.0;
-                                        let (chev_rect, _) = ui.allocate_exact_size(
-                                            Vec2::splat(10.0),
-                                            egui::Sense::hover(),
-                                        );
+                                        ui.spacing_mut().item_spacing.x = 5.0;
+                                        let (chev_rect, _) = ui
+                                            .allocate_exact_size(Vec2::splat(11.0), Sense::hover());
                                         draw_icon(
-                                            ui.painter(),
+                                            ui,
                                             chev_rect,
                                             if is_expanded {
                                                 Icon::TreeExpanded
                                             } else {
                                                 Icon::TreeCollapsed
                                             },
-                                            ui.visuals().weak_text_color(),
+                                            TEXT_MUTED,
                                         );
 
-                                        let (folder_rect, _) = ui.allocate_exact_size(
-                                            Vec2::splat(13.0),
-                                            egui::Sense::hover(),
-                                        );
-                                        draw_icon(
-                                            ui.painter(),
-                                            folder_rect,
-                                            Icon::Folder,
-                                            Color32::from_rgb(168, 182, 204),
-                                        );
+                                        let (folder_rect, _) = ui
+                                            .allocate_exact_size(Vec2::splat(14.0), Sense::hover());
+                                        draw_icon(ui, folder_rect, Icon::Folder, TEXT_SECONDARY);
 
                                         ui.with_layout(
                                             egui::Layout::right_to_left(egui::Align::Center),
                                             |ui| {
-                                                ui.weak(&count_str);
+                                                ui.label(
+                                                    egui::RichText::new(&count_str)
+                                                        .small()
+                                                        .color(TEXT_MUTED),
+                                                );
                                                 ui.with_layout(
                                                     egui::Layout::left_to_right(
                                                         egui::Align::Center,
@@ -1405,7 +2551,9 @@ fn build_files_sidebar(ui: &mut egui::Ui, state: &mut UiState, actions: &mut Vec
                                                     |ui| {
                                                         ui.add(
                                                             egui::Label::new(
-                                                                egui::RichText::new(name).strong(),
+                                                                egui::RichText::new(name)
+                                                                    .strong()
+                                                                    .color(TEXT_PRIMARY),
                                                             )
                                                             .truncate()
                                                             .selectable(false),
@@ -1432,38 +2580,41 @@ fn build_files_sidebar(ui: &mut egui::Ui, state: &mut UiState, actions: &mut Vec
                             let entry = &state.entries[*entry_index];
                             let selected = *entry_index == state.entry_index;
                             let (rect, resp) = ui.allocate_exact_size(
-                                Vec2::new(row_width, 20.0),
-                                egui::Sense::click(),
+                                Vec2::new(row_width, row_height),
+                                Sense::click(),
                             );
                             if selected {
-                                ui.painter()
-                                    .rect_filled(rect, 4.0, ui.visuals().selection.bg_fill);
+                                ui.painter().rect_filled(rect, 5.0, ELEVATED_BG);
+                                let bar = Rect::from_min_size(
+                                    Pos2::new(rect.min.x + 2.0, rect.min.y + 4.0),
+                                    Vec2::new(3.0, rect.height() - 8.0),
+                                );
+                                ui.painter().rect_filled(bar, 1.5, ACCENT);
                             } else if resp.hovered() {
                                 ui.painter().rect_filled(
                                     rect,
-                                    4.0,
-                                    ui.visuals().widgets.hovered.bg_fill,
+                                    5.0,
+                                    ELEVATED_BG.gamma_multiply(0.75),
                                 );
                             }
 
                             let indent = (*depth as f32) * 14.0;
-                            let text_rect = egui::Rect::from_min_max(
-                                egui::pos2((rect.min.x + 6.0 + indent).min(rect.max.x), rect.min.y),
-                                egui::pos2((rect.max.x - 4.0).max(rect.min.x), rect.max.y),
+                            let text_rect = Rect::from_min_max(
+                                Pos2::new((rect.min.x + 10.0 + indent).min(rect.max.x), rect.min.y),
+                                Pos2::new((rect.max.x - 6.0).max(rect.min.x), rect.max.y),
                             );
                             let text_color = if selected {
                                 Color32::WHITE
                             } else {
-                                ui.visuals().text_color()
+                                TEXT_PRIMARY
                             };
-                            let label = format!("{}. {name}", *entry_index + 1);
                             ui.scope_builder(egui::UiBuilder::new().max_rect(text_rect), |ui| {
                                 ui.with_layout(
                                     egui::Layout::left_to_right(egui::Align::Center),
                                     |ui| {
                                         ui.add(
                                             egui::Label::new(
-                                                egui::RichText::new(label).color(text_color),
+                                                egui::RichText::new(name).color(text_color),
                                             )
                                             .truncate()
                                             .selectable(false),
@@ -1472,11 +2623,16 @@ fn build_files_sidebar(ui: &mut egui::Ui, state: &mut UiState, actions: &mut Vec
                                 );
                             });
 
+                            let index_pos = *entry_index + 1;
+                            let total = state.entries.len();
                             let resp = resp.on_hover_ui(|ui| {
                                 ui.label(&entry.display_path);
+                                let mut meta = format!("#{index_pos} of {total}");
                                 if let Some(size) = entry.byte_size {
-                                    ui.weak(format_file_size(size));
+                                    meta.push_str("  ·  ");
+                                    meta.push_str(&format_file_size(size));
                                 }
+                                ui.label(egui::RichText::new(meta).small().color(TEXT_SECONDARY));
                             });
                             if resp.clicked() {
                                 actions.push(UiAction::SelectEntry(*entry_index));
@@ -1493,6 +2649,68 @@ fn build_files_sidebar(ui: &mut egui::Ui, state: &mut UiState, actions: &mut Vec
         }
         state.visible_rows_dirty = true;
     }
+}
+
+fn middle_truncate_to_width(
+    painter: &egui::Painter,
+    text: &str,
+    font_id: &FontId,
+    max_width: f32,
+) -> String {
+    if max_width <= 0.0 || text.is_empty() {
+        return String::new();
+    }
+    let full_w = painter
+        .layout_no_wrap(text.to_owned(), font_id.clone(), Color32::WHITE)
+        .size()
+        .x;
+    if full_w <= max_width {
+        return text.to_owned();
+    }
+
+    let chars: Vec<char> = text.chars().collect();
+    if chars.len() <= 2 {
+        return "…".to_owned();
+    }
+
+    // Preserve up to ~10 trailing chars (typically sequence digits + extension) when fitting.
+    let suffix_cap = chars.len().min(10);
+    let make_candidate = |kept: usize| -> String {
+        let right = (kept * 2 / 5).max(suffix_cap.min(kept.saturating_sub(1)));
+        let left = kept.saturating_sub(right);
+        let mut s = String::with_capacity(kept + 1);
+        for &c in &chars[..left] {
+            s.push(c);
+        }
+        s.push('…');
+        if right > 0 {
+            for &c in &chars[chars.len() - right..] {
+                s.push(c);
+            }
+        }
+        s
+    };
+
+    let mut lo = 1usize;
+    let mut hi = chars.len() - 1;
+    let mut best = String::from("…");
+    while lo <= hi {
+        let mid = lo + (hi - lo) / 2;
+        let cand = make_candidate(mid);
+        let w = painter
+            .layout_no_wrap(cand.clone(), font_id.clone(), Color32::WHITE)
+            .size()
+            .x;
+        if w <= max_width {
+            best = cand;
+            lo = mid + 1;
+        } else if mid == 0 {
+            break;
+        } else {
+            hi = mid - 1;
+        }
+    }
+    best
 }
 
 fn compute_visible_tree_rows(
@@ -1661,9 +2879,9 @@ fn build_password_modal(ui: &egui::Ui, state: &mut UiState, actions: &mut Vec<Ui
         .fixed_pos(screen_rect.min)
         .interactable(true)
         .show(ui.ctx(), |ui| {
-            let (rect, _) = ui.allocate_exact_size(screen_rect.size(), egui::Sense::click());
+            let (rect, _) = ui.allocate_exact_size(screen_rect.size(), Sense::click());
             ui.painter()
-                .rect_filled(rect, 0.0, Color32::from_rgba_unmultiplied(0, 0, 0, 150));
+                .rect_filled(rect, 0.0, Color32::from_rgba_unmultiplied(0, 0, 0, 165));
         });
 
     let mut submit_now = false;
@@ -1677,14 +2895,24 @@ fn build_password_modal(ui: &egui::Ui, state: &mut UiState, actions: &mut Vec<Ui
         .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
         .show(ui.ctx(), |ui| {
             Frame::window(ui.style())
-                .inner_margin(Margin::same(16))
+                .fill(POPUP_BG)
+                .stroke(Stroke::new(1.0, BORDER_STRONG))
+                .corner_radius(CornerRadius::same(10))
+                .inner_margin(Margin::same(18))
                 .show(ui, |ui| {
-                    ui.set_width(340.0);
-                    ui.strong("Archive Password");
+                    ui.set_width(350.0);
+                    ui.label(
+                        egui::RichText::new("Archive Password")
+                            .strong()
+                            .color(TEXT_PRIMARY),
+                    );
                     ui.separator();
-                    ui.add_space(4.0);
-                    ui.label(format!("Enter password for {}:", prompt.archive_name));
                     ui.add_space(6.0);
+                    ui.label(
+                        egui::RichText::new(format!("Enter password for {}:", prompt.archive_name))
+                            .color(TEXT_SECONDARY),
+                    );
+                    ui.add_space(8.0);
 
                     let input_resp = ui.add(
                         egui::TextEdit::singleline(&mut prompt.password)
@@ -1703,10 +2931,10 @@ fn build_password_modal(ui: &egui::Ui, state: &mut UiState, actions: &mut Vec<Ui
 
                     if let Some(err) = &prompt.error_message {
                         ui.add_space(6.0);
-                        ui.colored_label(Color32::from_rgb(235, 110, 110), err);
+                        ui.colored_label(Color32::from_rgb(235, 118, 118), err);
                     }
 
-                    ui.add_space(10.0);
+                    ui.add_space(12.0);
                     ui.horizontal(|ui| {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             let can_submit = !prompt.password.is_empty();
@@ -1753,9 +2981,9 @@ fn build_delete_confirm_modal(ui: &egui::Ui, state: &mut UiState, actions: &mut 
         .fixed_pos(screen_rect.min)
         .interactable(true)
         .show(ui.ctx(), |ui| {
-            let (rect, _) = ui.allocate_exact_size(screen_rect.size(), egui::Sense::click());
+            let (rect, _) = ui.allocate_exact_size(screen_rect.size(), Sense::click());
             ui.painter()
-                .rect_filled(rect, 0.0, Color32::from_rgba_unmultiplied(0, 0, 0, 150));
+                .rect_filled(rect, 0.0, Color32::from_rgba_unmultiplied(0, 0, 0, 165));
         });
 
     let mut confirm_now = false;
@@ -1767,12 +2995,19 @@ fn build_delete_confirm_modal(ui: &egui::Ui, state: &mut UiState, actions: &mut 
         .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
         .show(ui.ctx(), |ui| {
             Frame::window(ui.style())
-                .inner_margin(Margin::same(16))
+                .fill(POPUP_BG)
+                .stroke(Stroke::new(1.0, BORDER_STRONG))
+                .corner_radius(CornerRadius::same(10))
+                .inner_margin(Margin::same(18))
                 .show(ui, |ui| {
-                    ui.set_width(380.0);
-                    ui.strong("Delete Permanently");
+                    ui.set_width(390.0);
+                    ui.label(
+                        egui::RichText::new("Delete Permanently")
+                            .strong()
+                            .color(TEXT_PRIMARY),
+                    );
                     ui.separator();
-                    ui.add_space(4.0);
+                    ui.add_space(6.0);
 
                     if let PermanentDeleteReason::RecycleBinUnavailable(reason) = &confirm.reason {
                         ui.colored_label(
@@ -1782,21 +3017,33 @@ fn build_delete_confirm_modal(ui: &egui::Ui, state: &mut UiState, actions: &mut 
                         ui.add_space(6.0);
                     }
 
-                    ui.label(format!(
-                        "Permanently delete \"{}\"? This cannot be undone.",
-                        confirm.display_name
-                    ));
-                    ui.add_space(4.0);
-                    ui.weak(confirm.path.display().to_string());
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "Permanently delete \"{}\"? This cannot be undone.",
+                            confirm.display_name
+                        ))
+                        .color(TEXT_PRIMARY),
+                    );
+                    ui.add_space(6.0);
+                    ui.label(
+                        egui::RichText::new(confirm.path.display().to_string())
+                            .monospace()
+                            .small()
+                            .color(TEXT_SECONDARY),
+                    );
                     if let Some(bytes) = confirm.file_size {
-                        ui.weak(format!("Size: {}", format_file_size(bytes)));
+                        ui.label(
+                            egui::RichText::new(format!("Size: {}", format_file_size(bytes)))
+                                .small()
+                                .color(TEXT_MUTED),
+                        );
                     }
 
                     if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
                         cancel_now = true;
                     }
 
-                    ui.add_space(12.0);
+                    ui.add_space(14.0);
                     ui.horizontal(|ui| {
                         ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                             let danger_btn = egui::Button::new(

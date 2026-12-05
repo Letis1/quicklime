@@ -13,19 +13,21 @@
 ## 2. UI Layout & Viewport Split
 
 ```text
-+--------------------------------------------------------------------------------------+
-| [Files] | [Open] | [<] [>] | [-] [Shrink] [Fit] [1:1] [+] [Smooth] | [Copy] [Drag] |
-+-------------------+--------------------------------------------------+---------------+
-| Files             |                                                  | Info          |
-| ▾ Vol 01      (2) |                                                  | Dimensions    |
-|   1. 00001.jpg    |               wgpu Image Viewport                | File size     |
-| ▸ Vol 02     (18) |         (100% unobstructed image area)           | Path / Entry  |
-+-------------------+--------------------------------------------------+---------------+
-| filename.jxl (12/143) [ZIP] | 3840 x 2160 | 1.4 MB | JPEG          [<] [>] Ready 64% |
-+--------------------------------------------------------------------------------------+
++---------------------------------------------------------------------------------------------------+
+| [Files] [Open]             <  [ ⋮⋮ photo_02.png · 2 / 12 ]  >              [Info] [Fullscreen] [⋯] |
++----------------------+-----------------------------------------------------------+----------------+
+| Vol_01.cbz   ZIP · 4 |                                                           | Info         × |
+| [Search...         ] |                                                           | ────────────── |
+| [Name|Date|Size|Type↑]|                   wgpu Image Viewport                    | 002.png        |
+| ▸ ch1            (2) |             (100% unobstructed image area)                | PNG · ZIP      |
+|   001.png            |                                                           | Location [Copy]|
+| ▌ 002.png            |                                                           | ...            |
++----------------------+-----------------------------------------------------------+----------------+
+| 320 × 240 · 1.18 MB · PNG                 [|< ▶ >| 3/12]                 [Shrink|Fit|1:1] [- 100% +] [• Smooth] |
++---------------------------------------------------------------------------------------------------+
 ```
 
-- **Windowing & Rendering Split:** `winit` owns the event loop (`ControlFlow::Wait` / `WaitUntil`) and `wgpu` owns the swapchain. `egui` (via `egui-wgpu`, styled with custom high-DPI vector icons and native OS UI + CJK fallback fonts) lays out an icon-driven slim top toolbar (including sticky **Shrink-to-Fit**, **Fit-Window**, and **1:1** base zoom modes plus a **Smooth** scaling toggle), bottom status/media bar, independently toggleable left `Files` tree sidebar (`B`), and right tool panel (`Info` `I`, later `Filters`), yielding an exact unobstructed `central_rect`.
+- **Windowing & Rendering Split:** `winit` owns the event loop (`ControlFlow::Wait` / `WaitUntil`) and `wgpu` owns the swapchain. `egui` (via `egui-wgpu`, styled with `resvg`-rasterized crisp vector icons, a layered `#111215` darkroom palette, and native OS UI + CJK fallback fonts) lays out a 3-zone slim top bar (`Files`, `Open`, flanking `<`/`>` around a draggable File Pill for OLE drag-out, `Info`, `Fullscreen`, and `⋯` options popover), a dropdown-free bottom bar (technical metadata, contextual animation/page pill, and unified `Shrink | Fit | 1:1`, `- 100% +`, and `Smooth` controls), independently toggleable left `Files` tree sidebar (`B`, owning inline search and dropdown-free sort strip) and right `Info` panel (`I`, with copyable path card), plus a full viewport right-click context menu yielding an exact unobstructed `central_rect`.
 - **Shared `FrameRenderer` & Headless Verification:** `FrameRenderer` composes both the custom viewport pass and `egui` overlay through one shared code path used by both the live window and `#[cfg(test)]` headless offscreen `wgpu` tests, keeping the production binary free of screenshot/debug CLI flags.
 - **Custom Image Viewport Pass:** A dedicated `wgpu` render pass draws strictly inside `central_rect`, handling Catmull-Rom downscaling, crisp nearest-neighbor pixel zoom (`>= 2x`), checkerboard transparency, real-time filter shaders, magnifier glass rendering, GPU slideshow transitions, and texture limit clamping / tiling for oversized images.
 

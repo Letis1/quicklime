@@ -1883,9 +1883,9 @@ impl QuicklimeApp {
                         });
                         self.sync_undo_ui_state();
                         self.reconcile_entry_removed(&entry_id, &path);
-                        self.ui_state.show_toast(
-                            format!("Moved {display_name} to Recycle Bin — Ctrl+Z to undo"),
-                            Duration::from_secs(3),
+                        self.ui_state.show_undo_toast(
+                            format!("Moved {display_name} to Recycle Bin"),
+                            Duration::from_secs(4),
                         );
                     }
                     Ok(RecycleOutcome::RecycledWithoutRestoreId) => {
@@ -2261,6 +2261,7 @@ impl QuicklimeApp {
                 UiAction::ZoomActual => self.set_zoom_mode(ZoomMode::ActualSize),
                 UiAction::ToggleSmooth => self.toggle_smooth(),
                 UiAction::CopyImage => self.copy_active_image_to_clipboard(),
+                UiAction::PasteImage => self.paste_from_clipboard(),
                 UiAction::StartDragOut => self.request_drag_out(),
                 UiAction::DeleteImage => self.request_delete_active(false),
                 UiAction::RestoreLastDeleted => self.request_restore_last_deleted(),
@@ -2421,6 +2422,11 @@ impl QuicklimeApp {
             }
             KeyCode::KeyF | KeyCode::F11 if !key_event.repeat && !self.modifiers.control_key() => {
                 self.toggle_fullscreen();
+                true
+            }
+            KeyCode::Escape if !key_event.repeat && self.ui_state.context_menu_pos.is_some() => {
+                self.ui_state.context_menu_pos = None;
+                self.request_redraw();
                 true
             }
             KeyCode::Escape if !key_event.repeat && self.ui_state.fullscreen => {
@@ -2744,11 +2750,14 @@ impl ApplicationHandler<AppEvent> for QuicklimeApp {
         }
 
         // Route viewport wheel gestures before egui sees them because CentralPanel claims pointer input.
+        let overlay_blocks_wheel = self.ui_state.has_modal()
+            || self.ui_state.context_menu_pos.is_some()
+            || egui::Popup::is_any_open(&self.egui_ctx);
         if let WindowEvent::MouseWheel { delta, .. } = &event
             && should_route_wheel_to_viewport(
                 self.last_cursor_pos,
                 self.last_viewport_rect,
-                self.ui_state.has_modal(),
+                overlay_blocks_wheel,
             )
         {
             let scroll = match delta {

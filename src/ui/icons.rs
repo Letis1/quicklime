@@ -1,24 +1,29 @@
-use egui::{Color32, CornerRadius, Pos2, Rect, Sense, Shape, Stroke, Vec2};
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 
-/// Monochrome vector icons rendered cleanly via `egui::Painter` at any DPI scale.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+use egui::{
+    Color32, ColorImage, CornerRadius, Id, Pos2, Rect, Sense, Stroke, TextureHandle,
+    TextureOptions, Vec2,
+};
+
+/// Monochrome vector icons rasterized cleanly via `resvg` at exact monitor DPI.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Icon {
     SidebarLeft,
     FolderOpen,
     ChevronLeft,
     ChevronRight,
-    ZoomOut,
-    ZoomIn,
-    ZoomShrinkToFit,
-    ZoomFitWindow,
-    ZoomActual,
-    Smooth,
+    GripDots,
     Info,
     Fullscreen,
+    ExitFullscreen,
+    MoreHorizontal,
     Play,
     Pause,
     StepBack,
     StepForward,
+    Minus,
+    Plus,
     Folder,
     TreeExpanded,
     TreeCollapsed,
@@ -26,33 +31,181 @@ pub enum Icon {
     Close,
     ExpandAll,
     CollapseAll,
+    ArrowUp,
+    ArrowDown,
     Copy,
-    DragOut,
-    Trash,
-    Undo,
-    Sort,
+    Check,
 }
 
-/// Draws an icon button that responds to both clicks and drag gestures.
-pub fn drag_icon_button(
-    ui: &mut egui::Ui,
-    icon: Icon,
-    size: Vec2,
-    enabled: bool,
-    tooltip: &str,
-) -> egui::Response {
-    icon_button_with_sense(
-        ui,
-        icon,
-        size,
-        false,
-        enabled,
-        Sense::click_and_drag(),
-        tooltip,
+const ELEVATED_BG: Color32 = Color32::from_rgb(35, 38, 46);
+const ACTIVE_PILL_BG: Color32 = Color32::from_rgb(50, 55, 67);
+const BORDER_STRONG: Color32 = Color32::from_rgb(64, 70, 84);
+const TEXT_PRIMARY: Color32 = Color32::from_rgb(232, 236, 244);
+const TEXT_SECONDARY: Color32 = Color32::from_rgb(154, 162, 178);
+const ACCENT: Color32 = Color32::from_rgb(120, 172, 232);
+
+#[derive(Default)]
+struct IconTextureCache {
+    textures: HashMap<(Icon, u32), TextureHandle>,
+}
+
+fn icon_svg(icon: Icon) -> &'static str {
+    match icon {
+        Icon::SidebarLeft => {
+            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="4" width="18" height="16" rx="2.5"/><line x1="9" y1="4" x2="9" y2="20"/><line x1="5.5" y1="9" x2="6.5" y2="9"/><line x1="5.5" y1="13" x2="6.5" y2="13"/></svg>"##
+        }
+        Icon::FolderOpen => {
+            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M3 7a2 2 0 0 1 2-2h4.2l1.8 2.2H19a2 2 0 0 1 2 2v1"/><path d="M3.5 10.5h15.2a1.8 1.8 0 0 1 1.75 2.24l-1.35 5.4A2 2 0 0 1 17.16 19H5a2 2 0 0 1-2-2V7z"/></svg>"##
+        }
+        Icon::ChevronLeft => {
+            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 6 9 12 15 18"/></svg>"##
+        }
+        Icon::ChevronRight => {
+            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 6 15 12 9 18"/></svg>"##
+        }
+        Icon::GripDots => {
+            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="#ffffff"><circle cx="9" cy="6.5" r="1.5"/><circle cx="15" cy="6.5" r="1.5"/><circle cx="9" cy="12" r="1.5"/><circle cx="15" cy="12" r="1.5"/><circle cx="9" cy="17.5" r="1.5"/><circle cx="15" cy="17.5" r="1.5"/></svg>"##
+        }
+        Icon::Info => {
+            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><line x1="12" y1="11" x2="12" y2="16"/><circle cx="12" cy="7.75" r="0.9" fill="#ffffff" stroke="none"/></svg>"##
+        }
+        Icon::Fullscreen => {
+            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><polyline points="4 9 4 4 9 4"/><polyline points="15 4 20 4 20 9"/><polyline points="20 15 20 20 15 20"/><polyline points="9 20 4 20 4 15"/></svg>"##
+        }
+        Icon::ExitFullscreen => {
+            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 4 9 9 4 9"/><polyline points="15 4 15 9 20 9"/><polyline points="20 15 15 15 15 20"/><polyline points="4 15 9 15 9 20"/></svg>"##
+        }
+        Icon::MoreHorizontal => {
+            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="#ffffff"><circle cx="6" cy="12" r="1.75"/><circle cx="12" cy="12" r="1.75"/><circle cx="18" cy="12" r="1.75"/></svg>"##
+        }
+        Icon::Play => {
+            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="#ffffff"><polygon points="7,5 19,12 7,19"/></svg>"##
+        }
+        Icon::Pause => {
+            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="#ffffff"><rect x="6.5" y="5" width="3.8" height="14" rx="1"/><rect x="13.7" y="5" width="3.8" height="14" rx="1"/></svg>"##
+        }
+        Icon::StepBack => {
+            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="#ffffff"><rect x="5" y="5.5" width="2.4" height="13" rx="0.8"/><polygon points="18.5,5.5 9.5,12 18.5,18.5"/></svg>"##
+        }
+        Icon::StepForward => {
+            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="#ffffff"><polygon points="5.5,5.5 14.5,12 5.5,18.5"/><rect x="16.6" y="5.5" width="2.4" height="13" rx="0.8"/></svg>"##
+        }
+        Icon::Minus => {
+            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round"><line x1="5" y1="12" x2="19" y2="12"/></svg>"##
+        }
+        Icon::Plus => {
+            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round"><line x1="12" y1="5" x2="12" y2="19"/><line x1="5" y1="12" x2="19" y2="12"/></svg>"##
+        }
+        Icon::Folder => {
+            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M3 6.5A1.5 1.5 0 0 1 4.5 5h4.6l2 2.2H19.5A1.5 1.5 0 0 1 21 8.7v8.8a1.5 1.5 0 0 1-1.5 1.5h-15A1.5 1.5 0 0 1 3 17.5V6.5z"/></svg>"##
+        }
+        Icon::TreeExpanded => {
+            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><polyline points="6 9 12 15 18 9"/></svg>"##
+        }
+        Icon::TreeCollapsed => {
+            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><polyline points="9 6 15 12 9 18"/></svg>"##
+        }
+        Icon::Search => {
+            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><circle cx="10.5" cy="10.5" r="6.5"/><line x1="15.3" y1="15.3" x2="20.5" y2="20.5"/></svg>"##
+        }
+        Icon::Close => {
+            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.95" stroke-linecap="round"><line x1="6" y1="6" x2="18" y2="18"/><line x1="18" y1="6" x2="6" y2="18"/></svg>"##
+        }
+        Icon::ExpandAll => {
+            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><polyline points="7 9 12 4 17 9"/><polyline points="7 15 12 20 17 15"/></svg>"##
+        }
+        Icon::CollapseAll => {
+            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><polyline points="7 5 12 9.5 17 5"/><line x1="5" y1="12" x2="19" y2="12"/><polyline points="7 19 12 14.5 17 19"/></svg>"##
+        }
+        Icon::ArrowUp => {
+            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="19" x2="12" y2="5"/><polyline points="6 11 12 5 18 11"/></svg>"##
+        }
+        Icon::ArrowDown => {
+            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="5" x2="12" y2="19"/><polyline points="6 13 12 19 18 13"/></svg>"##
+        }
+        Icon::Copy => {
+            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><rect x="8.5" y="8.5" width="11" height="11" rx="2"/><path d="M5.5 15.5H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h8.5a2 2 0 0 1 2 2v.5"/></svg>"##
+        }
+        Icon::Check => {
+            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><polyline points="5 12.5 9.8 17.2 19 7.2"/></svg>"##
+        }
+    }
+}
+
+fn rasterize_icon(icon: Icon, px_size: u32) -> ColorImage {
+    let svg = icon_svg(icon);
+    let opt = resvg::usvg::Options::default();
+    if let Ok(tree) = resvg::usvg::Tree::from_str(svg, &opt)
+        && let Some(mut pixmap) = resvg::tiny_skia::Pixmap::new(px_size, px_size)
+    {
+        let svg_size = tree.size();
+        let sx = px_size as f32 / svg_size.width().max(1.0);
+        let sy = px_size as f32 / svg_size.height().max(1.0);
+        let scale = sx.min(sy);
+        let tx = (px_size as f32 - svg_size.width() * scale) * 0.5;
+        let ty = (px_size as f32 - svg_size.height() * scale) * 0.5;
+        let transform =
+            resvg::tiny_skia::Transform::from_scale(scale, scale).post_translate(tx, ty);
+        resvg::render(&tree, transform, &mut pixmap.as_mut());
+        // tiny_skia outputs premultiplied RGBA; match egui's premultiplied alpha expectation.
+        return ColorImage::from_rgba_premultiplied(
+            [px_size as usize, px_size as usize],
+            pixmap.data(),
+        );
+    }
+    ColorImage::new(
+        [px_size as usize, px_size as usize],
+        vec![Color32::TRANSPARENT; (px_size * px_size) as usize],
     )
 }
 
-/// Renders a clickable or hover-only icon button with Quicklime's dark toolbar styling.
+fn get_or_load_icon_texture(ctx: &egui::Context, icon: Icon, px_size: u32) -> TextureHandle {
+    let cache_id = Id::unique("quicklime_icon_texture_cache");
+    let cache: Arc<Mutex<IconTextureCache>> = ctx.data_mut(|data| {
+        data.get_temp_mut_or_default::<Arc<Mutex<IconTextureCache>>>(cache_id)
+            .clone()
+    });
+
+    if let Some(existing) = cache
+        .lock()
+        .expect("icon cache lock poisoned")
+        .textures
+        .get(&(icon, px_size))
+    {
+        return existing.clone();
+    }
+
+    let image = rasterize_icon(icon, px_size);
+    let handle = ctx.load_texture(
+        format!("ql_icon_{icon:?}_{px_size}"),
+        image,
+        TextureOptions::LINEAR,
+    );
+    cache
+        .lock()
+        .expect("icon cache lock poisoned")
+        .textures
+        .insert((icon, px_size), handle.clone());
+    handle
+}
+
+/// Renders a monochrome SVG `icon` centered inside `rect` tinted with `color`.
+pub fn draw_icon(ui: &egui::Ui, rect: Rect, icon: Icon, color: Color32) {
+    let side = rect.width().min(rect.height()).max(1.0);
+    let px = (side * ui.ctx().pixels_per_point())
+        .round()
+        .clamp(12.0, 64.0) as u32;
+    let tex = get_or_load_icon_texture(ui.ctx(), icon, px);
+    let icon_rect = Rect::from_center_size(rect.center(), Vec2::splat(side));
+    ui.painter().image(
+        tex.id(),
+        icon_rect,
+        Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+        color,
+    );
+}
+
+/// Renders a crisp icon-only button using Quicklime's restrained neutral darkroom chrome.
 pub fn icon_button(
     ui: &mut egui::Ui,
     icon: Icon,
@@ -61,66 +214,20 @@ pub fn icon_button(
     enabled: bool,
     tooltip: &str,
 ) -> egui::Response {
-    icon_button_with_sense(ui, icon, size, selected, enabled, Sense::click(), tooltip)
-}
-
-fn icon_button_with_sense(
-    ui: &mut egui::Ui,
-    icon: Icon,
-    size: Vec2,
-    selected: bool,
-    enabled: bool,
-    active_sense: Sense,
-    tooltip: &str,
-) -> egui::Response {
     let sense = if enabled {
-        active_sense
+        Sense::click()
     } else {
         Sense::hover()
     };
     let (rect, resp) = ui.allocate_exact_size(size, sense);
 
     if ui.is_rect_visible(rect) {
-        let visuals = &ui.visuals();
-        let (bg, border, fg) = if !enabled {
-            let muted = visuals.text_color().gamma_multiply(0.35);
-            if selected {
-                (
-                    visuals.selection.bg_fill.gamma_multiply(0.45),
-                    Stroke::NONE,
-                    muted,
-                )
-            } else {
-                (Color32::TRANSPARENT, Stroke::NONE, muted)
-            }
-        } else if selected {
-            let bg = if resp.hovered() {
-                visuals.selection.bg_fill
-            } else {
-                visuals.selection.bg_fill.gamma_multiply(0.88)
-            };
-            (bg, visuals.selection.stroke, Color32::WHITE)
-        } else if resp.is_pointer_button_down_on() {
-            (
-                visuals.widgets.active.bg_fill,
-                visuals.widgets.active.bg_stroke,
-                Color32::WHITE,
-            )
-        } else if resp.hovered() {
-            (
-                visuals.widgets.hovered.bg_fill,
-                visuals.widgets.hovered.bg_stroke,
-                Color32::from_rgb(235, 240, 248),
-            )
-        } else {
-            (Color32::TRANSPARENT, Stroke::NONE, visuals.text_color())
-        };
-
+        let (bg, border, fg) = button_colors(&resp, selected, enabled);
         let painter = ui.painter();
         if bg != Color32::TRANSPARENT || border != Stroke::NONE {
             painter.rect(
                 rect,
-                CornerRadius::same(5),
+                CornerRadius::same(6),
                 bg,
                 border,
                 egui::StrokeKind::Inside,
@@ -129,339 +236,125 @@ fn icon_button_with_sense(
         if enabled && resp.has_focus() {
             painter.rect_stroke(
                 rect.shrink(0.5),
-                CornerRadius::same(5),
-                Stroke::new(1.5, visuals.selection.stroke.color),
+                CornerRadius::same(6),
+                Stroke::new(1.5, ACCENT),
                 egui::StrokeKind::Inside,
             );
         }
 
-        let glyph_side = (size.x.min(size.y) * 0.62).round().max(12.0);
+        let glyph_side = (size.x.min(size.y) * 0.60).round().max(13.0);
         let glyph_rect = Rect::from_center_size(rect.center(), Vec2::splat(glyph_side));
-        draw_icon(painter, glyph_rect, icon, fg);
+        draw_icon(ui, glyph_rect, icon, fg);
     }
 
-    resp.on_hover_text(tooltip)
+    if tooltip.is_empty() {
+        resp
+    } else {
+        resp.on_hover_text(tooltip)
+    }
 }
 
-/// Draws `icon` centered inside `rect` with `color`.
-pub fn draw_icon(painter: &egui::Painter, rect: Rect, icon: Icon, color: Color32) {
-    let side = rect.width().min(rect.height());
-    let sq = Rect::from_center_size(rect.center(), Vec2::splat(side));
-    let stroke_w = (side * 0.095).clamp(1.2, 2.0);
-    let stroke = Stroke::new(stroke_w, color);
+/// Renders a compact pill button containing an icon and an optional text label.
+pub fn pill_toggle_button(
+    ui: &mut egui::Ui,
+    icon: Icon,
+    label: Option<&str>,
+    height: f32,
+    selected: bool,
+    enabled: bool,
+    tooltip: &str,
+) -> egui::Response {
+    let Some(text) = label else {
+        return icon_button(ui, icon, Vec2::splat(height), selected, enabled, tooltip);
+    };
 
-    let p = |x: f32, y: f32| Pos2::new(sq.min.x + x * side, sq.min.y + y * side);
+    let font_id = egui::TextStyle::Button.resolve(ui.style());
+    let galley = ui
+        .painter()
+        .layout_no_wrap(text.to_owned(), font_id, TEXT_PRIMARY);
+    let icon_side = 15.0;
+    let pad_x = 9.0;
+    let gap = 6.0;
+    let width = (pad_x * 2.0 + icon_side + gap + galley.size().x).ceil();
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, height), sense);
 
-    match icon {
-        Icon::SidebarLeft => {
+    if ui.is_rect_visible(rect) {
+        let (bg, border, fg) = button_colors(&resp, selected, enabled);
+        let painter = ui.painter();
+        if bg != Color32::TRANSPARENT || border != Stroke::NONE {
+            painter.rect(
+                rect,
+                CornerRadius::same(6),
+                bg,
+                border,
+                egui::StrokeKind::Inside,
+            );
+        }
+        if enabled && resp.has_focus() {
             painter.rect_stroke(
-                Rect::from_min_max(p(0.12, 0.16), p(0.88, 0.84)),
-                CornerRadius::same(2),
-                stroke,
-                egui::StrokeKind::Middle,
-            );
-            painter.line_segment([p(0.38, 0.16), p(0.38, 0.84)], stroke);
-            let thin = Stroke::new((stroke_w * 0.85).max(1.0), color);
-            painter.line_segment([p(0.20, 0.36), p(0.30, 0.36)], thin);
-            painter.line_segment([p(0.20, 0.54), p(0.30, 0.54)], thin);
-        }
-        Icon::FolderOpen | Icon::Folder => {
-            painter.add(Shape::closed_line(
-                vec![
-                    p(0.12, 0.24),
-                    p(0.42, 0.24),
-                    p(0.50, 0.34),
-                    p(0.88, 0.34),
-                    p(0.88, 0.78),
-                    p(0.12, 0.78),
-                ],
-                stroke,
-            ));
-        }
-        Icon::ChevronLeft => {
-            painter.add(Shape::line(
-                vec![p(0.62, 0.22), p(0.34, 0.50), p(0.62, 0.78)],
-                stroke,
-            ));
-        }
-        Icon::ChevronRight => {
-            painter.add(Shape::line(
-                vec![p(0.38, 0.22), p(0.66, 0.50), p(0.38, 0.78)],
-                stroke,
-            ));
-        }
-        Icon::ZoomOut => {
-            painter.circle_stroke(p(0.43, 0.43), side * 0.26, stroke);
-            painter.line_segment([p(0.62, 0.62), p(0.86, 0.86)], stroke);
-            painter.line_segment([p(0.31, 0.43), p(0.55, 0.43)], stroke);
-        }
-        Icon::ZoomIn => {
-            painter.circle_stroke(p(0.43, 0.43), side * 0.26, stroke);
-            painter.line_segment([p(0.62, 0.62), p(0.86, 0.86)], stroke);
-            painter.line_segment([p(0.31, 0.43), p(0.55, 0.43)], stroke);
-            painter.line_segment([p(0.43, 0.31), p(0.43, 0.55)], stroke);
-        }
-        Icon::ZoomShrinkToFit => {
-            // Four corner brackets framing a centered aspect square (shrink large images into frame).
-            painter.add(Shape::line(
-                vec![p(0.14, 0.34), p(0.14, 0.14), p(0.34, 0.14)],
-                stroke,
-            ));
-            painter.add(Shape::line(
-                vec![p(0.66, 0.14), p(0.86, 0.14), p(0.86, 0.34)],
-                stroke,
-            ));
-            painter.add(Shape::line(
-                vec![p(0.86, 0.66), p(0.86, 0.86), p(0.66, 0.86)],
-                stroke,
-            ));
-            painter.add(Shape::line(
-                vec![p(0.34, 0.86), p(0.14, 0.86), p(0.14, 0.66)],
-                stroke,
-            ));
-            painter.rect_stroke(
-                Rect::from_min_max(p(0.34, 0.34), p(0.66, 0.66)),
-                CornerRadius::same(1),
-                Stroke::new((stroke_w * 0.85).max(1.0), color),
-                egui::StrokeKind::Middle,
+                rect.shrink(0.5),
+                CornerRadius::same(6),
+                Stroke::new(1.5, ACCENT),
+                egui::StrokeKind::Inside,
             );
         }
-        Icon::ZoomFitWindow => {
-            // Diagonal expand arrows into the four viewport corners (scale up & down to fill window).
-            painter.add(Shape::line(
-                vec![p(0.16, 0.36), p(0.16, 0.16), p(0.36, 0.16)],
-                stroke,
-            ));
-            painter.line_segment([p(0.16, 0.16), p(0.40, 0.40)], stroke);
-            painter.add(Shape::line(
-                vec![p(0.64, 0.16), p(0.84, 0.16), p(0.84, 0.36)],
-                stroke,
-            ));
-            painter.line_segment([p(0.84, 0.16), p(0.60, 0.40)], stroke);
-            painter.add(Shape::line(
-                vec![p(0.84, 0.64), p(0.84, 0.84), p(0.64, 0.84)],
-                stroke,
-            ));
-            painter.line_segment([p(0.84, 0.84), p(0.60, 0.60)], stroke);
-            painter.add(Shape::line(
-                vec![p(0.36, 0.84), p(0.16, 0.84), p(0.16, 0.64)],
-                stroke,
-            ));
-            painter.line_segment([p(0.16, 0.84), p(0.40, 0.60)], stroke);
-        }
-        Icon::ZoomActual => {
-            // Crisp "1:1" vector strokes.
-            painter.line_segment([p(0.24, 0.24), p(0.24, 0.76)], stroke);
-            painter.line_segment([p(0.14, 0.33), p(0.24, 0.24)], stroke);
 
-            let dot_r = (side * 0.065).max(1.0);
-            painter.circle_filled(p(0.49, 0.37), dot_r, color);
-            painter.circle_filled(p(0.49, 0.63), dot_r, color);
-
-            painter.line_segment([p(0.76, 0.24), p(0.76, 0.76)], stroke);
-            painter.line_segment([p(0.66, 0.33), p(0.76, 0.24)], stroke);
-        }
-        Icon::Smooth => {
-            // Smooth S-curve spline with control endpoints representing anti-aliased filtering.
-            painter.add(Shape::line(
-                vec![
-                    p(0.16, 0.76),
-                    p(0.28, 0.75),
-                    p(0.42, 0.60),
-                    p(0.58, 0.40),
-                    p(0.72, 0.25),
-                    p(0.84, 0.24),
-                ],
-                stroke,
-            ));
-            let dot_r = (side * 0.065).max(1.0);
-            painter.circle_filled(p(0.26, 0.30), dot_r, color);
-            painter.circle_filled(p(0.74, 0.70), dot_r, color);
-        }
-        Icon::Info => {
-            painter.circle_stroke(p(0.50, 0.50), side * 0.37, stroke);
-            painter.circle_filled(p(0.50, 0.32), (side * 0.065).max(1.0), color);
-            painter.line_segment([p(0.50, 0.45), p(0.50, 0.70)], stroke);
-        }
-        Icon::Fullscreen => {
-            painter.add(Shape::line(
-                vec![p(0.16, 0.38), p(0.16, 0.16), p(0.38, 0.16)],
-                stroke,
-            ));
-            painter.add(Shape::line(
-                vec![p(0.62, 0.16), p(0.84, 0.16), p(0.84, 0.38)],
-                stroke,
-            ));
-            painter.add(Shape::line(
-                vec![p(0.84, 0.62), p(0.84, 0.84), p(0.62, 0.84)],
-                stroke,
-            ));
-            painter.add(Shape::line(
-                vec![p(0.38, 0.84), p(0.16, 0.84), p(0.16, 0.62)],
-                stroke,
-            ));
-        }
-        Icon::Play => {
-            painter.add(Shape::convex_polygon(
-                vec![p(0.30, 0.20), p(0.80, 0.50), p(0.30, 0.80)],
-                color,
-                Stroke::NONE,
-            ));
-        }
-        Icon::Pause => {
-            painter.rect_filled(
-                Rect::from_min_max(p(0.26, 0.22), p(0.42, 0.78)),
-                CornerRadius::same(1),
-                color,
-            );
-            painter.rect_filled(
-                Rect::from_min_max(p(0.58, 0.22), p(0.74, 0.78)),
-                CornerRadius::same(1),
-                color,
-            );
-        }
-        Icon::StepBack => {
-            painter.rect_filled(
-                Rect::from_min_max(p(0.22, 0.24), p(0.32, 0.76)),
-                CornerRadius::same(1),
-                color,
-            );
-            painter.add(Shape::convex_polygon(
-                vec![p(0.76, 0.24), p(0.38, 0.50), p(0.76, 0.76)],
-                color,
-                Stroke::NONE,
-            ));
-        }
-        Icon::StepForward => {
-            painter.add(Shape::convex_polygon(
-                vec![p(0.24, 0.24), p(0.62, 0.50), p(0.24, 0.76)],
-                color,
-                Stroke::NONE,
-            ));
-            painter.rect_filled(
-                Rect::from_min_max(p(0.68, 0.24), p(0.78, 0.76)),
-                CornerRadius::same(1),
-                color,
-            );
-        }
-        Icon::TreeExpanded => {
-            painter.add(Shape::convex_polygon(
-                vec![p(0.22, 0.34), p(0.78, 0.34), p(0.50, 0.70)],
-                color,
-                Stroke::NONE,
-            ));
-        }
-        Icon::TreeCollapsed => {
-            painter.add(Shape::convex_polygon(
-                vec![p(0.34, 0.22), p(0.70, 0.50), p(0.34, 0.78)],
-                color,
-                Stroke::NONE,
-            ));
-        }
-        Icon::Search => {
-            painter.circle_stroke(p(0.43, 0.43), side * 0.24, stroke);
-            painter.line_segment([p(0.60, 0.60), p(0.84, 0.84)], stroke);
-        }
-        Icon::Close => {
-            painter.line_segment([p(0.24, 0.24), p(0.76, 0.76)], stroke);
-            painter.line_segment([p(0.76, 0.24), p(0.24, 0.76)], stroke);
-        }
-        Icon::ExpandAll => {
-            painter.add(Shape::line(
-                vec![p(0.24, 0.40), p(0.50, 0.16), p(0.76, 0.40)],
-                stroke,
-            ));
-            painter.add(Shape::line(
-                vec![p(0.24, 0.60), p(0.50, 0.84), p(0.76, 0.60)],
-                stroke,
-            ));
-        }
-        Icon::CollapseAll => {
-            painter.add(Shape::line(
-                vec![p(0.24, 0.16), p(0.50, 0.38), p(0.76, 0.16)],
-                stroke,
-            ));
-            painter.line_segment([p(0.20, 0.50), p(0.80, 0.50)], stroke);
-            painter.add(Shape::line(
-                vec![p(0.24, 0.84), p(0.50, 0.62), p(0.76, 0.84)],
-                stroke,
-            ));
-        }
-        Icon::Copy => {
-            painter.add(Shape::line(
-                vec![
-                    p(0.20, 0.34),
-                    p(0.64, 0.34),
-                    p(0.64, 0.82),
-                    p(0.20, 0.82),
-                    p(0.20, 0.34),
-                ],
-                stroke,
-            ));
-            painter.add(Shape::line(
-                vec![
-                    p(0.36, 0.34),
-                    p(0.36, 0.20),
-                    p(0.80, 0.20),
-                    p(0.80, 0.68),
-                    p(0.64, 0.68),
-                ],
-                stroke,
-            ));
-        }
-        Icon::DragOut => {
-            painter.add(Shape::line(
-                vec![
-                    p(0.52, 0.32),
-                    p(0.20, 0.32),
-                    p(0.20, 0.82),
-                    p(0.70, 0.82),
-                    p(0.70, 0.50),
-                ],
-                stroke,
-            ));
-            painter.line_segment([p(0.46, 0.56), p(0.82, 0.20)], stroke);
-            painter.add(Shape::line(
-                vec![p(0.60, 0.20), p(0.82, 0.20), p(0.82, 0.42)],
-                stroke,
-            ));
-        }
-        Icon::Trash => {
-            painter.line_segment([p(0.18, 0.26), p(0.82, 0.26)], stroke);
-            painter.add(Shape::line(
-                vec![p(0.38, 0.26), p(0.38, 0.16), p(0.62, 0.16), p(0.62, 0.26)],
-                stroke,
-            ));
-            painter.add(Shape::line(
-                vec![p(0.26, 0.26), p(0.30, 0.84), p(0.70, 0.84), p(0.74, 0.26)],
-                stroke,
-            ));
-            let thin = Stroke::new((stroke_w * 0.85).max(1.0), color);
-            painter.line_segment([p(0.43, 0.40), p(0.44, 0.70)], thin);
-            painter.line_segment([p(0.57, 0.40), p(0.56, 0.70)], thin);
-        }
-        Icon::Undo => {
-            painter.add(Shape::line(
-                vec![
-                    p(0.22, 0.40),
-                    p(0.56, 0.40),
-                    p(0.72, 0.45),
-                    p(0.80, 0.58),
-                    p(0.75, 0.72),
-                    p(0.60, 0.78),
-                    p(0.28, 0.78),
-                ],
-                stroke,
-            ));
-            painter.add(Shape::line(
-                vec![p(0.38, 0.22), p(0.18, 0.40), p(0.38, 0.58)],
-                stroke,
-            ));
-        }
-        Icon::Sort => {
-            painter.line_segment([p(0.16, 0.28), p(0.84, 0.28)], stroke);
-            painter.line_segment([p(0.16, 0.50), p(0.64, 0.50)], stroke);
-            painter.line_segment([p(0.16, 0.72), p(0.44, 0.72)], stroke);
-        }
+        let icon_center = Pos2::new(rect.min.x + pad_x + icon_side * 0.5, rect.center().y);
+        draw_icon(
+            ui,
+            Rect::from_center_size(icon_center, Vec2::splat(icon_side)),
+            icon,
+            fg,
+        );
+        let text_pos = Pos2::new(
+            rect.min.x + pad_x + icon_side + gap,
+            rect.center().y - galley.size().y * 0.5,
+        );
+        painter.galley(text_pos, galley, fg);
     }
+
+    if tooltip.is_empty() {
+        resp
+    } else {
+        resp.on_hover_text(tooltip)
+    }
+}
+
+fn button_colors(
+    resp: &egui::Response,
+    selected: bool,
+    enabled: bool,
+) -> (Color32, Stroke, Color32) {
+    if !enabled {
+        let muted = TEXT_SECONDARY.gamma_multiply(0.35);
+        return (Color32::TRANSPARENT, Stroke::NONE, muted);
+    }
+    if selected {
+        let bg = if resp.hovered() {
+            Color32::from_rgb(58, 64, 78)
+        } else {
+            ACTIVE_PILL_BG
+        };
+        return (bg, Stroke::new(1.0, BORDER_STRONG), Color32::WHITE);
+    }
+    if resp.is_pointer_button_down_on() {
+        return (
+            ACTIVE_PILL_BG,
+            Stroke::new(1.0, BORDER_STRONG),
+            Color32::WHITE,
+        );
+    }
+    if resp.hovered() {
+        return (
+            ELEVATED_BG,
+            Stroke::new(1.0, BORDER_STRONG.gamma_multiply(0.7)),
+            TEXT_PRIMARY,
+        );
+    }
+    (Color32::TRANSPARENT, Stroke::NONE, TEXT_SECONDARY)
 }
