@@ -1150,18 +1150,32 @@ fn build_bottom_bar(
             let mut left_max_x = right_start_x - 10.0;
             if state.anim_frame_count > 1 {
                 let btn_count = if state.anim_is_multi_page { 2.0 } else { 3.0 };
-                let counter_text =
-                    format!("{}/{}", state.anim_frame_index + 1, state.anim_frame_count);
-                let counter_w = ui
+                let digits = state
+                    .anim_frame_count
+                    .max(state.anim_frame_index + 1)
+                    .to_string()
+                    .len();
+                let counter_font = FontId::new(11.5, FontFamily::Proportional);
+                let num_w = ui
                     .painter()
-                    .layout_no_wrap(
-                        counter_text.clone(),
-                        FontId::new(11.5, FontFamily::Proportional),
-                        TEXT_SECONDARY,
-                    )
+                    .layout_no_wrap("8".repeat(digits), counter_font.clone(), TEXT_SECONDARY)
                     .size()
                     .x;
-                let pill_w = (btn_count * 20.0 + (btn_count - 1.0) * 2.0 + counter_w + 18.0).ceil();
+                let slash_w = ui
+                    .painter()
+                    .layout_no_wrap("/".to_owned(), counter_font.clone(), TEXT_SECONDARY)
+                    .size()
+                    .x;
+                let current_str = (state.anim_frame_index + 1).to_string();
+                let total_str = state.anim_frame_count.to_string();
+                let total_w = ui
+                    .painter()
+                    .layout_no_wrap(total_str.clone(), counter_font.clone(), TEXT_SECONDARY)
+                    .size()
+                    .x;
+                let counter_w = (num_w + slash_w + total_w).ceil();
+                let pill_w =
+                    (btn_count * 20.0 + (btn_count - 1.0) * 2.0 + 6.0 + counter_w + 14.0).ceil();
                 let ideal_x = bar_rect.center().x - pill_w * 0.5;
                 let max_x = right_start_x - pill_w - 10.0;
                 if max_x > bar_rect.min.x + 120.0 {
@@ -1215,11 +1229,50 @@ fn build_bottom_bar(
                                 actions.push(UiAction::AnimStepNext);
                             }
                             ui.add_space(4.0);
-                            ui.label(
-                                egui::RichText::new(counter_text)
-                                    .small()
-                                    .color(TEXT_SECONDARY),
-                            );
+                            let (counter_rect, _) =
+                                ui.allocate_exact_size(Vec2::new(counter_w, 20.0), Sense::hover());
+                            if ui.is_rect_visible(counter_rect) {
+                                let painter = ui.painter();
+                                let cur_galley = painter.layout_no_wrap(
+                                    current_str,
+                                    counter_font.clone(),
+                                    TEXT_SECONDARY,
+                                );
+                                let slash_galley = painter.layout_no_wrap(
+                                    "/".to_owned(),
+                                    counter_font.clone(),
+                                    TEXT_MUTED,
+                                );
+                                let tot_galley =
+                                    painter.layout_no_wrap(total_str, counter_font, TEXT_SECONDARY);
+                                let cur_x = counter_rect.min.x + num_w - cur_galley.size().x;
+                                let slash_x = counter_rect.min.x + num_w;
+                                let tot_x = counter_rect.min.x + num_w + slash_w;
+                                painter.galley(
+                                    Pos2::new(
+                                        cur_x,
+                                        counter_rect.center().y - cur_galley.size().y * 0.5,
+                                    ),
+                                    cur_galley,
+                                    TEXT_SECONDARY,
+                                );
+                                painter.galley(
+                                    Pos2::new(
+                                        slash_x,
+                                        counter_rect.center().y - slash_galley.size().y * 0.5,
+                                    ),
+                                    slash_galley,
+                                    TEXT_MUTED,
+                                );
+                                painter.galley(
+                                    Pos2::new(
+                                        tot_x,
+                                        counter_rect.center().y - tot_galley.size().y * 0.5,
+                                    ),
+                                    tot_galley,
+                                    TEXT_SECONDARY,
+                                );
+                            }
                         });
                     });
                     left_max_x = pill_rect.min.x - 10.0;
