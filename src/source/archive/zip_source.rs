@@ -3,6 +3,7 @@ use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
+use chardetng::{EncodingDetector, Iso2022JpDetection, Utf8Detection};
 use zip::ZipArchive;
 use zip::result::ZipError;
 
@@ -355,14 +356,9 @@ fn detect_legacy_filename_encoding(
         return None;
     }
 
-    let mut detector = chardetng::EncodingDetector::new();
+    let mut detector = EncodingDetector::new(Iso2022JpDetection::Allow);
     detector.feed(&sample, true);
-    let guessed = detector.guess(None, false);
-    if guessed == encoding_rs::UTF_8 {
-        Some(encoding_rs::SHIFT_JIS)
-    } else {
-        Some(guessed)
-    }
+    Some(detector.guess(None, Utf8Detection::Deny))
 }
 
 fn decode_zip_filename(
