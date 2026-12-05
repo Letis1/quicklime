@@ -5,7 +5,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 
 use crate::codec::{self, DecodedImage};
-use crate::source::{ImageSource, SourceError};
+use crate::source::{EntryId, EntryRevision, ImageSource, SourceError};
 
 /// Default RAM budget for cached decoded images (512 MiB).
 pub const DEFAULT_CACHE_BUDGET_BYTES: usize = 512 * 1024 * 1024;
@@ -14,11 +14,27 @@ pub const DEFAULT_CACHE_BUDGET_BYTES: usize = 512 * 1024 * 1024;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct SourceId(pub u64);
 
-/// Cache key identifying a specific entry within an `ImageSource`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+/// Cache key identifying a specific entry and content revision within an `ImageSource`.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct CacheKey {
     pub source_id: SourceId,
-    pub index: usize,
+    pub entry_id: EntryId,
+    pub revision: EntryRevision,
+}
+
+/// Builds a revision-aware cache key for entry `index` inside `source`.
+pub fn cache_key_for(
+    source: &dyn ImageSource,
+    source_id: SourceId,
+    index: usize,
+) -> Option<CacheKey> {
+    let entry_id = source.entry_id(index)?;
+    let revision = source.entry_revision(index);
+    Some(CacheKey {
+        source_id,
+        entry_id,
+        revision,
+    })
 }
 
 /// Error produced when loading or decoding an image entry fails.
@@ -52,6 +68,7 @@ struct CachedEntry {
 
 struct DecodeJob {
     key: CacheKey,
+    index: usize,
     generation: u64,
     is_prefetch: bool,
     source: Arc<dyn ImageSource>,
@@ -136,11 +153,11 @@ impl ImageCache {
     }
 
     /// Returns a cached decoded image if present and updates its LRU recency.
-    pub fn get(&mut self, key: CacheKey) -> Option<Arc<DecodedImage>> {
+    pub fn get(&mut self, key: &CacheKey) -> Option<Arc<DecodedImage>> {
         let tick = self.next_tick();
-        if let Some(entry) = self.entries.get_mut(&key) {
+        if let Some(entry) = self.entries.get_mut(key) {
             entry.last_used = tick;
-            self.latest_key = Some(key);
+            self.latest_key = Some(key.clone());
             return Some(Arc::clone(&entry.image));
         }
         None
@@ -158,11 +175,10 @@ impl ImageCache {
             return;
         }
 
-        let active_key = CacheKey {
-            source_id,
-            index: active_index,
+        let Some(active_key) = cache_key_for(source.as_ref(), source_id, active_index) else {
+            return;
         };
-        self.latest_key = Some(active_key);
+        self.latest_key = Some(active_key.clone());
 
         let generation = self
             .shared
@@ -174,13 +190,14 @@ impl ImageCache {
             .queue
             .lock()
             .expect("decode queue lock poisoned");
-        queue.active_key = Some(active_key);
+        queue.active_key = Some(active_key.clone());
 
         // Promote a queued prefetch job if its entry just became active, and drop obsolete jobs.
         let mut promoted: Option<DecodeJob> = None;
         let old_jobs = std::mem::take(&mut queue.jobs);
         for mut job in old_jobs {
             if job.key == active_key && promoted.is_none() {
+                job.index = active_index;
                 job.is_prefetch = false;
                 job.generation = generation;
                 promoted = Some(job);
@@ -195,9 +212,12 @@ impl ImageCache {
         if let Some(job) = promoted {
             queue.jobs.push_front(job);
             added = true;
-        } else if !self.entries.contains_key(&active_key) && self.in_flight.insert(active_key) {
+        } else if !self.entries.contains_key(&active_key)
+            && self.in_flight.insert(active_key.clone())
+        {
             queue.jobs.push_front(DecodeJob {
                 key: active_key,
+                index: active_index,
                 generation,
                 is_prefetch: false,
                 source: Arc::clone(source),
@@ -214,13 +234,13 @@ impl ImageCache {
             }) else {
                 continue;
             };
-            let key = CacheKey {
-                source_id,
-                index: idx,
+            let Some(key) = cache_key_for(source.as_ref(), source_id, idx) else {
+                continue;
             };
-            if !self.entries.contains_key(&key) && self.in_flight.insert(key) {
+            if !self.entries.contains_key(&key) && self.in_flight.insert(key.clone()) {
                 queue.jobs.push_back(DecodeJob {
                     key,
+                    index: idx,
                     generation,
                     is_prefetch: true,
                     source: Arc::clone(source),
@@ -250,7 +270,7 @@ impl ImageCache {
             if !res.cancelled
                 && let Ok(img) = &res.result
             {
-                self.insert(res.key, Arc::clone(img));
+                self.insert(res.key.clone(), Arc::clone(img));
             }
         }
 
@@ -263,7 +283,7 @@ impl ImageCache {
         let tick = self.next_tick();
 
         if let Some(prev) = self.entries.insert(
-            key,
+            key.clone(),
             CachedEntry {
                 image,
                 bytes,
@@ -273,7 +293,7 @@ impl ImageCache {
             self.total_bytes = self.total_bytes.saturating_sub(prev.bytes);
         }
         self.total_bytes += bytes;
-        self.evict_if_needed(key);
+        self.evict_if_needed(&key);
     }
 
     fn next_tick(&mut self) -> u64 {
@@ -281,14 +301,14 @@ impl ImageCache {
         self.access_tick
     }
 
-    fn evict_if_needed(&mut self, protect_key: CacheKey) {
+    fn evict_if_needed(&mut self, protect_key: &CacheKey) {
         while self.total_bytes > self.max_bytes && self.entries.len() > 1 {
             let victim = self
                 .entries
                 .iter()
-                .filter(|&(&k, _)| k != protect_key && Some(k) != self.latest_key)
+                .filter(|&(k, _)| k != protect_key && self.latest_key.as_ref() != Some(k))
                 .min_by_key(|(_, entry)| entry.last_used)
-                .map(|(&k, _)| k);
+                .map(|(k, _)| k.clone());
 
             let Some(victim_key) = victim else {
                 break;
@@ -369,7 +389,7 @@ fn worker_loop(shared: Arc<SharedState>, notify: Arc<dyn Fn() + Send + Sync>) {
             let active_gen = shared.current_generation.load(Ordering::Acquire);
             let stale = job.is_prefetch
                 && job.generation != active_gen
-                && queue.active_key != Some(job.key);
+                && queue.active_key.as_ref() != Some(&job.key);
             (job, stale, guard)
         };
 
@@ -385,11 +405,11 @@ fn worker_loop(shared: Arc<SharedState>, notify: Arc<dyn Fn() + Send + Sync>) {
             continue;
         }
 
-        let decoded = decode_from_source(&*job.source, job.key.index).map(Arc::new);
+        let decoded = decode_from_source(&*job.source, job.index).map(Arc::new);
         let post_stale = if job.is_prefetch {
             let queue = shared.queue.lock().expect("decode queue lock poisoned");
             let active_gen = shared.current_generation.load(Ordering::Acquire);
-            job.generation != active_gen && queue.active_key != Some(job.key)
+            job.generation != active_gen && queue.active_key.as_ref() != Some(&job.key)
         } else {
             false
         };
@@ -438,7 +458,7 @@ mod tests {
 
     use super::{CacheKey, ImageCache, SourceId};
     use crate::codec::{DecodedFrame, DecodedImage, LoopCount};
-    use crate::source::{EntryMeta, ImageSource, SourceError};
+    use crate::source::{EntryId, EntryMeta, EntryRevision, ImageSource, SourceError};
 
     fn dummy_image(byte_len: usize) -> Arc<DecodedImage> {
         Arc::new(DecodedImage {
@@ -494,6 +514,10 @@ mod tests {
         fn entry_path(&self, _index: usize) -> Option<PathBuf> {
             None
         }
+
+        fn entry_id(&self, index: usize) -> Option<EntryId> {
+            (index < 4).then_some(EntryId::ArchiveMember(index))
+        }
     }
 
     #[test]
@@ -501,25 +525,56 @@ mod tests {
         let mut cache = ImageCache::with_workers(250, 1, || {});
         let k1 = CacheKey {
             source_id: SourceId(1),
-            index: 0,
+            entry_id: EntryId::ArchiveMember(0),
+            revision: EntryRevision::default(),
         };
         let k2 = CacheKey {
             source_id: SourceId(1),
-            index: 1,
+            entry_id: EntryId::ArchiveMember(1),
+            revision: EntryRevision::default(),
         };
         let k3 = CacheKey {
             source_id: SourceId(1),
-            index: 2,
+            entry_id: EntryId::ArchiveMember(2),
+            revision: EntryRevision::default(),
         };
 
-        cache.insert(k1, dummy_image(100));
-        cache.insert(k2, dummy_image(100));
-        assert!(cache.get(k1).is_some()); // Refresh k1 so k2 becomes the oldest.
-        cache.insert(k3, dummy_image(100));
+        cache.insert(k1.clone(), dummy_image(100));
+        cache.insert(k2.clone(), dummy_image(100));
+        assert!(cache.get(&k1).is_some()); // Refresh k1 so k2 becomes the oldest.
+        cache.insert(k3.clone(), dummy_image(100));
 
-        assert!(cache.get(k1).is_some());
-        assert!(cache.get(k2).is_none());
-        assert!(cache.get(k3).is_some());
+        assert!(cache.get(&k1).is_some());
+        assert!(cache.get(&k2).is_none());
+        assert!(cache.get(&k3).is_some());
+    }
+
+    #[test]
+    fn cache_key_survives_reorder_and_invalidates_on_revision_change() {
+        let mut cache = ImageCache::with_workers(1024, 1, || {});
+        let entry_id = EntryId::FilePath(PathBuf::from("c:/pics/hero.png"));
+        let rev1 = EntryRevision {
+            byte_size: 4096,
+            modified: None,
+        };
+        let rev2 = EntryRevision {
+            byte_size: 4100,
+            modified: None,
+        };
+        let key_v1 = CacheKey {
+            source_id: SourceId(1),
+            entry_id: entry_id.clone(),
+            revision: rev1,
+        };
+        let key_v2 = CacheKey {
+            source_id: SourceId(1),
+            entry_id,
+            revision: rev2,
+        };
+
+        cache.insert(key_v1.clone(), dummy_image(64));
+        assert!(cache.get(&key_v1).is_some());
+        assert!(cache.get(&key_v2).is_none());
     }
 
     #[test]
@@ -565,10 +620,11 @@ mod tests {
 
         let key1 = CacheKey {
             source_id: SourceId(1),
-            index: 1,
+            entry_id: EntryId::ArchiveMember(1),
+            revision: EntryRevision::default(),
         };
         let deadline = std::time::Instant::now() + Duration::from_secs(3);
-        while cache.get(key1).is_none() {
+        while cache.get(&key1).is_none() {
             let remaining = deadline.saturating_duration_since(std::time::Instant::now());
             assert!(!remaining.is_zero(), "promoted entry 1 remained stranded");
             let _ = rx.recv_timeout(remaining);
@@ -610,6 +666,9 @@ mod tests {
             fn entry_path(&self, _index: usize) -> Option<PathBuf> {
                 None
             }
+            fn entry_id(&self, index: usize) -> Option<EntryId> {
+                (index < 5).then_some(EntryId::ArchiveMember(index))
+            }
             fn is_sequential_archive(&self) -> bool {
                 true
             }
@@ -625,13 +684,12 @@ mod tests {
 
         cache.request_and_prefetch(&source, SourceId(1), 0);
         let deadline = std::time::Instant::now() + Duration::from_secs(3);
-        while cache
-            .get(CacheKey {
-                source_id: SourceId(1),
-                index: 2,
-            })
-            .is_none()
-        {
+        let key2 = CacheKey {
+            source_id: SourceId(1),
+            entry_id: EntryId::ArchiveMember(2),
+            revision: EntryRevision::default(),
+        };
+        while cache.get(&key2).is_none() {
             let remaining = deadline.saturating_duration_since(std::time::Instant::now());
             assert!(
                 !remaining.is_zero(),
@@ -641,13 +699,13 @@ mod tests {
             let _ = cache.poll_results();
         }
 
+        let key4 = CacheKey {
+            source_id: SourceId(1),
+            entry_id: EntryId::ArchiveMember(4),
+            revision: EntryRevision::default(),
+        };
         assert!(
-            cache
-                .get(CacheKey {
-                    source_id: SourceId(1),
-                    index: 4,
-                })
-                .is_none(),
+            cache.get(&key4).is_none(),
             "sequential archive wrapped around to last entry on index 0"
         );
         let recorded = reads.lock().expect("reads lock").clone();

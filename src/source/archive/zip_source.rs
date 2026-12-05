@@ -13,7 +13,9 @@ use super::{
     is_ignored_archive_entry, normalize_archive_path, read_bounded,
 };
 use crate::source::natural_sort::natural_path_cmp;
-use crate::source::{EntryMeta, EntrySummary, ImageSource, SourceError};
+use crate::source::{
+    EntryId, EntryMeta, EntryRevision, EntrySummary, ImageSource, SourceCapabilities, SourceError,
+};
 
 #[derive(Debug, Clone)]
 struct RawZipEntryMeta {
@@ -571,6 +573,29 @@ impl ImageSource for ZipSource {
 
     fn entry_path(&self, _index: usize) -> Option<PathBuf> {
         None
+    }
+
+    fn entry_id(&self, index: usize) -> Option<EntryId> {
+        self.entries
+            .get(index)
+            .map(|e| EntryId::ArchiveMember(e.archive_index))
+    }
+
+    fn entry_revision(&self, index: usize) -> EntryRevision {
+        self.entries
+            .get(index)
+            .map(|e| EntryRevision {
+                byte_size: e.byte_size,
+                modified: None,
+            })
+            .unwrap_or_default()
+    }
+
+    fn capabilities(&self) -> SourceCapabilities {
+        SourceCapabilities {
+            can_resort: true,
+            ..Default::default()
+        }
     }
 
     fn archive_format(&self) -> Option<&'static str> {

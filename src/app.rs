@@ -11,7 +11,7 @@ use winit::keyboard::{KeyCode, ModifiersState, PhysicalKey};
 use winit::raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use winit::window::{Fullscreen, Window, WindowId};
 
-use crate::cache::{CacheKey, DEFAULT_CACHE_BUDGET_BYTES, DecodeError, ImageCache, SourceId};
+use crate::cache::{DEFAULT_CACHE_BUDGET_BYTES, DecodeError, ImageCache, SourceId, cache_key_for};
 use crate::codec::{DecodedFrame, DecodedImage, LoopCount};
 use crate::platform::{self, ClipboardContent, DragOutOutcome};
 use crate::render::{
@@ -20,7 +20,7 @@ use crate::render::{
 };
 use crate::source::archive::{self, ArchiveOpenError};
 use crate::source::{
-    FolderSource, ImageSource, MemorySource, SUPPORTED_ARCHIVE_EXTENSIONS,
+    EntryId, FolderSource, ImageSource, MemorySource, SUPPORTED_ARCHIVE_EXTENSIONS,
     SUPPORTED_IMAGE_EXTENSIONS, SourceError, is_archive_path,
 };
 use crate::ui::{self, PasswordPromptState, UiAction, UiState};
@@ -285,6 +285,7 @@ pub struct QuicklimeApp {
     last_drag_out: Option<(PathBuf, Instant)>,
     archive_passwords: HashMap<PathBuf, String>,
     active_index: usize,
+    active_entry_id: Option<EntryId>,
     active_image: Option<Arc<DecodedImage>>,
     anim: AnimPlayback,
     base_zoom_mode: ZoomMode,
@@ -330,6 +331,7 @@ impl QuicklimeApp {
             last_drag_out: None,
             archive_passwords: HashMap::new(),
             active_index: 0,
+            active_entry_id: None,
             active_image: None,
             anim: AnimPlayback::default(),
             base_zoom_mode: ZoomMode::ShrinkToFit,
@@ -575,6 +577,7 @@ impl QuicklimeApp {
         self.source = Some(source);
 
         if is_empty {
+            self.active_entry_id = None;
             self.active_image = None;
             self.anim = AnimPlayback::default();
             self.ui_state.active_path = empty_folder_path;
@@ -611,6 +614,7 @@ impl QuicklimeApp {
         self.source = None;
         self.active_archive_path = None;
         self.active_index = 0;
+        self.active_entry_id = None;
         self.active_image = None;
         self.anim = AnimPlayback::default();
         self.ui_state.password_prompt = None;
@@ -671,6 +675,7 @@ impl QuicklimeApp {
         }
         let index = index.min(source.len() - 1);
         self.active_index = index;
+        self.active_entry_id = source.entry_id(index);
         self.active_image = None;
         self.anim = AnimPlayback::default();
         self.zoom_mode = self.base_zoom_mode;
@@ -699,11 +704,9 @@ impl QuicklimeApp {
         self.ui_state.anim_playing = false;
         self.ui_state.anim_is_multi_page = false;
 
-        let key = CacheKey {
-            source_id: self.source_id,
-            index,
-        };
-        if let Some(cached) = self.cache.get(key) {
+        if let Some(key) = cache_key_for(source.as_ref(), self.source_id, index)
+            && let Some(cached) = self.cache.get(&key)
+        {
             self.activate_decoded_image(cached);
         } else {
             self.ui_state.loading = true;
@@ -946,11 +949,15 @@ impl QuicklimeApp {
         tick
     }
 
+    fn active_cache_key(&self) -> Option<crate::cache::CacheKey> {
+        let source = self.source.as_deref()?;
+        cache_key_for(source, self.source_id, self.active_index)
+    }
+
     fn handle_decode_ready(&mut self) {
         let results = self.cache.poll_results();
-        let active_key = CacheKey {
-            source_id: self.source_id,
-            index: self.active_index,
+        let Some(active_key) = self.active_cache_key() else {
+            return;
         };
 
         for res in results {
@@ -1166,13 +1173,9 @@ impl QuicklimeApp {
                     rgba,
                 ));
                 let next_id = SourceId(self.source_id.0 + 1);
-                self.cache.insert(
-                    CacheKey {
-                        source_id: next_id,
-                        index: 0,
-                    },
-                    decoded,
-                );
+                if let Some(key) = cache_key_for(source.as_ref(), next_id, 0) {
+                    self.cache.insert(key, decoded);
+                }
                 self.open_generation += 1;
                 self.ui_state.opening_label = None;
                 self.apply_opened_source(

@@ -1,23 +1,38 @@
+use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 use super::natural_sort::natural_cmp;
-use super::{EntryMeta, EntrySummary, ImageSource, SourceError, is_supported_image_extension};
+use super::{
+    EntryId, EntryMeta, EntryRevision, EntrySummary, ImageSource, SourceCapabilities, SourceError,
+    is_supported_image_extension, normalized_path_id,
+};
 
 #[derive(Debug, Clone)]
 struct FolderEntry {
+    id: EntryId,
     path: PathBuf,
     name: String,
     extension: Option<String>,
+    byte_size: Option<u64>,
+    modified: Option<SystemTime>,
 }
 
 /// Filesystem directory-backed `ImageSource` sorted in natural filename order.
 pub struct FolderSource {
+    dir: PathBuf,
     label: String,
     entries: Vec<FolderEntry>,
+    id_to_index: HashMap<EntryId, usize>,
 }
 
 impl FolderSource {
+    /// Returns the watched directory path backing this folder source.
+    #[allow(dead_code)]
+    pub fn dir_path(&self) -> &Path {
+        &self.dir
+    }
     /// Opens `path` (a file or directory) and returns the folder source plus the initial entry index.
     pub fn open(path: &Path) -> Result<(Self, usize), String> {
         let abs_path = if path.is_absolute() {
@@ -70,10 +85,15 @@ impl FolderSource {
                 continue;
             }
 
+            let file_meta = dir_entry.metadata().ok();
+            let entry_path = dir_entry.path();
             entries.push(FolderEntry {
-                path: dir_entry.path(),
+                id: normalized_path_id(&entry_path),
+                path: entry_path,
                 name: file_name.to_string_lossy().into_owned(),
                 extension: ext_str.map(str::to_ascii_lowercase),
+                byte_size: file_meta.as_ref().map(|m| m.len()),
+                modified: file_meta.and_then(|m| m.modified().ok()),
             });
         }
 
@@ -90,10 +110,14 @@ impl FolderSource {
                 .extension()
                 .and_then(|e| e.to_str())
                 .map(str::to_ascii_lowercase);
+            let target_meta = std::fs::metadata(target).ok();
             entries.push(FolderEntry {
+                id: normalized_path_id(target),
                 path: target.clone(),
                 name,
                 extension: ext,
+                byte_size: target_meta.as_ref().map(|m| m.len()),
+                modified: target_meta.and_then(|m| m.modified().ok()),
             });
         }
 
@@ -107,10 +131,18 @@ impl FolderSource {
             None => 0,
         };
 
+        let id_to_index: HashMap<EntryId, usize> = entries
+            .iter()
+            .enumerate()
+            .map(|(idx, entry)| (entry.id.clone(), idx))
+            .collect();
+
         Ok((
             Self {
                 label: dir.display().to_string(),
+                dir,
                 entries,
+                id_to_index,
             },
             active_index,
         ))
@@ -128,11 +160,10 @@ impl ImageSource for FolderSource {
 
     fn entry_meta(&self, index: usize) -> Option<EntryMeta> {
         let entry = self.entries.get(index)?;
-        let byte_size = std::fs::metadata(&entry.path).ok().map(|m| m.len());
         Some(EntryMeta {
             display_name: entry.name.clone(),
             full_label: entry.path.display().to_string(),
-            byte_size,
+            byte_size: entry.byte_size,
             extension: entry.extension.clone(),
         })
     }
@@ -151,12 +182,39 @@ impl ImageSource for FolderSource {
         self.entries.get(index).map(|e| e.path.clone())
     }
 
+    fn entry_id(&self, index: usize) -> Option<EntryId> {
+        self.entries.get(index).map(|e| e.id.clone())
+    }
+
+    fn entry_revision(&self, index: usize) -> EntryRevision {
+        self.entries
+            .get(index)
+            .map(|e| EntryRevision {
+                byte_size: e.byte_size.unwrap_or(0),
+                modified: e.modified,
+            })
+            .unwrap_or_default()
+    }
+
+    fn index_of(&self, id: &EntryId) -> Option<usize> {
+        self.id_to_index.get(id).copied()
+    }
+
+    fn capabilities(&self) -> SourceCapabilities {
+        SourceCapabilities {
+            can_delete_entry: true,
+            can_rename_entry: true,
+            can_watch_changes: true,
+            can_resort: true,
+        }
+    }
+
     fn entry_summaries(&self) -> Vec<EntrySummary> {
         self.entries
             .iter()
             .map(|e| EntrySummary {
                 display_path: e.name.clone(),
-                byte_size: None,
+                byte_size: e.byte_size,
             })
             .collect()
     }
@@ -205,5 +263,51 @@ mod tests {
             res.is_err(),
             "missing explicit file should return Err instead of falling back to existing.png"
         );
+    }
+
+    #[test]
+    fn folder_source_stable_entry_id_and_revision_track_file_edits() {
+        use crate::source::ImageSource;
+
+        let unique = format!(
+            "quicklime_folder_identity_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        let dir = std::env::temp_dir().join(unique);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let b_path = dir.join("02_b.png");
+        let c_path = dir.join("03_c.png");
+        std::fs::write(&b_path, b"b-v1").expect("write b");
+        std::fs::write(&c_path, b"c-v1").expect("write c");
+
+        let (src1, _) = FolderSource::open(&b_path).expect("open v1");
+        let b_id = src1.entry_id(0).expect("b id");
+        let b_rev = src1.entry_revision(0);
+        let c_id = src1.entry_id(1).expect("c id");
+        let c_rev1 = src1.entry_revision(1);
+
+        // Insert a new earlier file and modify c with a different size.
+        std::fs::write(dir.join("01_a.png"), b"a-v1").expect("write a");
+        std::fs::write(&c_path, b"c-version-2-longer").expect("overwrite c");
+
+        let (src2, _) = FolderSource::open(&b_path).expect("open v2");
+        assert_eq!(src2.index_of(&b_id), Some(1), "b shifted from 0 to 1");
+        assert_eq!(
+            src2.entry_revision(1),
+            b_rev,
+            "untouched file revision must remain identical"
+        );
+        assert_eq!(src2.index_of(&c_id), Some(2), "c shifted from 1 to 2");
+        assert_ne!(
+            src2.entry_revision(2),
+            c_rev1,
+            "modified file must produce a new revision"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

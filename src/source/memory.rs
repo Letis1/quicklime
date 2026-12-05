@@ -1,11 +1,14 @@
 use std::io::Cursor;
 use std::path::PathBuf;
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use image::codecs::png::PngEncoder;
 use image::{ColorType, ImageEncoder};
 
-use super::{EntryMeta, EntrySummary, ImageSource, SourceError};
+use super::{EntryId, EntryMeta, EntryRevision, EntrySummary, ImageSource, SourceError};
+
+static NEXT_MEMORY_SOURCE_ID: AtomicU64 = AtomicU64::new(1);
 
 enum MemoryPayload {
     Encoded(Vec<u8>),
@@ -18,6 +21,7 @@ enum MemoryPayload {
 
 /// Single-image in-memory `ImageSource` used for clipboard pastes and synthetic buffers.
 pub struct MemorySource {
+    memory_id: u64,
     label: String,
     name: String,
     extension: Option<String>,
@@ -35,6 +39,7 @@ impl MemorySource {
     ) -> Self {
         let byte_hint = bytes.len() as u64;
         Self {
+            memory_id: NEXT_MEMORY_SOURCE_ID.fetch_add(1, Ordering::Relaxed),
             label: label.into(),
             name: name.into(),
             extension,
@@ -53,6 +58,7 @@ impl MemorySource {
     ) -> Self {
         let byte_hint = rgba.len() as u64;
         Self {
+            memory_id: NEXT_MEMORY_SOURCE_ID.fetch_add(1, Ordering::Relaxed),
             label: label.into(),
             name: name.into(),
             extension: Some("png".to_string()),
@@ -135,6 +141,21 @@ impl ImageSource for MemorySource {
 
     fn entry_path(&self, _index: usize) -> Option<PathBuf> {
         None
+    }
+
+    fn entry_id(&self, index: usize) -> Option<EntryId> {
+        (index == 0).then_some(EntryId::Memory(self.memory_id))
+    }
+
+    fn entry_revision(&self, index: usize) -> EntryRevision {
+        if index == 0 {
+            EntryRevision {
+                byte_size: self.byte_hint,
+                modified: None,
+            }
+        } else {
+            EntryRevision::default()
+        }
     }
 
     fn entry_summaries(&self) -> Vec<EntrySummary> {

@@ -33,9 +33,9 @@
 
 ## 3. Module Architecture
 
-- **`source`**: Virtual `ImageSource` trait unifying `FolderSource`, `ZipSource`, `SevenZSource`, `RarSource`, and in-memory `MemorySource`, with natural sorting, entry metadata, and session password handling.
+- **`source`**: Virtual `ImageSource` trait unifying `FolderSource`, `ZipSource`, `SevenZSource`, `RarSource`, and in-memory `MemorySource`, providing position-independent `EntryId`, content `EntryRevision`, `SourceCapabilities`, natural sorting, entry metadata, and session password handling.
 - **`codec`**: Format detection, static and animated decoding (with accurate per-frame disposal/timing), encoding for Save As, EXIF/XMP parsing, ICC profile extraction, and Windows WIC fallback.
-- **`cache`**: Bounded-memory LRU cache of decoded frames and GPU textures, plus a background prefetch pool with generation-token cancellation.
+- **`cache`**: Bounded-memory LRU cache keyed by `(SourceId, EntryId, EntryRevision)` plus a foreground-prioritized background prefetch pool with generation-token cancellation.
 - **`render`**: `wgpu` image viewport pipeline, filter uniforms, resampling shaders, magnifier lens pass, and texture tiling.
 - **`ops`**: Non-destructive filter/adjustment parameters, general editing (crop, resize, rotate/flip), lossless JPEG MCU transforms, and dual Undo/Redo stacks (File Undo vs. Edit Undo).
 - **`ui`**: `egui` toolbar, status/animation bar, collapsible right drawer, modal dialogs (password prompt, Save As, rename, preferences).

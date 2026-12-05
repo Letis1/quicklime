@@ -5,9 +5,47 @@ pub mod natural_sort;
 
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 
 pub use folder::FolderSource;
 pub use memory::MemorySource;
+
+/// Stable identifier for an image entry independent of its current list/sort position.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub enum EntryId {
+    /// Filesystem entry keyed by normalized path (lowercased on Windows).
+    FilePath(PathBuf),
+    /// Archive member keyed by stable backend member ordinal/index.
+    ArchiveMember(usize),
+    /// In-memory source image (such as clipboard paste) keyed by monotonic instance ID.
+    Memory(u64),
+}
+
+/// Content fingerprint used to invalidate cached decodes when a backing file changes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct EntryRevision {
+    pub byte_size: u64,
+    pub modified: Option<SystemTime>,
+}
+
+/// Operations supported by an `ImageSource`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[allow(dead_code)]
+pub struct SourceCapabilities {
+    pub can_delete_entry: bool,
+    pub can_rename_entry: bool,
+    pub can_watch_changes: bool,
+    pub can_resort: bool,
+}
+
+/// Normalizes `path` into a case-consistent `EntryId::FilePath` (lowercased on Windows).
+pub fn normalized_path_id(path: &Path) -> EntryId {
+    if cfg!(windows) {
+        EntryId::FilePath(PathBuf::from(path.to_string_lossy().to_ascii_lowercase()))
+    } else {
+        EntryId::FilePath(path.to_path_buf())
+    }
+}
 
 /// Lightweight metadata describing an entry inside an `ImageSource`.
 #[derive(Debug, Clone)]
@@ -66,6 +104,26 @@ pub trait ImageSource: Send + Sync {
 
     /// Returns the filesystem path for disk-backed entries, or `None` for virtual entries.
     fn entry_path(&self, index: usize) -> Option<PathBuf>;
+
+    /// Returns a position-independent identifier for the entry at `index`.
+    fn entry_id(&self, index: usize) -> Option<EntryId>;
+
+    /// Returns the content revision (size + modification timestamp) for the entry at `index`.
+    fn entry_revision(&self, _index: usize) -> EntryRevision {
+        EntryRevision::default()
+    }
+
+    /// Resolves `id` back to its current sorted list index inside this source.
+    #[allow(dead_code)]
+    fn index_of(&self, id: &EntryId) -> Option<usize> {
+        (0..self.len()).find(|&i| self.entry_id(i).as_ref() == Some(id))
+    }
+
+    /// Reports which file management, watching, and sorting capabilities this source supports.
+    #[allow(dead_code)]
+    fn capabilities(&self) -> SourceCapabilities {
+        SourceCapabilities::default()
+    }
 
     /// Returns the archive container format label (e.g. `"ZIP"`, `"7Z"`, `"RAR"`), or `None` for folders.
     fn archive_format(&self) -> Option<&'static str> {
