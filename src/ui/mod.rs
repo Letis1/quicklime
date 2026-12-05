@@ -13,10 +13,11 @@ use egui::{
 use self::icons::{Icon, draw_icon, icon_button, pill_toggle_button};
 use crate::codec::ImageMetadata;
 use crate::ops::{
-    CropAspectPreset, CropHandle, CropRect, MAX_EDIT_DIMENSION, ResizeFilter, apply_crop_drag,
-    filename_stem_char_len, fit_crop_to_aspect, validate_rename_filename,
+    CensorMode, CropAspectPreset, CropHandle, CropRect, MAX_EDIT_DIMENSION, ResizeFilter,
+    apply_crop_drag, filename_stem_char_len, fit_crop_to_aspect, validate_rename_filename,
 };
 use crate::platform::{FileSystemMeta, WallpaperStyle, WindowsIntegrationStatus};
+use crate::render::viewport::ImageScreenMapping;
 use crate::render::{CROP_VIEWPORT_PADDING_LOGICAL, ZoomMode, compute_image_screen_mapping};
 use crate::settings::{
     FILES_SIDEBAR_DEFAULT_WIDTH, FILES_SIDEBAR_MAX_WIDTH, FILES_SIDEBAR_MIN_WIDTH,
@@ -94,6 +95,9 @@ pub enum UiAction {
     CropToClipboard,
     CropToFile,
     CancelCrop,
+    ToggleCensorMode,
+    ApplyCensor,
+    CancelCensor,
     RotateCw,
     RotateCcw,
     Rotate180,
@@ -207,6 +211,27 @@ impl CropUiState {
     }
 }
 
+/// Interactive non-occluding Blur / Pixelate Censor Mode state.
+#[derive(Debug, Clone)]
+pub struct CensorUiState {
+    pub rect: Option<CropRect>,
+    pub mode: CensorMode,
+    pub strength: u32,
+    pub drag: Option<CropDragState>,
+}
+
+impl CensorUiState {
+    /// Initializes Censor Mode in draw-first state remembering `mode` and `strength`.
+    pub fn new(mode: CensorMode, strength: u32) -> Self {
+        Self {
+            rect: None,
+            mode,
+            strength: strength.clamp(4, 64),
+            drag: None,
+        }
+    }
+}
+
 /// Modal prompt state for resizing the active image.
 #[derive(Debug, Clone)]
 pub struct ResizeModalState {
@@ -304,6 +329,7 @@ pub struct UiState {
     pub can_edit_redo: bool,
     pub can_save_in_place: bool,
     pub crop: Option<CropUiState>,
+    pub censor: Option<CensorUiState>,
     pub opening_label: Option<String>,
     pub loading: bool,
     pub error_title: Option<String>,
@@ -374,6 +400,7 @@ impl Default for UiState {
             can_edit_redo: false,
             can_save_in_place: false,
             crop: None,
+            censor: None,
             opening_label: None,
             loading: false,
             error_title: None,
@@ -855,6 +882,8 @@ pub fn build_ui(ui: &mut egui::Ui, state: &mut UiState) -> UiFrameOutput {
         build_bottom_bar(ui, state, &mut actions, has_modal);
         if state.crop.is_some() {
             build_crop_bar(ui, state, &mut actions, has_modal);
+        } else if state.censor.is_some() {
+            build_censor_bar(ui, state, &mut actions, has_modal);
         }
 
         if state.files_sidebar_open {
@@ -913,6 +942,8 @@ pub fn build_ui(ui: &mut egui::Ui, state: &mut UiState) -> UiFrameOutput {
         }
     } else if state.crop.is_some() {
         build_crop_bar(ui, state, &mut actions, has_modal);
+    } else if state.censor.is_some() {
+        build_censor_bar(ui, state, &mut actions, has_modal);
     }
 
     let mut canvas_double_clicked = false;
@@ -927,13 +958,14 @@ pub fn build_ui(ui: &mut egui::Ui, state: &mut UiState) -> UiFrameOutput {
                 Sense::click_and_drag(),
             );
             let menu_open = state.context_menu_pos.is_some() || egui::Popup::is_any_open(ui.ctx());
+            let box_tool_active = state.crop.is_some() || state.censor.is_some();
             if !has_modal {
                 if response.secondary_clicked() {
                     state.context_menu_pos = ui
                         .ctx()
                         .pointer_latest_pos()
                         .or_else(|| response.interact_pointer_pos());
-                } else if !menu_open && state.crop.is_none() {
+                } else if !menu_open && !box_tool_active {
                     if response.double_clicked() {
                         canvas_double_clicked = true;
                     }
@@ -949,7 +981,7 @@ pub fn build_ui(ui: &mut egui::Ui, state: &mut UiState) -> UiFrameOutput {
                 }
             }
 
-            if state.crop.is_some() && !has_modal && !menu_open {
+            if box_tool_active && !has_modal && !menu_open {
                 let middle_drag = response.dragged_by(egui::PointerButton::Middle);
                 let space_drag = ui.input(|i| i.key_down(egui::Key::Space))
                     && response.dragged_by(egui::PointerButton::Primary);
@@ -1014,6 +1046,8 @@ pub fn build_ui(ui: &mut egui::Ui, state: &mut UiState) -> UiFrameOutput {
 
             if state.crop.is_some() {
                 build_crop_overlay(ui, rect, &response, has_modal, state, &mut actions);
+            } else if state.censor.is_some() {
+                build_censor_overlay(ui, rect, &response, has_modal, state, &mut actions);
             }
 
             build_toast(ui, rect, state, &mut actions);
@@ -1198,6 +1232,20 @@ fn build_top_bar(
                         .clicked()
                         {
                             actions.push(UiAction::ToggleCropMode);
+                        }
+
+                        if pill_toggle_button(
+                            ui,
+                            Icon::Censor,
+                            wide_labels.then_some("Censor"),
+                            btn_h,
+                            state.censor.is_some(),
+                            has_image_top,
+                            "Blur or pixelate region (C)",
+                        )
+                        .clicked()
+                        {
+                            actions.push(UiAction::ToggleCensorMode);
                         }
                     })
                     .response
@@ -1971,6 +2019,23 @@ fn build_edit_menu_section(
     .clicked()
     {
         actions.push(UiAction::ToggleCropMode);
+        *close_flag = true;
+    }
+    if menu_action_row(
+        ui,
+        MENU_WIDTH,
+        if state.censor.is_some() {
+            "Exit Censor Mode"
+        } else {
+            "Censor (Blur / Pixelate)..."
+        },
+        "C",
+        has_image,
+        state.censor.is_some(),
+    )
+    .clicked()
+    {
+        actions.push(UiAction::ToggleCensorMode);
         *close_flag = true;
     }
 
@@ -4617,6 +4682,129 @@ fn build_crop_bar(
         });
 }
 
+fn build_censor_bar(
+    ui: &mut egui::Ui,
+    state: &mut UiState,
+    actions: &mut Vec<UiAction>,
+    has_modal: bool,
+) {
+    let Some((img_w, img_h)) = state.image_dimensions else {
+        return;
+    };
+    let can_undo = state.can_edit_undo;
+    let Some(censor) = &mut state.censor else {
+        return;
+    };
+    if let Some(r) = censor.rect {
+        censor.rect = Some(r.clamped(img_w, img_h));
+    }
+
+    let bar_frame = Frame::NONE
+        .fill(CHROME_BG)
+        .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+        .inner_margin(Margin::symmetric(10, 6));
+
+    egui::Panel::bottom("censor_bar")
+        .min_size(38.0)
+        .frame(bar_frame)
+        .show(ui, |ui| {
+            if has_modal {
+                ui.disable();
+            }
+
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+
+                for mode in [CensorMode::Pixelate, CensorMode::Blur] {
+                    if compact_filter_pill(ui, mode.label(), censor.mode == mode)
+                        .on_hover_text(match mode {
+                            CensorMode::Pixelate => "Mosaic pixelation censor filter",
+                            CensorMode::Blur => "Smooth Gaussian blur censor filter",
+                        })
+                        .clicked()
+                    {
+                        censor.mode = mode;
+                    }
+                }
+
+                ui.separator();
+
+                ui.label(egui::RichText::new("Strength").small().color(TEXT_MUTED));
+                ui.add(egui::Slider::new(&mut censor.strength, 4..=64).suffix(" px"));
+
+                ui.separator();
+
+                let has_selection = censor.rect.is_some();
+                if let Some(rect) = censor.rect {
+                    ui.label(
+                        egui::RichText::new(format!("{} × {} px", rect.width, rect.height))
+                            .small()
+                            .color(TEXT_PRIMARY),
+                    );
+                } else {
+                    ui.label(
+                        egui::RichText::new("Drag on image to select region to censor")
+                            .small()
+                            .color(TEXT_SECONDARY),
+                    );
+                }
+
+                if ui
+                    .add_enabled(has_selection, egui::Button::new("Clear"))
+                    .on_hover_text("Clear selection box (Backspace / Delete)")
+                    .clicked()
+                {
+                    censor.rect = None;
+                    censor.drag = None;
+                }
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+
+                    let apply_btn = egui::Button::new(egui::RichText::new("Apply").strong().color(
+                        if has_selection {
+                            Color32::WHITE
+                        } else {
+                            TEXT_MUTED
+                        },
+                    ))
+                    .fill(if has_selection {
+                        ACTIVE_PILL_BG
+                    } else {
+                        WELL_BG
+                    })
+                    .stroke(Stroke::new(
+                        1.0,
+                        if has_selection { ACCENT } else { BORDER_SUBTLE },
+                    ));
+                    if ui
+                        .add_enabled(has_selection, apply_btn)
+                        .on_hover_text("Apply censor filter to selected box (Enter)")
+                        .clicked()
+                    {
+                        actions.push(UiAction::ApplyCensor);
+                    }
+
+                    if ui
+                        .button("Done")
+                        .on_hover_text("Exit Censor Mode (Esc)")
+                        .clicked()
+                    {
+                        actions.push(UiAction::CancelCensor);
+                    }
+
+                    if ui
+                        .add_enabled(can_undo, egui::Button::new("Undo"))
+                        .on_hover_text("Undo last censor edit (Ctrl+Z)")
+                        .clicked()
+                    {
+                        actions.push(UiAction::EditUndo);
+                    }
+                });
+            });
+        });
+}
+
 fn compact_filter_pill(ui: &mut egui::Ui, label: &str, selected: bool) -> egui::Response {
     let btn = egui::Button::new(egui::RichText::new(label).small().color(if selected {
         Color32::WHITE
@@ -4632,24 +4820,13 @@ fn compact_filter_pill(ui: &mut egui::Ui, label: &str, selected: bool) -> egui::
     ui.add(btn)
 }
 
-fn build_crop_overlay(
+fn viewport_image_mapping(
     ui: &egui::Ui,
     viewport_rect: Rect,
-    surface_response: &egui::Response,
-    has_modal: bool,
-    state: &mut UiState,
-    actions: &mut Vec<UiAction>,
-) {
-    let Some((img_w, img_h)) = state.image_dimensions else {
-        return;
-    };
-    let Some(crop) = &mut state.crop else {
-        return;
-    };
-    if let Some(r) = crop.rect {
-        crop.rect = Some(r.clamped(img_w, img_h));
-    }
-
+    state: &UiState,
+    img_w: u32,
+    img_h: u32,
+) -> Option<ImageScreenMapping> {
     let ppp = ui.ctx().pixels_per_point();
     let (surf_w, surf_h) =
         if state.viewport_surface_size[0] > 0 && state.viewport_surface_size[1] > 0 {
@@ -4667,7 +4844,7 @@ fn build_crop_overlay(
     let physical_vp =
         crate::render::frame::logical_rect_to_physical(viewport_rect, ppp, surf_w, surf_h);
     let padding_phys = (CROP_VIEWPORT_PADDING_LOGICAL * ppp).round();
-    let Some(mapping) = compute_image_screen_mapping(
+    compute_image_screen_mapping(
         physical_vp,
         ppp,
         [img_w, img_h],
@@ -4675,127 +4852,282 @@ fn build_crop_overlay(
         state.viewport_pan_offset,
         state.smooth_scaling,
         padding_phys,
-    ) else {
-        return;
-    };
+    )
+}
 
-    let to_screen_rect = |r: CropRect| {
-        let p0 = mapping.image_to_screen(r.x as f32, r.y as f32);
-        let p1 = mapping.image_to_screen((r.x + r.width) as f32, (r.y + r.height) as f32);
-        Rect::from_min_max(Pos2::new(p0[0], p0[1]), Pos2::new(p1[0], p1[1]))
-    };
-    let mut crop_screen = crop.rect.map(to_screen_rect);
+fn rect_to_screen(mapping: &ImageScreenMapping, r: CropRect) -> Rect {
+    let p0 = mapping.image_to_screen(r.x as f32, r.y as f32);
+    let p1 = mapping.image_to_screen((r.x + r.width) as f32, (r.y + r.height) as f32);
+    Rect::from_min_max(Pos2::new(p0[0], p0[1]), Pos2::new(p1[0], p1[1]))
+}
 
-    // Hit-test immediately on primary press origin so fast drags never miss handles or start shifted.
-    let menu_open = state.context_menu_pos.is_some() || egui::Popup::is_any_open(ui.ctx());
+#[allow(clippy::too_many_arguments)]
+fn interact_box_selection(
+    ui: &egui::Ui,
+    viewport_rect: Rect,
+    surface_response: &egui::Response,
+    mapping: &ImageScreenMapping,
+    img_w: u32,
+    img_h: u32,
+    menu_open: bool,
+    has_modal: bool,
+    rect_slot: &mut Option<CropRect>,
+    drag_slot: &mut Option<CropDragState>,
+    ratio_for_drag: impl Fn(bool) -> Option<(f64, f64)>,
+) -> (Option<Rect>, bool) {
+    let mut screen_rect = rect_slot.map(|r| rect_to_screen(mapping, r));
+    let mut double_clicked_inside = false;
+
+    if has_modal || menu_open {
+        *drag_slot = None;
+        return (screen_rect, false);
+    }
+
     let space_down = ui.input(|i| i.key_down(egui::Key::Space));
     let shift_down = ui.input(|i| i.modifiers.shift);
     let primary_pressed = ui.input(|i| i.pointer.button_pressed(egui::PointerButton::Primary));
     let primary_down = ui.input(|i| i.pointer.button_down(egui::PointerButton::Primary));
     let press_origin = ui.input(|i| i.pointer.press_origin());
+    let pointer_pos = ui
+        .ctx()
+        .pointer_latest_pos()
+        .or_else(|| surface_response.interact_pointer_pos());
 
-    if !has_modal && !menu_open {
-        let pointer_pos = ui
-            .ctx()
-            .pointer_latest_pos()
-            .or_else(|| surface_response.interact_pointer_pos());
-
-        if space_down {
-            if surface_response.hovered() {
-                ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
-            }
-            if !primary_down {
-                crop.drag = None;
-            }
-        } else {
-            if primary_pressed
-                && surface_response.is_pointer_button_down_on()
-                && let Some(raw_pos) = press_origin.or(pointer_pos)
-                && viewport_rect.contains(raw_pos)
-            {
-                let start_px = mapping.screen_to_image(raw_pos.x, raw_pos.y);
-                let handle = crop_screen
-                    .and_then(|cs| detect_crop_handle(raw_pos, cs))
-                    .unwrap_or(CropHandle::NewSelection {
-                        anchor: [
-                            start_px[0].clamp(0.0, img_w as f32),
-                            start_px[1].clamp(0.0, img_h as f32),
-                        ],
-                    });
-                crop.drag = Some(CropDragState {
-                    handle,
-                    press_screen: raw_pos,
-                    start_px,
-                    start_rect: crop.rect,
-                    moved: false,
-                });
-            }
-
-            if primary_down
-                && let Some(mut drag) = crop.drag
-                && let Some(cur_pos) = pointer_pos
-            {
-                let is_new = matches!(drag.handle, CropHandle::NewSelection { .. });
-                if !drag.moved && (!is_new || (cur_pos - drag.press_screen).length() >= 2.0) {
-                    drag.moved = true;
-                }
-                if drag.moved {
-                    let cur_px = mapping.screen_to_image(cur_pos.x, cur_pos.y);
-                    let effective_ratio = if shift_down {
-                        match crop.preset {
-                            CropAspectPreset::Free => Some((1.0, 1.0)),
-                            _ => None,
-                        }
-                    } else {
-                        crop.preset.ratio(img_w, img_h, crop.swapped)
-                    };
-                    let base = drag
-                        .start_rect
-                        .unwrap_or_else(|| CropRect::full(img_w, img_h));
-                    let next_rect = apply_crop_drag(
-                        base,
-                        drag.handle,
-                        drag.start_px,
-                        cur_px,
-                        img_w,
-                        img_h,
-                        effective_ratio,
-                    );
-                    crop.rect = Some(next_rect);
-                    crop_screen = Some(to_screen_rect(next_rect));
-                }
-                crop.drag = Some(drag);
-            }
-
-            if !primary_down
-                && let Some(drag) = crop.drag.take()
-                && matches!(drag.handle, CropHandle::NewSelection { .. })
-                && !drag.moved
-            {
-                crop.rect = None;
-                crop_screen = None;
-            }
-
-            if surface_response.double_clicked_by(egui::PointerButton::Primary)
-                && let Some(pos) = pointer_pos
-                && crop_screen.is_some_and(|cs| cs.contains(pos))
-            {
-                actions.push(UiAction::ApplyCrop);
-            }
-
-            if let Some(active_drag) = crop.drag {
-                ui.ctx()
-                    .set_cursor_icon(cursor_for_crop_handle(Some(active_drag.handle)));
-            } else if surface_response.hovered()
-                && let Some(pos) = pointer_pos
-            {
-                let hover_handle = crop_screen.and_then(|cs| detect_crop_handle(pos, cs));
-                ui.ctx()
-                    .set_cursor_icon(cursor_for_crop_handle(hover_handle));
-            }
+    if space_down {
+        if surface_response.hovered() {
+            ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
         }
+        if !primary_down {
+            *drag_slot = None;
+        }
+        return (screen_rect, false);
+    }
+
+    if primary_pressed
+        && surface_response.is_pointer_button_down_on()
+        && let Some(raw_pos) = press_origin.or(pointer_pos)
+        && viewport_rect.contains(raw_pos)
+    {
+        let start_px = mapping.screen_to_image(raw_pos.x, raw_pos.y);
+        let handle = screen_rect
+            .and_then(|cs| detect_crop_handle(raw_pos, cs))
+            .unwrap_or(CropHandle::NewSelection {
+                anchor: [
+                    start_px[0].clamp(0.0, img_w as f32),
+                    start_px[1].clamp(0.0, img_h as f32),
+                ],
+            });
+        *drag_slot = Some(CropDragState {
+            handle,
+            press_screen: raw_pos,
+            start_px,
+            start_rect: *rect_slot,
+            moved: false,
+        });
+    }
+
+    if primary_down
+        && let Some(mut drag) = *drag_slot
+        && let Some(cur_pos) = pointer_pos
+    {
+        let is_new = matches!(drag.handle, CropHandle::NewSelection { .. });
+        if !drag.moved && (!is_new || (cur_pos - drag.press_screen).length() >= 2.0) {
+            drag.moved = true;
+        }
+        if drag.moved {
+            let cur_px = mapping.screen_to_image(cur_pos.x, cur_pos.y);
+            let effective_ratio = ratio_for_drag(shift_down);
+            let base = drag
+                .start_rect
+                .unwrap_or_else(|| CropRect::full(img_w, img_h));
+            let next_rect = apply_crop_drag(
+                base,
+                drag.handle,
+                drag.start_px,
+                cur_px,
+                img_w,
+                img_h,
+                effective_ratio,
+            );
+            *rect_slot = Some(next_rect);
+            screen_rect = Some(rect_to_screen(mapping, next_rect));
+        }
+        *drag_slot = Some(drag);
+    }
+
+    if !primary_down
+        && let Some(drag) = drag_slot.take()
+        && matches!(drag.handle, CropHandle::NewSelection { .. })
+        && !drag.moved
+    {
+        *rect_slot = None;
+        screen_rect = None;
+    }
+
+    if surface_response.double_clicked_by(egui::PointerButton::Primary)
+        && let Some(pos) = pointer_pos
+        && screen_rect.is_some_and(|cs| cs.contains(pos))
+    {
+        double_clicked_inside = true;
+    }
+
+    if let Some(active_drag) = *drag_slot {
+        ui.ctx()
+            .set_cursor_icon(cursor_for_crop_handle(Some(active_drag.handle)));
+    } else if surface_response.hovered()
+        && let Some(pos) = pointer_pos
+    {
+        let hover_handle = screen_rect.and_then(|cs| detect_crop_handle(pos, cs));
+        ui.ctx()
+            .set_cursor_icon(cursor_for_crop_handle(hover_handle));
+    }
+
+    (screen_rect, double_clicked_inside)
+}
+
+fn draw_selection_outline_handles_and_badge(
+    painter: &egui::Painter,
+    viewport_rect: Rect,
+    box_screen: Rect,
+    show_thirds: bool,
+    badge_text: String,
+) {
+    // Crisp dual-contrast border visible on both bright and dark images.
+    painter.rect_stroke(
+        box_screen,
+        0.0,
+        Stroke::new(2.0, Color32::from_rgba_unmultiplied(0, 0, 0, 175)),
+        egui::StrokeKind::Outside,
+    );
+    painter.rect_stroke(
+        box_screen,
+        0.0,
+        Stroke::new(1.25, Color32::from_rgb(246, 248, 252)),
+        egui::StrokeKind::Middle,
+    );
+
+    if show_thirds && box_screen.width() >= 28.0 && box_screen.height() >= 28.0 {
+        let grid_stroke = Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 78));
+        for step in [1.0 / 3.0, 2.0 / 3.0] {
+            let x = box_screen.min.x + box_screen.width() * step;
+            let y = box_screen.min.y + box_screen.height() * step;
+            painter.line_segment(
+                [
+                    Pos2::new(x, box_screen.min.y),
+                    Pos2::new(x, box_screen.max.y),
+                ],
+                grid_stroke,
+            );
+            painter.line_segment(
+                [
+                    Pos2::new(box_screen.min.x, y),
+                    Pos2::new(box_screen.max.x, y),
+                ],
+                grid_stroke,
+            );
+        }
+    }
+
+    let cx = box_screen.center().x;
+    let cy = box_screen.center().y;
+    let handle_points = [
+        Pos2::new(box_screen.min.x, box_screen.min.y),
+        Pos2::new(cx, box_screen.min.y),
+        Pos2::new(box_screen.max.x, box_screen.min.y),
+        Pos2::new(box_screen.max.x, cy),
+        Pos2::new(box_screen.max.x, box_screen.max.y),
+        Pos2::new(cx, box_screen.max.y),
+        Pos2::new(box_screen.min.x, box_screen.max.y),
+        Pos2::new(box_screen.min.x, cy),
+    ];
+    let handle_size = Vec2::splat(7.0);
+    let handle_outline = Stroke::new(1.25, Color32::from_rgb(20, 22, 27));
+    for center in handle_points {
+        let h_rect = Rect::from_center_size(center, handle_size);
+        painter.rect(
+            h_rect,
+            0.0,
+            Color32::WHITE,
+            handle_outline,
+            egui::StrokeKind::Outside,
+        );
+    }
+
+    let font = FontId::new(11.5, FontFamily::Proportional);
+    let galley = painter.layout_no_wrap(badge_text, font, Color32::WHITE);
+    let pill_size = galley.size() + Vec2::new(12.0, 6.0);
+    let raw_pos = if box_screen.min.y - pill_size.y - 6.0 >= viewport_rect.min.y + 4.0 {
+        Pos2::new(box_screen.min.x, box_screen.min.y - pill_size.y - 6.0)
     } else {
-        crop.drag = None;
+        Pos2::new(box_screen.min.x + 8.0, box_screen.min.y + 8.0)
+    };
+    let clamped_x = raw_pos.x.clamp(
+        viewport_rect.min.x + 6.0,
+        (viewport_rect.max.x - pill_size.x - 6.0).max(viewport_rect.min.x + 6.0),
+    );
+    let clamped_y = raw_pos.y.clamp(
+        viewport_rect.min.y + 6.0,
+        (viewport_rect.max.y - pill_size.y - 6.0).max(viewport_rect.min.y + 6.0),
+    );
+    let badge_rect = Rect::from_min_size(Pos2::new(clamped_x, clamped_y), pill_size);
+    painter.rect(
+        badge_rect,
+        CornerRadius::same(5),
+        Color32::from_rgba_unmultiplied(20, 22, 27, 225),
+        Stroke::new(1.0, BORDER_STRONG),
+        egui::StrokeKind::Inside,
+    );
+    painter.galley(badge_rect.min + Vec2::new(6.0, 3.0), galley, Color32::WHITE);
+}
+
+fn build_crop_overlay(
+    ui: &egui::Ui,
+    viewport_rect: Rect,
+    surface_response: &egui::Response,
+    has_modal: bool,
+    state: &mut UiState,
+    actions: &mut Vec<UiAction>,
+) {
+    let Some((img_w, img_h)) = state.image_dimensions else {
+        return;
+    };
+    let Some(mapping) = viewport_image_mapping(ui, viewport_rect, state, img_w, img_h) else {
+        return;
+    };
+    let menu_open = state.context_menu_pos.is_some() || egui::Popup::is_any_open(ui.ctx());
+    let Some(crop) = &mut state.crop else {
+        return;
+    };
+    if let Some(r) = crop.rect {
+        crop.rect = Some(r.clamped(img_w, img_h));
+    }
+
+    let preset = crop.preset;
+    let swapped = crop.swapped;
+    let (crop_screen, double_clicked) = interact_box_selection(
+        ui,
+        viewport_rect,
+        surface_response,
+        &mapping,
+        img_w,
+        img_h,
+        menu_open,
+        has_modal,
+        &mut crop.rect,
+        &mut crop.drag,
+        |shift_down| {
+            if shift_down {
+                match preset {
+                    CropAspectPreset::Free => Some((1.0, 1.0)),
+                    _ => None,
+                }
+            } else {
+                preset.ratio(img_w, img_h, swapped)
+            }
+        },
+    );
+    if double_clicked {
+        actions.push(UiAction::ApplyCrop);
     }
 
     let (Some(rect_px), Some(crop_screen)) = (crop.rect, crop_screen) else {
@@ -4852,95 +5184,81 @@ fn build_crop_overlay(
         painter.rect_filled(viewport_rect, 0.0, scrim);
     }
 
-    // Crisp dual-contrast border visible on both bright and dark images.
-    painter.rect_stroke(
+    draw_selection_outline_handles_and_badge(
+        &painter,
+        viewport_rect,
         crop_screen,
-        0.0,
-        Stroke::new(2.0, Color32::from_rgba_unmultiplied(0, 0, 0, 175)),
-        egui::StrokeKind::Outside,
+        crop.show_thirds,
+        format!("{} × {}", rect_px.width, rect_px.height),
     );
-    painter.rect_stroke(
-        crop_screen,
-        0.0,
-        Stroke::new(1.25, Color32::from_rgb(246, 248, 252)),
-        egui::StrokeKind::Middle,
-    );
+}
 
-    if crop.show_thirds && crop_screen.width() >= 28.0 && crop_screen.height() >= 28.0 {
-        let grid_stroke = Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 78));
-        for step in [1.0 / 3.0, 2.0 / 3.0] {
-            let x = crop_screen.min.x + crop_screen.width() * step;
-            let y = crop_screen.min.y + crop_screen.height() * step;
-            painter.line_segment(
-                [
-                    Pos2::new(x, crop_screen.min.y),
-                    Pos2::new(x, crop_screen.max.y),
-                ],
-                grid_stroke,
-            );
-            painter.line_segment(
-                [
-                    Pos2::new(crop_screen.min.x, y),
-                    Pos2::new(crop_screen.max.x, y),
-                ],
-                grid_stroke,
-            );
-        }
+fn build_censor_overlay(
+    ui: &egui::Ui,
+    viewport_rect: Rect,
+    surface_response: &egui::Response,
+    has_modal: bool,
+    state: &mut UiState,
+    actions: &mut Vec<UiAction>,
+) {
+    let Some((img_w, img_h)) = state.image_dimensions else {
+        return;
+    };
+    let Some(mapping) = viewport_image_mapping(ui, viewport_rect, state, img_w, img_h) else {
+        return;
+    };
+    let menu_open = state.context_menu_pos.is_some() || egui::Popup::is_any_open(ui.ctx());
+    let Some(censor) = &mut state.censor else {
+        return;
+    };
+    if let Some(r) = censor.rect {
+        censor.rect = Some(r.clamped(img_w, img_h));
     }
 
-    // 8 distinct crisp square handles (4 corners + 4 edge midpoints).
-    let cx = crop_screen.center().x;
-    let cy = crop_screen.center().y;
-    let handle_points = [
-        Pos2::new(crop_screen.min.x, crop_screen.min.y),
-        Pos2::new(cx, crop_screen.min.y),
-        Pos2::new(crop_screen.max.x, crop_screen.min.y),
-        Pos2::new(crop_screen.max.x, cy),
-        Pos2::new(crop_screen.max.x, crop_screen.max.y),
-        Pos2::new(cx, crop_screen.max.y),
-        Pos2::new(crop_screen.min.x, crop_screen.max.y),
-        Pos2::new(crop_screen.min.x, cy),
-    ];
-    let handle_size = Vec2::splat(7.0);
-    let handle_outline = Stroke::new(1.25, Color32::from_rgb(20, 22, 27));
-    for center in handle_points {
-        let h_rect = Rect::from_center_size(center, handle_size);
-        painter.rect(
-            h_rect,
+    let (box_screen, double_clicked) = interact_box_selection(
+        ui,
+        viewport_rect,
+        surface_response,
+        &mapping,
+        img_w,
+        img_h,
+        menu_open,
+        has_modal,
+        &mut censor.rect,
+        &mut censor.drag,
+        |shift_down| shift_down.then_some((1.0, 1.0)),
+    );
+    if double_clicked {
+        actions.push(UiAction::ApplyCensor);
+    }
+
+    let (Some(rect_px), Some(box_screen)) = (censor.rect, box_screen) else {
+        return;
+    };
+
+    let painter = ui.painter_at(viewport_rect);
+    let visible_box = box_screen.intersect(viewport_rect);
+    if visible_box.is_positive() {
+        painter.rect_filled(
+            visible_box,
             0.0,
-            Color32::WHITE,
-            handle_outline,
-            egui::StrokeKind::Outside,
+            Color32::from_rgba_unmultiplied(120, 172, 232, 34),
         );
     }
 
-    // Floating W x H pill badge near top-left of selection.
-    let badge_text = format!("{} × {}", rect_px.width, rect_px.height);
-    let font = FontId::new(11.5, FontFamily::Proportional);
-    let galley = painter.layout_no_wrap(badge_text, font, Color32::WHITE);
-    let pill_size = galley.size() + Vec2::new(12.0, 6.0);
-    let raw_pos = if crop_screen.min.y - pill_size.y - 6.0 >= viewport_rect.min.y + 4.0 {
-        Pos2::new(crop_screen.min.x, crop_screen.min.y - pill_size.y - 6.0)
-    } else {
-        Pos2::new(crop_screen.min.x + 8.0, crop_screen.min.y + 8.0)
-    };
-    let clamped_x = raw_pos.x.clamp(
-        viewport_rect.min.x + 6.0,
-        (viewport_rect.max.x - pill_size.x - 6.0).max(viewport_rect.min.x + 6.0),
+    draw_selection_outline_handles_and_badge(
+        &painter,
+        viewport_rect,
+        box_screen,
+        false,
+        format!(
+            "{} · {} px  ({} × {})",
+            censor.mode.label(),
+            censor.strength,
+            rect_px.width,
+            rect_px.height
+        ),
     );
-    let clamped_y = raw_pos.y.clamp(
-        viewport_rect.min.y + 6.0,
-        (viewport_rect.max.y - pill_size.y - 6.0).max(viewport_rect.min.y + 6.0),
-    );
-    let badge_rect = Rect::from_min_size(Pos2::new(clamped_x, clamped_y), pill_size);
-    painter.rect(
-        badge_rect,
-        CornerRadius::same(5),
-        Color32::from_rgba_unmultiplied(20, 22, 27, 225),
-        Stroke::new(1.0, BORDER_STRONG),
-        egui::StrokeKind::Inside,
-    );
-    painter.galley(badge_rect.min + Vec2::new(6.0, 3.0), galley, Color32::WHITE);
 }
 
 fn detect_crop_handle(pos: Pos2, crop_rect: Rect) -> Option<CropHandle> {

@@ -36,6 +36,7 @@ pub enum Icon {
     Copy,
     Check,
     Crop,
+    Censor,
     RotateLeft,
     RotateRight,
     FlipHorizontal,
@@ -139,6 +140,9 @@ fn icon_svg(icon: Icon) -> &'static str {
         }
         Icon::Crop => {
             r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M6.5 3v12.5A2 2 0 0 0 8.5 17.5H21"/><path d="M3 6.5h12.5A2 2 0 0 1 17.5 8.5V21"/></svg>"##
+        }
+        Icon::Censor => {
+            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="16" height="16" rx="2.5"/><rect x="7" y="7" width="4.5" height="4.5" fill="#ffffff" stroke="none"/><rect x="12.5" y="12.5" width="4.5" height="4.5" fill="#ffffff" stroke="none"/></svg>"##
         }
         Icon::RotateLeft => {
             r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M4.5 9.5A8 8 0 1 1 6.2 16"/><polyline points="4 5 4.5 9.8 9.2 9.2"/></svg>"##

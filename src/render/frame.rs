@@ -1290,6 +1290,88 @@ mod tests {
     }
 
     #[test]
+    fn headless_render_censor_mode() {
+        use crate::ops::{CensorMode, CropRect};
+        use crate::render::{
+            CROP_VIEWPORT_PADDING_LOGICAL, ZoomMode, compute_effective_zoom_padded,
+        };
+        use crate::ui::CensorUiState;
+
+        let width = 1280u32;
+        let height = 800u32;
+        let img_w = 1600u32;
+        let img_h = 1200u32;
+        let mut rgba_img = Vec::with_capacity((img_w * img_h * 4) as usize);
+        for y in 0..img_h {
+            for x in 0..img_w {
+                let checker = ((x / 64) + (y / 64)) % 2 == 0;
+                let r = if checker { 120 } else { 70 };
+                let g = ((x * 200) / img_w) as u8;
+                let b = ((y * 220) / img_h) as u8;
+                rgba_img.extend_from_slice(&[r, g, b, 255]);
+            }
+        }
+
+        let mut censor_state = UiState {
+            source_label: Some(r"C:\Photos\Japan".to_owned()),
+            active_path: Some(PathBuf::from(r"C:\Photos\Japan\IMG_0421.png")),
+            display_name: Some("IMG_0421.png".to_owned()),
+            entry_index: 3,
+            entry_count: 24,
+            image_dimensions: Some((img_w, img_h)),
+            file_size: Some(842_120),
+            format_name: Some("PNG"),
+            zoom_mode: ZoomMode::ShrinkToFit,
+            zoom_percent: 100.0,
+            viewport_surface_size: [width, height],
+            edit_dirty: true,
+            can_edit_undo: true,
+            can_save_in_place: true,
+            censor: Some(CensorUiState {
+                rect: Some(CropRect {
+                    x: 420,
+                    y: 260,
+                    width: 460,
+                    height: 220,
+                }),
+                mode: CensorMode::Pixelate,
+                strength: 16,
+                drag: None,
+            }),
+            ..Default::default()
+        };
+
+        let (_, vp_rect) = render_offscreen_frame(
+            width,
+            height,
+            &mut censor_state,
+            None,
+            ViewportTransform::default(),
+        );
+        let zoom = compute_effective_zoom_padded(
+            ZoomMode::ShrinkToFit,
+            [img_w, img_h],
+            [vp_rect.width, vp_rect.height],
+            CROP_VIEWPORT_PADDING_LOGICAL,
+        );
+        censor_state.zoom_percent = zoom * 100.0;
+        let (rgba_censor, _) = render_offscreen_frame(
+            width,
+            height,
+            &mut censor_state,
+            Some((img_w, img_h, &rgba_img)),
+            ViewportTransform {
+                zoom,
+                pan_offset: [0.0, 0.0],
+                smooth: true,
+                monochrome: false,
+            },
+        );
+        assert!(vp_rect.height > 600);
+        maybe_dump_png("censor_mode", width, height, &rgba_censor);
+    }
+
+    #[test]
     fn headless_render_resize_modal() {
         use crate::ui::ResizeModalState;
 

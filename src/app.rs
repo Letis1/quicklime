@@ -22,10 +22,10 @@ use crate::codec::{
     SaveFormat, encode_rgba_to_format, transform_animation, write_file_atomic,
 };
 use crate::ops::{
-    AnimEditSession, CropTransform, DeletedFileRecord, EditSession, FileUndoStack, Orientation,
-    ResizeFilter, bake_monochrome_rgba, crop_rgba, dirs_match, flip_horizontal, flip_vertical,
-    next_index_after_delete, nudge_crop_rect, resize_rgba, rotate_90_ccw, rotate_90_cw, rotate_180,
-    validate_rename_filename,
+    AnimEditSession, CensorMode, CropTransform, DeletedFileRecord, EditSession, FileUndoStack,
+    Orientation, ResizeFilter, bake_monochrome_rgba, blur_rgba_region, crop_rgba, dirs_match,
+    flip_horizontal, flip_vertical, next_index_after_delete, nudge_crop_rect, pixelate_rgba_region,
+    resize_rgba, rotate_90_ccw, rotate_90_cw, rotate_180, validate_rename_filename,
 };
 use crate::platform::{
     self, ClipboardContent, DragOutOutcome, FolderWatcher, RecycleOutcome, RestoreError,
@@ -44,8 +44,9 @@ use crate::source::{
     normalized_path_id,
 };
 use crate::ui::{
-    self, CropUiState, DeleteConfirmState, PasswordPromptState, PermanentDeleteReason, RenameState,
-    ResizeModalState, UiAction, UiState, UnsavedModalState, WindowsIntegrationState,
+    self, CensorUiState, CropUiState, DeleteConfirmState, PasswordPromptState,
+    PermanentDeleteReason, RenameState, ResizeModalState, UiAction, UiState, UnsavedModalState,
+    WindowsIntegrationState,
 };
 
 const INITIAL_WINDOW_SIZE: (f64, f64) = (1280.0, 800.0);
@@ -465,6 +466,8 @@ pub struct QuicklimeApp {
     anim_staged: Option<AnimStagedResult>,
     monochrome: bool,
     monochrome_saved: bool,
+    last_censor_mode: CensorMode,
+    last_censor_strength: u32,
     pending_unsaved_action: Option<PendingUnsavedAction>,
     last_self_save: Option<(PathBuf, Instant)>,
     jpeg_quality: u8,
@@ -585,6 +588,8 @@ impl QuicklimeApp {
             anim_staged: None,
             monochrome: false,
             monochrome_saved: false,
+            last_censor_mode: CensorMode::Pixelate,
+            last_censor_strength: 16,
             pending_unsaved_action: None,
             last_self_save: None,
             jpeg_quality: DEFAULT_JPEG_QUALITY,
@@ -1289,6 +1294,7 @@ impl QuicklimeApp {
         self.anim_waiting_frame = None;
         self.anim = AnimPlayback::default();
         self.ui_state.crop = None;
+        self.ui_state.censor = None;
         self.ui_state.resize_modal = None;
         self.ui_state.image_metadata = ImageMetadata::default();
         self.ui_state.expanded_metadata_keys.clear();
@@ -1326,6 +1332,7 @@ impl QuicklimeApp {
         self.clear_anim_edit_state();
         self.anim_source_bytes = img.stream.as_ref().map(|s| Arc::clone(&s.bytes));
         self.ui_state.crop = None;
+        self.ui_state.censor = None;
         self.ui_state.resize_modal = None;
         self.sync_anim_seeking_ui();
 
@@ -1405,7 +1412,7 @@ impl QuicklimeApp {
     }
 
     fn active_viewport_padding_phys(&self) -> f32 {
-        if self.ui_state.crop.is_none() {
+        if self.ui_state.crop.is_none() && self.ui_state.censor.is_none() {
             return 0.0;
         }
         let scale = self
@@ -1588,6 +1595,16 @@ impl QuicklimeApp {
                 crop.rect = None;
             }
         }
+        if let Some(censor) = &mut self.ui_state.censor {
+            censor.drag = None;
+            if let Some(op) = crop_op {
+                if let Some(rect) = censor.rect {
+                    censor.rect = Some(rect.transformed(op, prev_dims.0, prev_dims.1));
+                }
+            } else {
+                censor.rect = None;
+            }
+        }
     }
 
     fn active_frame_for_edit(&self) -> Option<Arc<DecodedFrame>> {
@@ -1745,6 +1762,10 @@ impl QuicklimeApp {
         if self.ui_state.image_dimensions.is_none() {
             return;
         }
+        if let Some(censor) = self.ui_state.censor.take() {
+            self.last_censor_mode = censor.mode;
+            self.last_censor_strength = censor.strength;
+        }
         self.anim.playing = false;
         self.ui_state.anim_playing = false;
         self.ui_state.crop = Some(CropUiState::empty());
@@ -1756,6 +1777,60 @@ impl QuicklimeApp {
         self.ui_state.crop = None;
         self.sync_camera_transform();
         self.request_redraw();
+    }
+
+    fn enter_censor_mode(&mut self) {
+        if self.ui_state.censor.is_some() {
+            self.cancel_censor_mode();
+            return;
+        }
+        if self.ui_state.image_dimensions.is_none() {
+            return;
+        }
+        self.ui_state.crop = None;
+        self.anim.playing = false;
+        self.ui_state.anim_playing = false;
+        self.ui_state.censor = Some(CensorUiState::new(
+            self.last_censor_mode,
+            self.last_censor_strength,
+        ));
+        self.sync_camera_transform();
+        self.request_redraw();
+    }
+
+    fn cancel_censor_mode(&mut self) {
+        if let Some(censor) = self.ui_state.censor.take() {
+            self.last_censor_mode = censor.mode;
+            self.last_censor_strength = censor.strength;
+        }
+        self.sync_camera_transform();
+        self.request_redraw();
+    }
+
+    fn apply_censor(&mut self) {
+        let Some(censor) = &self.ui_state.censor else {
+            return;
+        };
+        let Some(rect) = censor.rect else {
+            self.ui_state.show_toast(
+                "Drag on image to select region to censor",
+                Duration::from_secs(2),
+            );
+            self.request_redraw();
+            return;
+        };
+        let mode = censor.mode;
+        let strength = censor.strength;
+        self.last_censor_mode = mode;
+        self.last_censor_strength = strength;
+        let label = match mode {
+            CensorMode::Pixelate => format!("Pixelated {}×{}", rect.width, rect.height),
+            CensorMode::Blur => format!("Blurred {}×{}", rect.width, rect.height),
+        };
+        self.apply_pixel_transform(&label, None, |frame| match mode {
+            CensorMode::Pixelate => pixelate_rgba_region(frame, rect, strength),
+            CensorMode::Blur => blur_rgba_region(frame, rect, strength),
+        });
     }
 
     fn apply_crop(&mut self) {
@@ -1850,6 +1925,10 @@ impl QuicklimeApp {
             return;
         };
         self.ui_state.crop = None;
+        if let Some(censor) = self.ui_state.censor.take() {
+            self.last_censor_mode = censor.mode;
+            self.last_censor_strength = censor.strength;
+        }
         self.ui_state.resize_modal = Some(ResizeModalState::new(w, h));
         self.request_redraw();
     }
@@ -2532,6 +2611,7 @@ impl QuicklimeApp {
     fn guard_unsaved(&mut self, action: PendingUnsavedAction) -> bool {
         if !self.has_unsaved_edits() {
             self.ui_state.crop = None;
+            self.ui_state.censor = None;
             return true;
         }
 
@@ -4689,6 +4769,9 @@ impl QuicklimeApp {
                 UiAction::CropToClipboard => self.crop_to_clipboard(),
                 UiAction::CropToFile => self.crop_to_file(),
                 UiAction::CancelCrop => self.cancel_crop_mode(),
+                UiAction::ToggleCensorMode => self.enter_censor_mode(),
+                UiAction::ApplyCensor => self.apply_censor(),
+                UiAction::CancelCensor => self.cancel_censor_mode(),
                 UiAction::RotateCw => {
                     self.apply_orientation_edit("Rotated 90° Right", CropTransform::RotateCw);
                 }
@@ -4842,6 +4925,64 @@ impl QuicklimeApp {
                 }
                 _ => {}
             }
+        } else if self.ui_state.censor.is_some() {
+            match code {
+                KeyCode::Enter | KeyCode::NumpadEnter if !key_event.repeat => {
+                    self.apply_censor();
+                    return true;
+                }
+                KeyCode::Escape if !key_event.repeat => {
+                    if self.ui_state.context_menu_pos.is_some() {
+                        self.ui_state.context_menu_pos = None;
+                        self.request_redraw();
+                    } else {
+                        self.cancel_censor_mode();
+                    }
+                    return true;
+                }
+                KeyCode::ArrowLeft
+                | KeyCode::ArrowRight
+                | KeyCode::ArrowUp
+                | KeyCode::ArrowDown
+                    if !alt =>
+                {
+                    let step = if ctrl { 10 } else { 1 };
+                    let (dx, dy) = match code {
+                        KeyCode::ArrowLeft => (-step, 0),
+                        KeyCode::ArrowRight => (step, 0),
+                        KeyCode::ArrowUp => (0, -step),
+                        KeyCode::ArrowDown => (0, step),
+                        _ => (0, 0),
+                    };
+                    if let Some((img_w, img_h)) = self.ui_state.image_dimensions
+                        && let Some(censor) = &mut self.ui_state.censor
+                        && let Some(rect) = censor.rect
+                    {
+                        censor.rect = Some(nudge_crop_rect(rect, dx, dy, shift, img_w, img_h));
+                        self.request_redraw();
+                    }
+                    return true;
+                }
+                KeyCode::Backspace | KeyCode::Delete if !key_event.repeat => {
+                    if let Some(censor) = &mut self.ui_state.censor
+                        && censor.rect.is_some()
+                    {
+                        censor.rect = None;
+                        censor.drag = None;
+                        self.request_redraw();
+                    }
+                    return true;
+                }
+                KeyCode::Space
+                | KeyCode::PageUp
+                | KeyCode::PageDown
+                | KeyCode::Home
+                | KeyCode::End
+                | KeyCode::F2 => {
+                    return false;
+                }
+                _ => {}
+            }
         }
 
         // Physical navigation, function, numpad, and escape keys (independent of character layout).
@@ -4963,6 +5104,10 @@ impl QuicklimeApp {
             }
             'x' if !key_event.repeat && !ctrl && !alt => {
                 self.enter_crop_mode();
+                true
+            }
+            'c' if !key_event.repeat && !ctrl && !alt && !shift => {
+                self.enter_censor_mode();
                 true
             }
             'r' if !key_event.repeat && ctrl && !alt => {
@@ -5365,7 +5510,7 @@ impl ApplicationHandler<AppEvent> for QuicklimeApp {
                 if self.modifiers.control_key() {
                     let factor = ZOOM_STEP_FACTOR.powf(scroll.clamp(-8.0, 8.0));
                     self.zoom_by(factor, self.last_cursor_pos);
-                } else if self.ui_state.crop.is_none() {
+                } else if self.ui_state.crop.is_none() && self.ui_state.censor.is_none() {
                     let steps = accumulate_wheel_steps(&mut self.wheel_nav_accum, scroll);
                     if steps != 0 {
                         self.step_entry(-steps);

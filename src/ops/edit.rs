@@ -939,6 +939,242 @@ pub fn flip_vertical(frame: &DecodedFrame) -> DecodedFrame {
     }
 }
 
+/// Redaction filter applied to a rectangular image region.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CensorMode {
+    Pixelate,
+    Blur,
+}
+
+impl CensorMode {
+    /// Human-readable short label shown in the Censor Bar and badge.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Pixelate => "Pixelate",
+            Self::Blur => "Blur",
+        }
+    }
+}
+
+fn validate_rgba_frame(frame: &DecodedFrame) -> Result<(usize, usize), String> {
+    if frame.width == 0 || frame.height == 0 {
+        return Err("source image has zero dimensions".to_owned());
+    }
+    let expected = (frame.width as usize)
+        .checked_mul(frame.height as usize)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| "source RGBA dimensions overflow".to_owned())?;
+    if frame.rgba.len() != expected {
+        return Err("source RGBA buffer length mismatch".to_owned());
+    }
+    Ok((frame.width as usize, frame.height as usize))
+}
+
+/// Pixelates pixels inside `rect` into `block_size`-pixel mosaic tiles in premultiplied RGBA.
+pub fn pixelate_rgba_region(
+    frame: &DecodedFrame,
+    rect: CropRect,
+    block_size: u32,
+) -> Result<DecodedFrame, String> {
+    let (img_w, _) = validate_rgba_frame(frame)?;
+    let rect = rect.clamped(frame.width, frame.height);
+    let block = block_size.clamp(2, 128) as usize;
+    let x0 = rect.x as usize;
+    let y0 = rect.y as usize;
+    let x1 = x0 + rect.width as usize;
+    let y1 = y0 + rect.height as usize;
+
+    let mut out = frame.rgba.clone();
+    let mut by = y0;
+    while by < y1 {
+        let tile_y1 = (by + block).min(y1);
+        let mut bx = x0;
+        while bx < x1 {
+            let tile_x1 = (bx + block).min(x1);
+            let mut sum_a = 0u64;
+            let mut sum_r = 0u64;
+            let mut sum_g = 0u64;
+            let mut sum_b = 0u64;
+            let mut count = 0u64;
+
+            for y in by..tile_y1 {
+                let row = y * img_w;
+                for x in bx..tile_x1 {
+                    let i = (row + x) * 4;
+                    let a = u64::from(frame.rgba[i + 3]);
+                    sum_a += a;
+                    sum_r += u64::from(frame.rgba[i]) * a;
+                    sum_g += u64::from(frame.rgba[i + 1]) * a;
+                    sum_b += u64::from(frame.rgba[i + 2]) * a;
+                    count += 1;
+                }
+            }
+
+            let fill = if sum_a == 0 {
+                [0, 0, 0, 0]
+            } else {
+                let avg_a = ((sum_a + count / 2) / count).min(255) as u8;
+                let half = sum_a / 2;
+                let avg_r = ((sum_r + half) / sum_a).min(255) as u8;
+                let avg_g = ((sum_g + half) / sum_a).min(255) as u8;
+                let avg_b = ((sum_b + half) / sum_a).min(255) as u8;
+                [avg_r, avg_g, avg_b, avg_a]
+            };
+
+            for y in by..tile_y1 {
+                let row = y * img_w;
+                for x in bx..tile_x1 {
+                    let i = (row + x) * 4;
+                    out[i..i + 4].copy_from_slice(&fill);
+                }
+            }
+
+            bx = tile_x1;
+        }
+        by = tile_y1;
+    }
+
+    Ok(DecodedFrame {
+        width: frame.width,
+        height: frame.height,
+        rgba: out,
+        delay: frame.delay,
+    })
+}
+
+fn box_blur_horizontal(
+    src: &[[f64; 4]],
+    dst: &mut [[f64; 4]],
+    width: usize,
+    height: usize,
+    r: usize,
+) {
+    let win = (2 * r + 1) as f64;
+    let max_x = (width - 1) as isize;
+    let r_i = r as isize;
+    for y in 0..height {
+        let row = &src[y * width..(y + 1) * width];
+        let out_row = &mut dst[y * width..(y + 1) * width];
+        let mut sum = [0.0f64; 4];
+        for dx in -r_i..=r_i {
+            let sx = dx.clamp(0, max_x) as usize;
+            let p = row[sx];
+            sum[0] += p[0];
+            sum[1] += p[1];
+            sum[2] += p[2];
+            sum[3] += p[3];
+        }
+        for (x, out_px) in out_row.iter_mut().enumerate() {
+            *out_px = [sum[0] / win, sum[1] / win, sum[2] / win, sum[3] / win];
+            let leave = (x as isize - r_i).clamp(0, max_x) as usize;
+            let enter = (x as isize + r_i + 1).clamp(0, max_x) as usize;
+            let p_leave = row[leave];
+            let p_enter = row[enter];
+            sum[0] += p_enter[0] - p_leave[0];
+            sum[1] += p_enter[1] - p_leave[1];
+            sum[2] += p_enter[2] - p_leave[2];
+            sum[3] += p_enter[3] - p_leave[3];
+        }
+    }
+}
+
+fn box_blur_vertical(
+    src: &[[f64; 4]],
+    dst: &mut [[f64; 4]],
+    width: usize,
+    height: usize,
+    r: usize,
+) {
+    let win = (2 * r + 1) as f64;
+    let max_y = (height - 1) as isize;
+    let r_i = r as isize;
+    for x in 0..width {
+        let mut sum = [0.0f64; 4];
+        for dy in -r_i..=r_i {
+            let sy = dy.clamp(0, max_y) as usize;
+            let p = src[sy * width + x];
+            sum[0] += p[0];
+            sum[1] += p[1];
+            sum[2] += p[2];
+            sum[3] += p[3];
+        }
+        for y in 0..height {
+            dst[y * width + x] = [sum[0] / win, sum[1] / win, sum[2] / win, sum[3] / win];
+            let leave = (y as isize - r_i).clamp(0, max_y) as usize;
+            let enter = (y as isize + r_i + 1).clamp(0, max_y) as usize;
+            let p_leave = src[leave * width + x];
+            let p_enter = src[enter * width + x];
+            sum[0] += p_enter[0] - p_leave[0];
+            sum[1] += p_enter[1] - p_leave[1];
+            sum[2] += p_enter[2] - p_leave[2];
+            sum[3] += p_enter[3] - p_leave[3];
+        }
+    }
+}
+
+/// Applies a fast 3-pass separable premultiplied-alpha Gaussian approximation strictly inside `rect`.
+pub fn blur_rgba_region(
+    frame: &DecodedFrame,
+    rect: CropRect,
+    radius: u32,
+) -> Result<DecodedFrame, String> {
+    let (img_w, _) = validate_rgba_frame(frame)?;
+    let rect = rect.clamped(frame.width, frame.height);
+    let r = radius.clamp(1, 128) as usize;
+    let x0 = rect.x as usize;
+    let y0 = rect.y as usize;
+    let rw = rect.width as usize;
+    let rh = rect.height as usize;
+
+    let mut buf_a = vec![[0.0f64; 4]; rw * rh];
+    let mut buf_b = vec![[0.0f64; 4]; rw * rh];
+    for ry in 0..rh {
+        let src_row = (y0 + ry) * img_w + x0;
+        let dst_row = ry * rw;
+        for rx in 0..rw {
+            let i = (src_row + rx) * 4;
+            let a = f64::from(frame.rgba[i + 3]) / 255.0;
+            buf_a[dst_row + rx] = [
+                f64::from(frame.rgba[i]) * a,
+                f64::from(frame.rgba[i + 1]) * a,
+                f64::from(frame.rgba[i + 2]) * a,
+                a,
+            ];
+        }
+    }
+
+    for _ in 0..3 {
+        box_blur_horizontal(&buf_a, &mut buf_b, rw, rh, r);
+        box_blur_vertical(&buf_b, &mut buf_a, rw, rh, r);
+    }
+
+    let mut out = frame.rgba.clone();
+    for ry in 0..rh {
+        let dst_row = (y0 + ry) * img_w + x0;
+        let src_row = ry * rw;
+        for rx in 0..rw {
+            let p = buf_a[src_row + rx];
+            let a = p[3].clamp(0.0, 1.0);
+            let i = (dst_row + rx) * 4;
+            if a <= 1e-6 {
+                out[i..i + 4].copy_from_slice(&[0, 0, 0, 0]);
+            } else {
+                out[i] = (p[0] / a).round().clamp(0.0, 255.0) as u8;
+                out[i + 1] = (p[1] / a).round().clamp(0.0, 255.0) as u8;
+                out[i + 2] = (p[2] / a).round().clamp(0.0, 255.0) as u8;
+                out[i + 3] = (a * 255.0).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+
+    Ok(DecodedFrame {
+        width: frame.width,
+        height: frame.height,
+        rgba: out,
+        delay: frame.delay,
+    })
+}
+
 /// Resizes `frame` to `new_w × new_h` using `filter`.
 pub fn resize_rgba(
     frame: &DecodedFrame,
@@ -1163,9 +1399,9 @@ mod tests {
 
     use super::{
         AnimEditSession, CropHandle, CropRect, CropTransform, EditSession, Orientation,
-        ResizeFilter, apply_crop_drag, bake_monochrome_rgba, crop_rgba, fit_crop_to_aspect,
-        flip_horizontal, flip_vertical, nudge_crop_rect, resize_rgba, rotate_90_ccw, rotate_90_cw,
-        rotate_180, srgb_rgb_to_luma_u8,
+        ResizeFilter, apply_crop_drag, bake_monochrome_rgba, blur_rgba_region, crop_rgba,
+        fit_crop_to_aspect, flip_horizontal, flip_vertical, nudge_crop_rect, pixelate_rgba_region,
+        resize_rgba, rotate_90_ccw, rotate_90_cw, rotate_180, srgb_rgb_to_luma_u8,
     };
     use crate::codec::DecodedFrame;
 
@@ -1580,5 +1816,101 @@ mod tests {
         assert_eq!(rgba[4], rgba[5]);
         assert_eq!(rgba[5], rgba[6]);
         assert_eq!(rgba[7], 255);
+    }
+
+    #[test]
+    fn pixelate_and_blur_censor_preserve_outside_pixels_and_premultiplied_alpha() {
+        let w = 12u32;
+        let h = 10u32;
+        let mut rgba = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let i = ((y * w + x) * 4) as usize;
+                rgba[i] = ((x * 23) % 255) as u8;
+                rgba[i + 1] = ((y * 29) % 255) as u8;
+                rgba[i + 2] = (((x + y) * 19) % 255) as u8;
+                rgba[i + 3] = 255;
+            }
+        }
+        // Place transparent zero-RGB pixels adjacent to bright opaque pixels inside the target region.
+        let rect = CropRect {
+            x: 2,
+            y: 2,
+            width: 6,
+            height: 6,
+        };
+        for y in rect.y..(rect.y + rect.height) {
+            for x in rect.x..(rect.x + rect.width) {
+                let i = ((y * w + x) * 4) as usize;
+                if x < rect.x + rect.width / 2 {
+                    rgba[i..i + 4].copy_from_slice(&[250, 240, 230, 255]);
+                } else {
+                    rgba[i..i + 4].copy_from_slice(&[0, 0, 0, 0]);
+                }
+            }
+        }
+        let frame = DecodedFrame {
+            width: w,
+            height: h,
+            rgba: rgba.clone(),
+            delay: Duration::ZERO,
+        };
+
+        let pix = pixelate_rgba_region(&frame, rect, 4).expect("pixelate");
+        let blurred = blur_rgba_region(&frame, rect, 3).expect("blur");
+
+        // Outside pixels must remain bit-for-bit identical.
+        for y in 0..h {
+            for x in 0..w {
+                if x < rect.x || x >= rect.x + rect.width || y < rect.y || y >= rect.y + rect.height
+                {
+                    let i = ((y * w + x) * 4) as usize;
+                    assert_eq!(&pix.rgba[i..i + 4], &rgba[i..i + 4]);
+                    assert_eq!(&blurred.rgba[i..i + 4], &rgba[i..i + 4]);
+                }
+            }
+        }
+
+        // First 4x4 block inside `rect` spans columns 2..6 (3 bright opaque, 1 transparent),
+        // so premultiplied averaging must keep bright RGB rather than dark-fringing.
+        let sample_pix = ((2 * w + 2) * 4) as usize;
+        assert!(pix.rgba[sample_pix] >= 245);
+        assert!(pix.rgba[sample_pix + 3] > 180 && pix.rgba[sample_pix + 3] < 200);
+        // Every pixel inside that 4x4 block shares the exact same mosaic color.
+        for by in 2..6 {
+            for bx in 2..6 {
+                let idx = ((by * w + bx) * 4) as usize;
+                assert_eq!(
+                    &pix.rgba[idx..idx + 4],
+                    &pix.rgba[sample_pix..sample_pix + 4]
+                );
+            }
+        }
+
+        // Premultiplied blur must never bleed dark RGB=0 from transparent neighbor into bright RGB.
+        for by in rect.y..(rect.y + rect.height) {
+            for bx in rect.x..(rect.x + rect.width) {
+                let idx = ((by * w + bx) * 4) as usize;
+                if blurred.rgba[idx + 3] > 2 {
+                    assert!(
+                        blurred.rgba[idx] >= 240,
+                        "expected bright unpremultiplied R at ({bx},{by}), got {:?}",
+                        &blurred.rgba[idx..idx + 4]
+                    );
+                }
+            }
+        }
+
+        // Boundary edge cases: 1x1 selection and radius larger than selection.
+        let tiny_rect = CropRect {
+            x: 0,
+            y: 0,
+            width: 1,
+            height: 1,
+        };
+        let tiny_pix = pixelate_rgba_region(&frame, tiny_rect, 16).expect("1x1 pixelate");
+        let tiny_blur = blur_rgba_region(&frame, tiny_rect, 32).expect("1x1 blur");
+        assert_eq!(&tiny_pix.rgba[0..4], &rgba[0..4]);
+        assert_eq!(&tiny_blur.rgba[0..4], &rgba[0..4]);
     }
 }

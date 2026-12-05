@@ -3,10 +3,11 @@ pub mod edit;
 use std::path::{Path, PathBuf};
 
 pub use edit::{
-    AnimEditSession, CropAspectPreset, CropHandle, CropRect, CropTransform, EditSession,
-    MAX_EDIT_DIMENSION, Orientation, ResizeFilter, apply_crop_drag, bake_monochrome_rgba,
-    crop_rgba, fit_crop_to_aspect, flip_horizontal, flip_vertical, nudge_crop_rect, resize_rgba,
-    rotate_90_ccw, rotate_90_cw, rotate_180, srgb_rgb_to_luma_u8,
+    AnimEditSession, CensorMode, CropAspectPreset, CropHandle, CropRect, CropTransform,
+    EditSession, MAX_EDIT_DIMENSION, Orientation, ResizeFilter, apply_crop_drag,
+    bake_monochrome_rgba, blur_rgba_region, crop_rgba, fit_crop_to_aspect, flip_horizontal,
+    flip_vertical, nudge_crop_rect, pixelate_rgba_region, resize_rgba, rotate_90_ccw, rotate_90_cw,
+    rotate_180, srgb_rgb_to_luma_u8,
 };
 
 use crate::platform::RecycledItem;
