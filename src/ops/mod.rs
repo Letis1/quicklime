@@ -115,6 +115,68 @@ pub fn next_index_after_delete(deleted_index: usize, old_len: usize) -> Option<u
     }
 }
 
+/// Validates a single-segment target filename for in-app rename against Windows naming rules.
+pub fn validate_rename_filename(raw: &str) -> Result<String, String> {
+    if raw.trim().is_empty() {
+        return Err("File name cannot be empty.".to_owned());
+    }
+    if raw == "." || raw == ".." {
+        return Err("File name cannot be '.' or '..'.".to_owned());
+    }
+    if raw.chars().any(|c| c == '/' || c == '\\') {
+        return Err("File name cannot contain path separators.".to_owned());
+    }
+    if raw.chars().any(|c| {
+        c == '\0' || c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*')
+    }) {
+        return Err("File name contains invalid characters (< > : \" / \\ | ? *).".to_owned());
+    }
+    if raw.ends_with('.') || raw.ends_with(' ') {
+        return Err("File name cannot end with a space or period.".to_owned());
+    }
+
+    let stem = raw.split('.').next().unwrap_or(raw);
+    let upper = stem.to_ascii_uppercase();
+    let is_reserved = matches!(
+        upper.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    );
+    if is_reserved {
+        return Err(format!("\"{stem}\" is a reserved Windows device name."));
+    }
+
+    Ok(raw.to_owned())
+}
+
+/// Returns the character count of the filename stem before the final extension separator.
+pub fn filename_stem_char_len(name: &str) -> usize {
+    match name.rfind('.') {
+        Some(dot_byte) if dot_byte > 0 => name[..dot_byte].chars().count(),
+        _ => name.chars().count(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
@@ -184,5 +246,48 @@ mod tests {
         stack.push(make_record("c.png"));
         stack.clear();
         assert!(stack.is_empty());
+    }
+
+    #[test]
+    fn validate_rename_filename_and_stem_len_handle_windows_rules() {
+        use super::{filename_stem_char_len, validate_rename_filename};
+
+        assert_eq!(
+            validate_rename_filename("photo 01.png"),
+            Ok("photo 01.png".to_owned())
+        );
+        assert_eq!(
+            validate_rename_filename("日本語.jpg"),
+            Ok("日本語.jpg".to_owned())
+        );
+
+        for invalid in [
+            "",
+            "   ",
+            ".",
+            "..",
+            "a/b.png",
+            r"a\b.png",
+            "bad:name.png",
+            "bad*name.png",
+            "bad?.png",
+            "trailing.",
+            "trailing ",
+            "CON",
+            "nul.png",
+            "com1.jpg",
+            "LPT9.webp",
+        ] {
+            assert!(
+                validate_rename_filename(invalid).is_err(),
+                "{invalid:?} should be rejected"
+            );
+        }
+
+        assert_eq!(filename_stem_char_len("photo.png"), 5);
+        assert_eq!(filename_stem_char_len("a.b.jxl"), 3);
+        assert_eq!(filename_stem_char_len("no_ext"), 6);
+        assert_eq!(filename_stem_char_len(".hidden"), 7);
+        assert_eq!(filename_stem_char_len("写真.png"), 2);
     }
 }

@@ -158,6 +158,124 @@ pub fn delete_permanently(path: &Path) -> Result<(), String> {
         .map_err(|err| format!("failed to permanently delete {}: {err}", path.display()))
 }
 
+/// Current per-user Windows Shell registration state for the active executable.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct WindowsIntegrationStatus {
+    pub exe_path: String,
+    pub images_registered: bool,
+    pub images_path_matches: bool,
+    pub archive_menu_registered: bool,
+    pub archive_menu_path_matches: bool,
+    pub folder_menu_registered: bool,
+    pub folder_menu_path_matches: bool,
+}
+
+/// Displays a native modal OS error dialog for unrecoverable startup/runtime failures.
+pub fn show_fatal_error_dialog(title: &str, message: &str) {
+    #[cfg(windows)]
+    windows::show_fatal_error_dialog(title, message);
+    #[cfg(not(windows))]
+    eprintln!("{title}: {message}");
+}
+
+/// Atomically renames `old_path` to `new_path` without overwriting a different existing file.
+pub fn rename_file_no_replace(old_path: &Path, new_path: &Path) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        windows::rename_file_no_replace(old_path, new_path)
+    }
+    #[cfg(not(windows))]
+    {
+        if old_path != new_path && std::fs::symlink_metadata(new_path).is_ok() {
+            return Err(format!(
+                "A file named \"{}\" already exists.",
+                new_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .unwrap_or_default()
+            ));
+        }
+        std::fs::rename(old_path, new_path)
+            .map_err(|err| format!("failed to rename {}: {err}", old_path.display()))
+    }
+}
+
+/// Opens the system file manager with `path` selected.
+pub fn reveal_in_explorer(path: &Path) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        windows::reveal_in_explorer(path)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        Err("Reveal in Explorer is only supported on Windows".to_owned())
+    }
+}
+
+/// Queries per-user Windows Shell integration status against the running executable.
+pub fn query_windows_integration_status() -> WindowsIntegrationStatus {
+    #[cfg(windows)]
+    {
+        windows::query_windows_integration_status()
+    }
+    #[cfg(not(windows))]
+    {
+        WindowsIntegrationStatus::default()
+    }
+}
+
+/// Registers or unregisters per-user (`HKCU`) Quicklime image file associations.
+pub fn set_image_associations(enabled: bool) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        windows::set_image_associations(enabled)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = enabled;
+        Err("Windows file associations are only supported on Windows".to_owned())
+    }
+}
+
+/// Registers or unregisters the non-intrusive per-user archive right-click menu entry.
+pub fn set_archive_context_menu(enabled: bool) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        windows::set_archive_context_menu(enabled)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = enabled;
+        Err("Windows Explorer context menu integration is only supported on Windows".to_owned())
+    }
+}
+
+/// Registers or unregisters the per-user folder right-click menu entry.
+pub fn set_folder_context_menu(enabled: bool) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        windows::set_folder_context_menu(enabled)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = enabled;
+        Err("Windows Explorer context menu integration is only supported on Windows".to_owned())
+    }
+}
+
+/// Opens the Windows Default Apps settings page.
+pub fn open_windows_default_apps() -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        windows::open_windows_default_apps()
+    }
+    #[cfg(not(windows))]
+    {
+        Err("Windows Default Apps settings are only supported on Windows".to_owned())
+    }
+}
+
 /// Queries any open Windows Explorer window displaying `dir` for its active sort order.
 pub fn query_explorer_sort_order(dir: &Path) -> Option<FolderSortOrder> {
     #[cfg(windows)]

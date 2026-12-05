@@ -166,6 +166,81 @@ impl FolderSource {
         ))
     }
 
+    /// Returns a new `FolderSource` snapshot updating a renamed file in-place (or removing it if no longer an image).
+    pub fn with_renamed_file(
+        &self,
+        old_id: &EntryId,
+        new_path: &Path,
+    ) -> Result<(Self, Option<usize>), String> {
+        let meta = std::fs::metadata(new_path)
+            .map_err(|err| format!("failed to stat renamed file {}: {err}", new_path.display()))?;
+        if !meta.is_file() {
+            return Err(format!(
+                "renamed path is not a regular file: {}",
+                new_path.display()
+            ));
+        }
+
+        let entry_path = match new_path.file_name() {
+            Some(file_name) => self.dir.join(file_name),
+            None => new_path.to_path_buf(),
+        };
+        let name = entry_path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_else(|| entry_path.display().to_string());
+        let ext = entry_path
+            .extension()
+            .and_then(|e| e.to_str())
+            .map(str::to_ascii_lowercase);
+        let new_id = normalized_path_id(&entry_path);
+
+        let mut entries: Vec<FolderEntry> = self
+            .entries
+            .iter()
+            .filter(|e| &e.id != old_id && e.id != new_id && !paths_match(&e.path, &entry_path))
+            .cloned()
+            .collect();
+
+        let is_supported = ext.as_deref().is_some_and(is_supported_image_extension);
+        let new_index = if is_supported {
+            let new_entry = FolderEntry {
+                id: new_id,
+                path: entry_path,
+                name,
+                extension: ext,
+                byte_size: Some(meta.len()),
+                modified: meta.modified().ok(),
+            };
+            let insert_idx = entries
+                .binary_search_by(|existing| {
+                    compare_folder_entries(existing, &new_entry, self.sort_order)
+                })
+                .unwrap_or_else(|idx| idx);
+            entries.insert(insert_idx, new_entry);
+            Some(insert_idx)
+        } else {
+            None
+        };
+
+        let id_to_index = entries
+            .iter()
+            .enumerate()
+            .map(|(idx, entry)| (entry.id.clone(), idx))
+            .collect();
+
+        Ok((
+            Self {
+                dir: self.dir.clone(),
+                label: self.label.clone(),
+                sort_order: self.sort_order,
+                entries,
+                id_to_index,
+            },
+            new_index,
+        ))
+    }
+
     /// Resolves `id` or an exact native filename match from `path` in this snapshot.
     pub fn entry_id_matching_path(&self, id: &EntryId, path: &Path) -> Option<EntryId> {
         if self.id_to_index.contains_key(id) {
@@ -873,6 +948,54 @@ mod tests {
                 .len(),
             2048
         );
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn with_renamed_file_updates_sort_position_and_handles_non_image_extension() {
+        use std::time::UNIX_EPOCH;
+
+        use crate::source::ImageSource;
+
+        let names = |src: &FolderSource| -> Vec<String> {
+            (0..src.len())
+                .filter_map(|i| src.entry_meta(i).map(|m| m.display_name))
+                .collect()
+        };
+
+        let unique = format!(
+            "quicklime_rename_src_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        let temp_dir = std::env::temp_dir().join(unique);
+        std::fs::create_dir_all(&temp_dir).expect("create temp dir");
+        let a_path = temp_dir.join("01_a.png");
+        let c_path = temp_dir.join("03_c.png");
+        std::fs::write(&a_path, b"aaa").expect("write a");
+        std::fs::write(&c_path, b"ccc").expect("write c");
+
+        let (src, _) = FolderSource::open(&a_path).expect("open");
+        let a_id = src.entry_id(0).expect("a_id");
+
+        let z_path = temp_dir.join("99_z.png");
+        std::fs::rename(&a_path, &z_path).expect("rename to 99_z");
+        let (src2, new_idx) = src.with_renamed_file(&a_id, &z_path).expect("with_renamed");
+        assert_eq!(new_idx, Some(1));
+        assert_eq!(names(&src2), vec!["03_c.png", "99_z.png"]);
+
+        let z_id = src2.entry_id(1).expect("z_id");
+        let txt_path = temp_dir.join("99_z.txt");
+        std::fs::rename(&z_path, &txt_path).expect("rename to txt");
+        let (src3, txt_idx) = src2
+            .with_renamed_file(&z_id, &txt_path)
+            .expect("rename non-image");
+        assert_eq!(txt_idx, None);
+        assert_eq!(names(&src3), vec!["03_c.png"]);
 
         let _ = std::fs::remove_dir_all(&temp_dir);
     }

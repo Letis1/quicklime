@@ -1021,4 +1021,73 @@ mod tests {
         );
         maybe_dump_png("phase3d_context_menu", width, height, &rgba);
     }
+
+    #[test]
+    fn headless_render_phase3e_rename_and_integration_modals() {
+        let width = 1280u32;
+        let height = 800u32;
+        let img_w = 320u32;
+        let img_h = 240u32;
+        let rgba_img = [58, 128, 185, 255].repeat((img_w * img_h) as usize);
+
+        let mut rename_state = UiState {
+            source_label: Some(r"C:\Pictures\Vacation".to_owned()),
+            active_path: Some(PathBuf::from(r"C:\Pictures\Vacation\photo_02.png")),
+            display_name: Some("photo_02.png".to_owned()),
+            entry_index: 1,
+            entry_count: 12,
+            image_dimensions: Some((img_w, img_h)),
+            file_size: Some(1_240_500),
+            format_name: Some("PNG"),
+            can_delete_entry: true,
+            can_rename_entry: true,
+            rename_prompt: Some(ui::RenameState {
+                entry_id: crate::source::EntryId::FilePath(PathBuf::from(
+                    r"C:\Pictures\Vacation\photo_02.png",
+                )),
+                expected_revision: crate::source::EntryRevision::default(),
+                old_path: PathBuf::from(r"C:\Pictures\Vacation\photo_02.png"),
+                old_name: "photo_02.png".to_owned(),
+                new_name: "sunset_02.png".to_owned(),
+                error_message: None,
+                request_focus: true,
+            }),
+            ..Default::default()
+        };
+
+        let (rgba_rename, _) = render_offscreen_frame(
+            width,
+            height,
+            &mut rename_state,
+            Some((img_w, img_h, &rgba_img)),
+            ViewportTransform::default(),
+        );
+        maybe_dump_png("phase3e_rename_modal", width, height, &rgba_rename);
+
+        let mut integ_state = UiState {
+            windows_integration: Some(ui::WindowsIntegrationState {
+                status: crate::platform::WindowsIntegrationStatus {
+                    exe_path: r"C:\Apps\Quicklime\quicklime.exe".to_owned(),
+                    images_registered: true,
+                    images_path_matches: true,
+                    archive_menu_registered: true,
+                    archive_menu_path_matches: false,
+                    folder_menu_registered: false,
+                    folder_menu_path_matches: false,
+                },
+                status_message: Some("Image file associations updated.".to_owned()),
+                error_message: None,
+            }),
+            ..Default::default()
+        };
+
+        let (rgba_integ, _) = render_offscreen_frame(
+            width,
+            height,
+            &mut integ_state,
+            None,
+            ViewportTransform::default(),
+        );
+        maybe_dump_png("phase3e_windows_integration", width, height, &rgba_integ);
+    }
 }

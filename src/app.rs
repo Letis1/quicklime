@@ -16,7 +16,9 @@ use crate::cache::{
     CacheKey, DEFAULT_CACHE_BUDGET_BYTES, DecodeError, ImageCache, SourceId, cache_key_for,
 };
 use crate::codec::{DecodedFrame, DecodedImage, LoopCount};
-use crate::ops::{DeletedFileRecord, FileUndoStack, dirs_match, next_index_after_delete};
+use crate::ops::{
+    DeletedFileRecord, FileUndoStack, dirs_match, next_index_after_delete, validate_rename_filename,
+};
 use crate::platform::{
     self, ClipboardContent, DragOutOutcome, FolderWatcher, RecycleOutcome, RestoreError,
 };
@@ -31,7 +33,8 @@ use crate::source::{
     SUPPORTED_ARCHIVE_EXTENSIONS, SUPPORTED_IMAGE_EXTENSIONS, SourceError, is_archive_path,
 };
 use crate::ui::{
-    self, DeleteConfirmState, PasswordPromptState, PermanentDeleteReason, UiAction, UiState,
+    self, DeleteConfirmState, PasswordPromptState, PermanentDeleteReason, RenameState, UiAction,
+    UiState, WindowsIntegrationState,
 };
 
 const INITIAL_WINDOW_SIZE: (f64, f64) = (1280.0, 800.0);
@@ -75,6 +78,12 @@ enum FileOpResultKind {
     Restore {
         record: DeletedFileRecord,
         result: Result<PathBuf, RestoreError>,
+    },
+    Rename {
+        old_id: EntryId,
+        old_key: CacheKey,
+        new_name: String,
+        result: Result<PathBuf, String>,
     },
 }
 
@@ -252,12 +261,12 @@ struct GpuState {
 }
 
 impl GpuState {
-    fn new(window: Arc<Window>) -> Self {
+    fn new(window: Arc<Window>) -> Result<Self, String> {
         let size = window.inner_size();
         let instance = wgpu::Instance::default();
         let surface = instance
             .create_surface(window)
-            .expect("failed to create wgpu surface");
+            .map_err(|err| format!("failed to create wgpu surface: {err}"))?;
 
         let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
             power_preference: wgpu::PowerPreference::HighPerformance,
@@ -273,7 +282,7 @@ impl GpuState {
                 apply_limit_buckets: false,
             }))
         })
-        .expect("failed to find a suitable GPU adapter");
+        .map_err(|err| format!("failed to find a suitable GPU adapter: {err}"))?;
 
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
             label: Some("quicklime_device"),
@@ -283,7 +292,7 @@ impl GpuState {
             memory_hints: wgpu::MemoryHints::Performance,
             trace: wgpu::Trace::Off,
         }))
-        .expect("failed to create wgpu device");
+        .map_err(|err| format!("failed to create wgpu device: {err}"))?;
 
         device.on_uncaptured_error(Arc::new(|err| {
             eprintln!("wgpu uncaptured error: {err}");
@@ -296,13 +305,13 @@ impl GpuState {
             .copied()
             .find(wgpu::TextureFormat::is_srgb)
             .or_else(|| caps.formats.first().copied())
-            .expect("surface reported no supported texture formats");
+            .ok_or_else(|| "surface reported no supported texture formats".to_owned())?;
 
         let alpha_mode = caps
             .alpha_modes
             .first()
             .copied()
-            .expect("surface reported no supported alpha modes");
+            .ok_or_else(|| "surface reported no supported alpha modes".to_owned())?;
 
         let config = wgpu::SurfaceConfiguration {
             usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
@@ -319,13 +328,13 @@ impl GpuState {
 
         let frame_renderer = FrameRenderer::new(&device, &queue, format);
 
-        Self {
+        Ok(Self {
             surface,
             device,
             queue,
             config,
             frame_renderer,
-        }
+        })
     }
 
     fn resize(&mut self, width: u32, height: u32) {
@@ -716,6 +725,9 @@ impl QuicklimeApp {
     ) {
         self.ui_state.password_prompt = None;
         self.ui_state.delete_confirm = None;
+        self.ui_state.rename_prompt = None;
+        self.ui_state.can_delete_entry = false;
+        self.ui_state.can_rename_entry = false;
         self.wheel_nav_accum = 0.0;
         self.source_id = SourceId(self.source_id.0 + 1);
         self.pending_reload_notice_key = None;
@@ -745,6 +757,7 @@ impl QuicklimeApp {
         self.ui_state.archive_format = source.archive_format();
         let caps = source.capabilities();
         self.ui_state.can_delete_entry = caps.can_delete_entry;
+        self.ui_state.can_rename_entry = caps.can_rename_entry;
         self.ui_state.can_resort = caps.can_resort;
         if let Some(folder_ref) = &self.active_folder {
             self.ui_state.sort_order = folder_ref.sort_order();
@@ -819,6 +832,7 @@ impl QuicklimeApp {
         self.active_file_op_id = None;
         self.ui_state.file_op_label = None;
         self.ui_state.delete_confirm = None;
+        self.ui_state.rename_prompt = None;
         self.file_undo_stack.clear();
         self.sync_undo_ui_state();
         self.active_archive_path = None;
@@ -834,6 +848,7 @@ impl QuicklimeApp {
         self.ui_state.source_kind = "Folder";
         self.ui_state.archive_format = None;
         self.ui_state.can_delete_entry = false;
+        self.ui_state.can_rename_entry = false;
         self.ui_state.can_resort = false;
         self.ui_state.sort_matched_explorer = false;
         self.ui_state.clear_entries();
@@ -1944,6 +1959,196 @@ impl QuicklimeApp {
         }
     }
 
+    fn request_open_rename_modal(&mut self) {
+        if self.has_file_op_in_flight()
+            || self.ui_state.has_modal()
+            || self.ui_state.opening_label.is_some()
+            || self.ui_state.loading
+        {
+            return;
+        }
+        let Some(source) = &self.source else {
+            return;
+        };
+        if source.archive_format().is_some() {
+            self.ui_state.show_toast(
+                "Renaming images inside an archive is not supported",
+                Duration::from_secs(3),
+            );
+            self.request_redraw();
+            return;
+        }
+        if !source.capabilities().can_rename_entry {
+            self.ui_state.show_toast(
+                "Clipboard images are not backed by a file on disk",
+                Duration::from_secs(3),
+            );
+            self.request_redraw();
+            return;
+        }
+        let Some(folder) = &self.active_folder else {
+            return;
+        };
+        if folder.is_empty() {
+            return;
+        }
+        let index = self.active_index.min(folder.len().saturating_sub(1));
+        let Some(entry_id) = folder.entry_id(index) else {
+            return;
+        };
+        let Some(old_path) = folder.entry_path(index) else {
+            return;
+        };
+        let expected_revision = folder.entry_revision(index);
+        let old_name = folder
+            .entry_meta(index)
+            .map(|m| m.display_name)
+            .or_else(|| {
+                old_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map(str::to_owned)
+            })
+            .unwrap_or_default();
+
+        self.ui_state.rename_prompt = Some(RenameState {
+            entry_id,
+            expected_revision,
+            old_path,
+            new_name: old_name.clone(),
+            old_name,
+            error_message: None,
+            request_focus: true,
+        });
+        self.request_redraw();
+    }
+
+    fn submit_rename(&mut self, raw_new_name: String) {
+        if self.has_file_op_in_flight() {
+            return;
+        }
+        let Some(rename) = self.ui_state.rename_prompt.as_ref().cloned() else {
+            return;
+        };
+        let validated = match validate_rename_filename(&raw_new_name) {
+            Ok(name) => name,
+            Err(err) => {
+                if let Some(rp) = &mut self.ui_state.rename_prompt {
+                    rp.error_message = Some(err);
+                    rp.request_focus = true;
+                }
+                self.request_redraw();
+                return;
+            }
+        };
+
+        if validated == rename.old_name {
+            self.ui_state.rename_prompt = None;
+            self.request_redraw();
+            return;
+        }
+
+        let Some(parent) = rename.old_path.parent() else {
+            if let Some(rp) = &mut self.ui_state.rename_prompt {
+                rp.error_message = Some("Cannot determine parent folder.".to_owned());
+            }
+            self.request_redraw();
+            return;
+        };
+        let new_path = parent.join(&validated);
+
+        let is_case_only_windows =
+            cfg!(windows) && rename.old_name.eq_ignore_ascii_case(&validated);
+        if !is_case_only_windows && std::fs::symlink_metadata(&new_path).is_ok() {
+            if let Some(rp) = &mut self.ui_state.rename_prompt {
+                rp.error_message = Some(format!("A file named \"{validated}\" already exists."));
+                rp.request_focus = true;
+            }
+            self.request_redraw();
+            return;
+        }
+
+        let Some(folder) = &self.active_folder else {
+            self.ui_state.rename_prompt = None;
+            self.request_redraw();
+            return;
+        };
+        let folder_dir = folder.dir_path().to_path_buf();
+        let old_id = rename.entry_id;
+        let old_key = CacheKey {
+            source_id: self.source_id,
+            entry_id: old_id.clone(),
+            revision: rename.expected_revision,
+        };
+        let expected_rev = rename.expected_revision;
+        let old_path = rename.old_path;
+        let new_name_worker = validated.clone();
+        let panic_id = old_id.clone();
+        let panic_key = old_key.clone();
+        let panic_name = validated;
+
+        let _ = self.spawn_file_op_worker(
+            "Renaming...",
+            folder_dir,
+            move |_| {
+                let result = rename_file_if_revision_matches(&old_path, expected_rev, &new_path)
+                    .map(|()| new_path);
+                FileOpResultKind::Rename {
+                    old_id,
+                    old_key,
+                    new_name: new_name_worker,
+                    result,
+                }
+            },
+            move || FileOpResultKind::Rename {
+                old_id: panic_id,
+                old_key: panic_key,
+                new_name: panic_name,
+                result: Err("unexpected internal error during rename".to_owned()),
+            },
+        );
+    }
+
+    fn reveal_active_in_explorer(&mut self) {
+        let target = self
+            .ui_state
+            .active_path
+            .as_deref()
+            .or(self.active_archive_path.as_deref());
+        let Some(path) = target else {
+            self.ui_state
+                .show_toast("No file on disk to reveal", Duration::from_secs(2));
+            self.request_redraw();
+            return;
+        };
+        if let Err(err) = platform::reveal_in_explorer(path) {
+            self.ui_state.show_toast(err, Duration::from_secs(3));
+            self.request_redraw();
+        }
+    }
+
+    fn update_windows_integration_feedback(
+        &mut self,
+        res: Result<(), String>,
+        success_msg: &'static str,
+    ) {
+        let status = platform::query_windows_integration_status();
+        if let Some(integ) = &mut self.ui_state.windows_integration {
+            integ.status = status;
+            match res {
+                Ok(()) => {
+                    integ.status_message = Some(success_msg.to_owned());
+                    integ.error_message = None;
+                }
+                Err(err) => {
+                    integ.error_message = Some(err);
+                    integ.status_message = None;
+                }
+            }
+        }
+        self.request_redraw();
+    }
+
     fn handle_file_op_finished(&mut self) {
         let outcomes = {
             let mut lock = self
@@ -2091,6 +2296,70 @@ impl QuicklimeApp {
                             format!("Cannot restore {display_name}: {msg}"),
                             Duration::from_secs(3),
                         );
+                    }
+                },
+                FileOpResultKind::Rename {
+                    old_id,
+                    old_key,
+                    new_name,
+                    result,
+                } => match result {
+                    Ok(new_path) => {
+                        self.ui_state.rename_prompt = None;
+                        let Some(folder) = self.active_folder.clone() else {
+                            continue;
+                        };
+                        let old_len = folder.len();
+                        let old_idx = folder.index_of(&old_id).unwrap_or(self.active_index);
+                        match folder.with_renamed_file(&old_id, &new_path) {
+                            Ok((updated, maybe_new_idx)) => {
+                                let updated_arc = Arc::new(updated);
+                                let source: Arc<dyn ImageSource> = updated_arc.clone();
+                                self.active_folder = Some(updated_arc.clone());
+                                self.ui_state
+                                    .update_entries_preserving_filter(source.entry_summaries());
+                                self.source = Some(source);
+
+                                if let Some(new_idx) = maybe_new_idx {
+                                    if let Some(new_key) =
+                                        cache_key_for(updated_arc.as_ref(), self.source_id, new_idx)
+                                    {
+                                        self.cache.rename_entry(&old_key, new_key);
+                                    }
+                                    self.select_entry(new_idx);
+                                } else {
+                                    self.cache.remove_entry(self.source_id, &old_id);
+                                    if let Some(next_idx) =
+                                        next_index_after_delete(old_idx, old_len)
+                                    {
+                                        self.select_entry(next_idx);
+                                    } else {
+                                        self.enter_empty_folder_state();
+                                    }
+                                }
+                                self.ui_state.show_toast(
+                                    format!("Renamed to {new_name}"),
+                                    Duration::from_secs(2),
+                                );
+                            }
+                            Err(err) => {
+                                self.ui_state.show_toast(
+                                    format!("Renamed file could not be reloaded: {err}"),
+                                    Duration::from_secs(3),
+                                );
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        if let Some(rp) = &mut self.ui_state.rename_prompt {
+                            rp.error_message = Some(err);
+                            rp.request_focus = true;
+                        } else {
+                            self.ui_state.show_toast(
+                                format!("Rename failed: {err}"),
+                                Duration::from_secs(3),
+                            );
+                        }
                     }
                 },
             }
@@ -2386,6 +2655,67 @@ impl QuicklimeApp {
                 UiAction::CopyImage => self.copy_active_image_to_clipboard(),
                 UiAction::PasteImage => self.paste_from_clipboard(),
                 UiAction::StartDragOut => self.request_drag_out(),
+                UiAction::OpenRenameDialog => self.request_open_rename_modal(),
+                UiAction::SubmitRename(new_name) => self.submit_rename(new_name),
+                UiAction::CancelRename => {
+                    self.ui_state.rename_prompt = None;
+                    self.request_redraw();
+                }
+                UiAction::RevealInExplorer => self.reveal_active_in_explorer(),
+                UiAction::OpenWindowsIntegration => {
+                    self.ui_state.windows_integration = Some(WindowsIntegrationState {
+                        status: platform::query_windows_integration_status(),
+                        status_message: None,
+                        error_message: None,
+                    });
+                    self.request_redraw();
+                }
+                UiAction::CloseWindowsIntegration => {
+                    self.ui_state.windows_integration = None;
+                    self.request_redraw();
+                }
+                UiAction::SetImageAssociations(enabled) => {
+                    let res = platform::set_image_associations(enabled);
+                    self.update_windows_integration_feedback(
+                        res,
+                        if enabled {
+                            "Image file associations updated."
+                        } else {
+                            "Image file associations removed."
+                        },
+                    );
+                }
+                UiAction::SetArchiveContextMenu(enabled) => {
+                    let res = platform::set_archive_context_menu(enabled);
+                    self.update_windows_integration_feedback(
+                        res,
+                        if enabled {
+                            "Archive right-click menu enabled."
+                        } else {
+                            "Archive right-click menu removed."
+                        },
+                    );
+                }
+                UiAction::SetFolderContextMenu(enabled) => {
+                    let res = platform::set_folder_context_menu(enabled);
+                    self.update_windows_integration_feedback(
+                        res,
+                        if enabled {
+                            "Folder right-click menu enabled."
+                        } else {
+                            "Folder right-click menu removed."
+                        },
+                    );
+                }
+                UiAction::OpenWindowsDefaultApps => {
+                    if let Err(err) = platform::open_windows_default_apps() {
+                        if let Some(integ) = &mut self.ui_state.windows_integration {
+                            integ.error_message = Some(err);
+                            integ.status_message = None;
+                        }
+                        self.request_redraw();
+                    }
+                }
                 UiAction::DeleteImage => self.request_delete_active(false),
                 UiAction::RestoreLastDeleted => self.request_restore_last_deleted(),
                 UiAction::ConfirmPermanentDelete => self.confirm_permanent_delete(),
@@ -2594,6 +2924,24 @@ impl QuicklimeApp {
             }
             KeyCode::KeyO if !key_event.repeat && self.modifiers.control_key() => {
                 self.request_open_file_dialog();
+                true
+            }
+            KeyCode::KeyE
+                if !key_event.repeat
+                    && self.modifiers.control_key()
+                    && self.modifiers.shift_key()
+                    && !self.modifiers.alt_key() =>
+            {
+                self.reveal_active_in_explorer();
+                true
+            }
+            KeyCode::F2
+                if !key_event.repeat
+                    && !self.modifiers.control_key()
+                    && !self.modifiers.alt_key()
+                    && !self.modifiers.shift_key() =>
+            {
+                self.request_open_rename_modal();
                 true
             }
             KeyCode::Delete
@@ -2813,16 +3161,32 @@ impl ApplicationHandler<AppEvent> for QuicklimeApp {
             ));
         }
 
-        let window = Arc::new(
-            event_loop
-                .create_window(attrs)
-                .expect("failed to create main window"),
-        );
+        let window = match event_loop.create_window(attrs) {
+            Ok(win) => Arc::new(win),
+            Err(err) => {
+                platform::show_fatal_error_dialog(
+                    "Quicklime — Window Error",
+                    &format!("Failed to create application window:\n\n{err}"),
+                );
+                event_loop.exit();
+                return;
+            }
+        };
         if self.settings.window_maximized {
             window.set_maximized(true);
         }
 
-        let gpu = GpuState::new(Arc::clone(&window));
+        let gpu = match GpuState::new(Arc::clone(&window)) {
+            Ok(gpu) => gpu,
+            Err(err) => {
+                platform::show_fatal_error_dialog(
+                    "Quicklime — Graphics Error",
+                    &format!("Failed to initialize graphics device:\n\n{err}"),
+                );
+                event_loop.exit();
+                return;
+            }
+        };
         let max_texture_side = gpu.device.limits().max_texture_dimension_2d as usize;
         let egui_state = egui_winit::State::new(
             self.egui_ctx.clone(),
@@ -3039,6 +3403,30 @@ fn resolve_folder_dir(path: &Path) -> Option<PathBuf> {
             .filter(|p| !p.as_os_str().is_empty())
             .map(Path::to_path_buf)
     }
+}
+
+fn rename_file_if_revision_matches(
+    old_path: &Path,
+    expected: EntryRevision,
+    new_path: &Path,
+) -> Result<(), String> {
+    let sym = std::fs::symlink_metadata(old_path)
+        .map_err(|err| format!("failed to inspect {}: {err}", old_path.display()))?;
+    if sym.is_dir() || std::fs::metadata(old_path).is_ok_and(|m| m.is_dir()) {
+        return Err(format!(
+            "refusing to rename directory: {}",
+            old_path.display()
+        ));
+    }
+    let meta = std::fs::metadata(old_path).unwrap_or(sym);
+    let current = EntryRevision {
+        byte_size: meta.len(),
+        modified: meta.modified().ok(),
+    };
+    if current != expected {
+        return Err("file changed on disk while rename was open; cancelled".to_owned());
+    }
+    platform::rename_file_no_replace(old_path, new_path)
 }
 
 fn delete_permanently_if_revision_matches(

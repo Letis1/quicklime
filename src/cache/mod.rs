@@ -314,6 +314,21 @@ impl ImageCache {
         }
     }
 
+    /// Migrates a cached image entry to a new cache key (e.g. after an in-place rename).
+    pub fn rename_entry(&mut self, old_key: &CacheKey, new_key: CacheKey) {
+        if old_key == &new_key {
+            return;
+        }
+        if let Some(entry) = self.entries.remove(old_key) {
+            if self.latest_key.as_ref() == Some(old_key) {
+                self.latest_key = Some(new_key.clone());
+            }
+            if let Some(replaced) = self.entries.insert(new_key, entry) {
+                self.total_bytes = self.total_bytes.saturating_sub(replaced.bytes);
+            }
+        }
+    }
+
     /// Cancels all queued background decode and prefetch jobs without evicting cached entries.
     pub fn cancel_pending(&mut self) {
         self.shared

@@ -7,13 +7,14 @@ use std::time::Duration;
 
 use windows::Win32::Foundation::{
     CloseHandle, DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, DRAGDROP_S_USEDEFAULTCURSORS, E_ABORT,
-    GlobalFree, HANDLE, HGLOBAL, HWND, INVALID_HANDLE_VALUE, RPC_E_CHANGED_MODE, S_FALSE, S_OK,
-    WAIT_OBJECT_0,
+    ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, GlobalFree, HANDLE, HGLOBAL, HWND,
+    INVALID_HANDLE_VALUE, RPC_E_CHANGED_MODE, S_FALSE, S_OK, WAIT_OBJECT_0,
 };
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OVERLAPPED, FILE_LIST_DIRECTORY,
     FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE,
-    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, ReadDirectoryChangesW,
+    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, MOVE_FILE_FLAGS, MoveFileExW,
+    OPEN_EXISTING, ReadDirectoryChangesW,
 };
 use windows::Win32::System::Com::{
     CLSCTX_ALL, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoCreateInstance, CoInitializeEx,
@@ -31,6 +32,11 @@ use windows::Win32::System::Ole::{
     CF_DIB, CF_DIBV5, CF_HDROP, DROPEFFECT, DROPEFFECT_COPY, DROPEFFECT_NONE, DoDragDrop,
     IDropSource, IDropSource_Impl, OleInitialize, OleUninitialize,
 };
+use windows::Win32::System::Registry::{
+    HKEY, HKEY_CURRENT_USER, KEY_READ, KEY_WRITE, REG_OPTION_NON_VOLATILE, REG_SZ, REG_VALUE_TYPE,
+    RegCloseKey, RegCreateKeyExW, RegDeleteTreeW, RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW,
+    RegSetValueExW,
+};
 use windows::Win32::System::SystemServices::{MK_LBUTTON, MK_RBUTTON, MODIFIERKEYS_FLAGS};
 use windows::Win32::System::Threading::{
     CreateEventW, INFINITE, ResetEvent, SetEvent, WaitForMultipleObjects,
@@ -42,22 +48,29 @@ use windows::Win32::UI::Shell::{
     CMINVOKECOMMANDINFOEX, DragQueryFileW, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOCONFIRMMKDIR,
     FOF_NOERRORUI, FOF_SILENT, FOFX_ADDUNDORECORD, FOFX_EARLYFAILURE, FOFX_RECYCLEONDELETE,
     FOLDERID_RecycleBinFolder, FileOperation, HDROP, IContextMenu, IEnumShellItems, IFileOperation,
-    IFileOperationProgressSink, IFileOperationProgressSink_Impl, IFolderView2, IPersistFolder2,
-    IShellBrowser, IShellItem, IShellWindows, KF_FLAG_DEFAULT, SEE_MASK_FLAG_NO_UI,
-    SEE_MASK_NOASYNC, SEE_MASK_UNICODE, SHCreateItemFromIDList, SHCreateItemFromParsingName,
-    SHGetKnownFolderItem, SID_STopLevelBrowser, SIGDN_FILESYSPATH, SORTCOLUMN, ShellWindows,
+    IFileOperationProgressSink, IFileOperationProgressSink_Impl, IFolderView2, ILCreateFromPathW,
+    ILFree, IPersistFolder2, IShellBrowser, IShellItem, IShellWindows, KF_FLAG_DEFAULT,
+    SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SEE_MASK_UNICODE, SHCNE_ASSOCCHANGED, SHCNF_IDLIST,
+    SHChangeNotify, SHCreateItemFromIDList, SHCreateItemFromParsingName, SHGetKnownFolderItem,
+    SHOpenFolderAndSelectItems, SID_STopLevelBrowser, SIGDN_FILESYSPATH, SORTCOLUMN, ShellExecuteW,
+    ShellWindows,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreatePopupMenu, DestroyMenu, GA_ROOT, GetAncestor, GetForegroundWindow, HMENU,
+    CreatePopupMenu, DestroyMenu, GA_ROOT, GetAncestor, GetForegroundWindow, HMENU, MB_ICONERROR,
+    MB_OK, MessageBoxW, SW_SHOWNORMAL,
 };
 use windows::core::{
     BOOL, GUID, HRESULT, HSTRING, Interface, PCSTR, PCWSTR, PWSTR, Ref, implement, s, w,
 };
 
 use super::{
-    ClipboardContent, DragOutOutcome, RecycleOutcome, RecycledItem, RestoreError, dib_to_rgba,
+    ClipboardContent, DragOutOutcome, RecycleOutcome, RecycledItem, RestoreError,
+    WindowsIntegrationStatus, dib_to_rgba,
 };
-use crate::source::{FolderSortOrder, SortDirection, SortKey};
+use crate::source::{
+    FolderSortOrder, SUPPORTED_ARCHIVE_EXTENSIONS, SUPPORTED_IMAGE_EXTENSIONS, SortDirection,
+    SortKey,
+};
 
 struct OleScope {
     needs_uninit: bool,
@@ -1091,6 +1104,457 @@ impl Drop for WindowsFolderWatcher {
     }
 }
 
+pub fn show_fatal_error_dialog(title: &str, message: &str) {
+    let title_w = HSTRING::from(title);
+    let msg_w = HSTRING::from(message);
+    let _ = unsafe { MessageBoxW(None, &msg_w, &title_w, MB_OK | MB_ICONERROR) };
+}
+
+pub fn rename_file_no_replace(old_path: &Path, new_path: &Path) -> Result<(), String> {
+    let old_abs = strip_verbatim_prefix(
+        &std::path::absolute(old_path)
+            .map_err(|err| format!("failed to resolve source path: {err}"))?,
+    );
+    let new_abs = strip_verbatim_prefix(
+        &std::path::absolute(new_path)
+            .map_err(|err| format!("failed to resolve target path: {err}"))?,
+    );
+    let old_w: Vec<u16> = old_abs.as_os_str().encode_wide().chain(Some(0)).collect();
+    let new_w: Vec<u16> = new_abs.as_os_str().encode_wide().chain(Some(0)).collect();
+
+    unsafe {
+        MoveFileExW(
+            PCWSTR(old_w.as_ptr()),
+            PCWSTR(new_w.as_ptr()),
+            MOVE_FILE_FLAGS(0),
+        )
+    }
+    .map_err(|err| {
+        let code = err.code().0 as u32 & 0xFFFF;
+        if code == 183 || code == 80 {
+            let target_name = new_abs
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("target");
+            format!("A file named \"{target_name}\" already exists.")
+        } else if code == 5 || code == 32 || code == 33 {
+            format!("Access denied or file is locked: {}", old_abs.display())
+        } else {
+            format!("Rename failed: {err}")
+        }
+    })
+}
+
+pub fn reveal_in_explorer(path: &Path) -> Result<(), String> {
+    let abs_path = strip_verbatim_prefix(
+        &std::path::absolute(path).map_err(|err| format!("failed to resolve path: {err}"))?,
+    );
+    let wide: Vec<u16> = abs_path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let _com = ComStaGuard::new()?;
+
+    struct PidlGuard(*mut ITEMIDLIST);
+    impl Drop for PidlGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { ILFree(Some(self.0)) };
+            }
+        }
+    }
+
+    let pidl = PidlGuard(unsafe { ILCreateFromPathW(PCWSTR(wide.as_ptr())) });
+    if pidl.0.is_null() {
+        return Err(format!("could not locate {}", abs_path.display()));
+    }
+    unsafe { SHOpenFolderAndSelectItems(pidl.0, None, 0) }
+        .map_err(|err| format!("failed to open Explorer for {}: {err}", abs_path.display()))
+}
+
+pub fn format_open_command(exe: &Path, arg: &str) -> String {
+    format!("\"{}\" \"{}\"", exe.display(), arg)
+}
+
+pub fn format_icon_location(exe: &Path) -> String {
+    format!("{},0", exe.display())
+}
+
+struct RegKeyGuard(HKEY);
+impl Drop for RegKeyGuard {
+    fn drop(&mut self) {
+        let _ = unsafe { RegCloseKey(self.0) };
+    }
+}
+
+fn reg_create_hkcu(subkey: &str) -> Result<RegKeyGuard, String> {
+    let subkey_w: Vec<u16> = subkey.encode_utf16().chain(Some(0)).collect();
+    let mut hkey = HKEY::default();
+    let status = unsafe {
+        RegCreateKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey_w.as_ptr()),
+            Some(0),
+            None,
+            REG_OPTION_NON_VOLATILE,
+            KEY_WRITE,
+            None,
+            &mut hkey,
+            None,
+        )
+    };
+    if status.is_ok() {
+        Ok(RegKeyGuard(hkey))
+    } else {
+        Err(format!(
+            "failed to create HKCU\\{subkey}: {}",
+            status.to_hresult()
+        ))
+    }
+}
+
+fn reg_set_sz(key: HKEY, name: Option<&str>, val: &str) -> Result<(), String> {
+    let name_w: Option<Vec<u16>> = name.map(|n| n.encode_utf16().chain(Some(0)).collect());
+    let name_ptr = match &name_w {
+        Some(v) => PCWSTR(v.as_ptr()),
+        None => PCWSTR::null(),
+    };
+    let val_w: Vec<u16> = val.encode_utf16().chain(Some(0)).collect();
+    let bytes = unsafe {
+        std::slice::from_raw_parts(
+            val_w.as_ptr().cast::<u8>(),
+            val_w.len() * std::mem::size_of::<u16>(),
+        )
+    };
+    let status = unsafe { RegSetValueExW(key, name_ptr, Some(0), REG_SZ, Some(bytes)) };
+    if status.is_ok() {
+        Ok(())
+    } else {
+        Err(format!("RegSetValueExW failed: {}", status.to_hresult()))
+    }
+}
+
+fn reg_write_hkcu_sz(subkey: &str, name: Option<&str>, val: &str) -> Result<(), String> {
+    let key = reg_create_hkcu(subkey)?;
+    reg_set_sz(key.0, name, val)
+}
+
+fn reg_read_hkcu_sz(subkey: &str, name: Option<&str>) -> Option<String> {
+    let subkey_w: Vec<u16> = subkey.encode_utf16().chain(Some(0)).collect();
+    let mut hkey = HKEY::default();
+    if unsafe {
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey_w.as_ptr()),
+            Some(0),
+            KEY_READ,
+            &mut hkey,
+        )
+    }
+    .is_err()
+    {
+        return None;
+    }
+    let _guard = RegKeyGuard(hkey);
+
+    let name_w: Option<Vec<u16>> = name.map(|n| n.encode_utf16().chain(Some(0)).collect());
+    let name_ptr = match &name_w {
+        Some(v) => PCWSTR(v.as_ptr()),
+        None => PCWSTR::null(),
+    };
+    let mut ty = REG_VALUE_TYPE::default();
+    let mut byte_len = 0u32;
+    if unsafe {
+        RegQueryValueExW(
+            hkey,
+            name_ptr,
+            None,
+            Some(&mut ty),
+            None,
+            Some(&mut byte_len),
+        )
+    }
+    .is_err()
+        || byte_len == 0
+    {
+        return None;
+    }
+    let u16_len = (byte_len as usize).div_ceil(2);
+    let mut buf = vec![0u16; u16_len];
+    if unsafe {
+        RegQueryValueExW(
+            hkey,
+            name_ptr,
+            None,
+            Some(&mut ty),
+            Some(buf.as_mut_ptr().cast::<u8>()),
+            Some(&mut byte_len),
+        )
+    }
+    .is_err()
+    {
+        return None;
+    }
+    let valid_u16 = (byte_len as usize) / 2;
+    let slice = &buf[..valid_u16.min(buf.len())];
+    let trimmed = slice
+        .iter()
+        .position(|&c| c == 0)
+        .map_or(slice, |end| &slice[..end]);
+    Some(String::from_utf16_lossy(trimmed))
+}
+
+fn reg_delete_hkcu_tree(subkey: &str) -> Result<(), String> {
+    let subkey_w: Vec<u16> = subkey.encode_utf16().chain(Some(0)).collect();
+    let status = unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, PCWSTR(subkey_w.as_ptr())) };
+    if status.is_ok() || status == ERROR_FILE_NOT_FOUND || status == ERROR_PATH_NOT_FOUND {
+        Ok(())
+    } else {
+        Err(format!(
+            "failed to remove HKCU\\{subkey}: {}",
+            status.to_hresult()
+        ))
+    }
+}
+
+fn reg_delete_hkcu_value(subkey: &str, name: &str) -> Result<(), String> {
+    let subkey_w: Vec<u16> = subkey.encode_utf16().chain(Some(0)).collect();
+    let mut hkey = HKEY::default();
+    let open_status = unsafe {
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey_w.as_ptr()),
+            Some(0),
+            KEY_WRITE,
+            &mut hkey,
+        )
+    };
+    if open_status == ERROR_FILE_NOT_FOUND || open_status == ERROR_PATH_NOT_FOUND {
+        return Ok(());
+    }
+    if open_status.is_err() {
+        return Err(format!(
+            "failed to open HKCU\\{subkey}: {}",
+            open_status.to_hresult()
+        ));
+    }
+    let _guard = RegKeyGuard(hkey);
+    let name_w: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
+    let status = unsafe { RegDeleteValueW(hkey, PCWSTR(name_w.as_ptr())) };
+    if status.is_ok() || status == ERROR_FILE_NOT_FOUND {
+        Ok(())
+    } else {
+        Err(format!(
+            "failed to remove value HKCU\\{subkey}\\{name}: {}",
+            status.to_hresult()
+        ))
+    }
+}
+
+fn current_exe_clean() -> Result<PathBuf, String> {
+    let exe = std::env::current_exe()
+        .map_err(|err| format!("failed to locate current executable: {err}"))?;
+    Ok(strip_verbatim_prefix(&exe))
+}
+
+pub fn query_windows_integration_status() -> WindowsIntegrationStatus {
+    let exe_clean = current_exe_clean().unwrap_or_default();
+    let exe_path = exe_clean.display().to_string();
+    let expected_1 = format_open_command(&exe_clean, "%1");
+
+    let img_cmd = reg_read_hkcu_sz(r"Software\Classes\Quicklime.png\shell\open\command", None);
+    let reg_app = reg_read_hkcu_sz(r"Software\RegisteredApplications", Some("Quicklime"));
+    let images_registered = img_cmd.is_some() && reg_app.is_some();
+    let images_path_matches = img_cmd
+        .as_deref()
+        .is_some_and(|c| c.eq_ignore_ascii_case(&expected_1));
+
+    let arch_cmd = reg_read_hkcu_sz(
+        r"Software\Classes\SystemFileAssociations\.zip\shell\Quicklime\command",
+        None,
+    );
+    let archive_menu_registered = arch_cmd.is_some();
+    let archive_menu_path_matches = arch_cmd
+        .as_deref()
+        .is_some_and(|c| c.eq_ignore_ascii_case(&expected_1));
+
+    let folder_cmd = reg_read_hkcu_sz(r"Software\Classes\Directory\shell\Quicklime\command", None);
+    let folder_menu_registered = folder_cmd.is_some();
+    let folder_menu_path_matches = folder_cmd
+        .as_deref()
+        .is_some_and(|c| c.eq_ignore_ascii_case(&expected_1));
+
+    WindowsIntegrationStatus {
+        exe_path,
+        images_registered,
+        images_path_matches,
+        archive_menu_registered,
+        archive_menu_path_matches,
+        folder_menu_registered,
+        folder_menu_path_matches,
+    }
+}
+
+pub fn set_image_associations(enabled: bool) -> Result<(), String> {
+    if enabled {
+        let exe = current_exe_clean()?;
+        let open_cmd = format_open_command(&exe, "%1");
+        let icon_loc = format_icon_location(&exe);
+
+        reg_write_hkcu_sz(
+            r"Software\Quicklime\Capabilities",
+            Some("ApplicationName"),
+            "Quicklime",
+        )?;
+        reg_write_hkcu_sz(
+            r"Software\Quicklime\Capabilities",
+            Some("ApplicationDescription"),
+            "Fast darkroom image & archive viewer",
+        )?;
+        reg_write_hkcu_sz(
+            r"Software\RegisteredApplications",
+            Some("Quicklime"),
+            r"Software\Quicklime\Capabilities",
+        )?;
+
+        reg_write_hkcu_sz(
+            r"Software\Classes\Applications\quicklime.exe",
+            Some("FriendlyAppName"),
+            "Quicklime",
+        )?;
+        reg_write_hkcu_sz(
+            r"Software\Classes\Applications\quicklime.exe\shell\open\command",
+            None,
+            &open_cmd,
+        )?;
+
+        for &ext in SUPPORTED_IMAGE_EXTENSIONS {
+            let prog_id = format!("Quicklime.{ext}");
+            let prog_key = format!(r"Software\Classes\{prog_id}");
+            let upper = ext.to_ascii_uppercase();
+            reg_write_hkcu_sz(&prog_key, None, &format!("{upper} Image (Quicklime)"))?;
+            reg_write_hkcu_sz(&format!(r"{prog_key}\DefaultIcon"), None, &icon_loc)?;
+            reg_write_hkcu_sz(&format!(r"{prog_key}\shell\open\command"), None, &open_cmd)?;
+            reg_write_hkcu_sz(
+                &format!(r"Software\Classes\.{ext}\OpenWithProgids"),
+                Some(&prog_id),
+                "",
+            )?;
+            reg_write_hkcu_sz(
+                r"Software\Classes\Applications\quicklime.exe\SupportedTypes",
+                Some(&format!(".{ext}")),
+                "",
+            )?;
+            reg_write_hkcu_sz(
+                r"Software\Quicklime\Capabilities\FileAssociations",
+                Some(&format!(".{ext}")),
+                &prog_id,
+            )?;
+        }
+    } else {
+        reg_delete_hkcu_value(r"Software\RegisteredApplications", "Quicklime")?;
+        reg_delete_hkcu_tree(r"Software\Quicklime\Capabilities")?;
+        reg_delete_hkcu_tree(r"Software\Classes\Applications\quicklime.exe")?;
+        for &ext in SUPPORTED_IMAGE_EXTENSIONS {
+            let prog_id = format!("Quicklime.{ext}");
+            reg_delete_hkcu_tree(&format!(r"Software\Classes\{prog_id}"))?;
+            reg_delete_hkcu_value(
+                &format!(r"Software\Classes\.{ext}\OpenWithProgids"),
+                &prog_id,
+            )?;
+        }
+    }
+
+    unsafe { SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None) };
+    Ok(())
+}
+
+pub fn set_archive_context_menu(enabled: bool) -> Result<(), String> {
+    if enabled {
+        let exe = current_exe_clean()?;
+        let open_cmd = format_open_command(&exe, "%1");
+        let icon_loc = format_icon_location(&exe);
+        for &ext in SUPPORTED_ARCHIVE_EXTENSIONS {
+            let shell_key =
+                format!(r"Software\Classes\SystemFileAssociations\.{ext}\shell\Quicklime");
+            reg_write_hkcu_sz(&shell_key, None, "Open with Quicklime")?;
+            reg_write_hkcu_sz(&shell_key, Some("Icon"), &icon_loc)?;
+            reg_write_hkcu_sz(&format!(r"{shell_key}\command"), None, &open_cmd)?;
+        }
+    } else {
+        for &ext in SUPPORTED_ARCHIVE_EXTENSIONS {
+            reg_delete_hkcu_tree(&format!(
+                r"Software\Classes\SystemFileAssociations\.{ext}\shell\Quicklime"
+            ))?;
+        }
+    }
+
+    unsafe { SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None) };
+    Ok(())
+}
+
+pub fn set_folder_context_menu(enabled: bool) -> Result<(), String> {
+    if enabled {
+        let exe = current_exe_clean()?;
+        let cmd_item = format_open_command(&exe, "%1");
+        let cmd_bg = format_open_command(&exe, "%V");
+        let icon_loc = format_icon_location(&exe);
+
+        reg_write_hkcu_sz(
+            r"Software\Classes\Directory\shell\Quicklime",
+            None,
+            "Open in Quicklime",
+        )?;
+        reg_write_hkcu_sz(
+            r"Software\Classes\Directory\shell\Quicklime",
+            Some("Icon"),
+            &icon_loc,
+        )?;
+        reg_write_hkcu_sz(
+            r"Software\Classes\Directory\shell\Quicklime\command",
+            None,
+            &cmd_item,
+        )?;
+
+        reg_write_hkcu_sz(
+            r"Software\Classes\Directory\Background\shell\Quicklime",
+            None,
+            "Open in Quicklime",
+        )?;
+        reg_write_hkcu_sz(
+            r"Software\Classes\Directory\Background\shell\Quicklime",
+            Some("Icon"),
+            &icon_loc,
+        )?;
+        reg_write_hkcu_sz(
+            r"Software\Classes\Directory\Background\shell\Quicklime\command",
+            None,
+            &cmd_bg,
+        )?;
+    } else {
+        reg_delete_hkcu_tree(r"Software\Classes\Directory\shell\Quicklime")?;
+        reg_delete_hkcu_tree(r"Software\Classes\Directory\Background\shell\Quicklime")?;
+    }
+
+    unsafe { SHChangeNotify(SHCNE_ASSOCCHANGED, SHCNF_IDLIST, None, None) };
+    Ok(())
+}
+
+pub fn open_windows_default_apps() -> Result<(), String> {
+    let hinst = unsafe {
+        ShellExecuteW(
+            None,
+            w!("open"),
+            w!("ms-settings:defaultapps"),
+            None,
+            None,
+            SW_SHOWNORMAL,
+        )
+    };
+    if (hinst.0 as usize) > 32 {
+        Ok(())
+    } else {
+        Err("could not open Windows Default Apps settings".to_owned())
+    }
+}
+
 fn watcher_loop(
     dir_handle: SendHandle,
     stop_event: SendHandle,
@@ -1488,6 +1952,59 @@ mod tests {
         assert_eq!(
             std::fs::read(&file_path).expect("read restored file"),
             payload
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn rename_file_no_replace_allows_case_only_and_rejects_collisions() {
+        use super::{format_icon_location, format_open_command, rename_file_no_replace};
+
+        let unique = format!(
+            "quicklime_rename_win_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        let dir = std::env::temp_dir().join(unique);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+
+        let upper = dir.join("Photo_01.PNG");
+        let lower = dir.join("photo_01.png");
+        std::fs::write(&upper, b"image-bytes").expect("write upper");
+        rename_file_no_replace(&upper, &lower).expect("case-only rename should succeed");
+
+        let exact_names: Vec<String> = std::fs::read_dir(&dir)
+            .expect("read_dir")
+            .filter_map(|e| e.ok())
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(exact_names, vec!["photo_01.png".to_owned()]);
+
+        let other = dir.join("existing.png");
+        std::fs::write(&other, b"do-not-clobber").expect("write existing");
+        let collision = rename_file_no_replace(&lower, &other);
+        assert!(collision.is_err(), "collision must be rejected atomically");
+        assert_eq!(
+            std::fs::read(&other).expect("existing untouched"),
+            b"do-not-clobber"
+        );
+        assert_eq!(
+            std::fs::read(&lower).expect("source untouched"),
+            b"image-bytes"
+        );
+
+        let exe = Path::new(r"C:\Apps\Quicklime\quicklime.exe");
+        assert_eq!(
+            format_open_command(exe, "%1"),
+            r#""C:\Apps\Quicklime\quicklime.exe" "%1""#
+        );
+        assert_eq!(
+            format_icon_location(exe),
+            r"C:\Apps\Quicklime\quicklime.exe,0"
         );
 
         let _ = std::fs::remove_dir_all(&dir);

@@ -11,6 +11,8 @@ use egui::{
 };
 
 use self::icons::{Icon, draw_icon, icon_button, pill_toggle_button};
+use crate::ops::{filename_stem_char_len, validate_rename_filename};
+use crate::platform::WindowsIntegrationStatus;
 use crate::render::ZoomMode;
 use crate::settings::{
     FILES_SIDEBAR_DEFAULT_WIDTH, FILES_SIDEBAR_MAX_WIDTH, FILES_SIDEBAR_MIN_WIDTH,
@@ -18,6 +20,7 @@ use crate::settings::{
 };
 use crate::source::{
     EntryId, EntryRevision, EntrySummary, FolderSortOrder, SortDirection, SortKey,
+    is_supported_image_extension,
 };
 
 // Layered darkroom surface & text palette.
@@ -51,6 +54,16 @@ pub enum UiAction {
     CopyImage,
     PasteImage,
     StartDragOut,
+    OpenRenameDialog,
+    SubmitRename(String),
+    CancelRename,
+    RevealInExplorer,
+    OpenWindowsIntegration,
+    CloseWindowsIntegration,
+    SetImageAssociations(bool),
+    SetArchiveContextMenu(bool),
+    SetFolderContextMenu(bool),
+    OpenWindowsDefaultApps,
     DeleteImage,
     RestoreLastDeleted,
     ConfirmPermanentDelete,
@@ -110,6 +123,26 @@ pub struct PasswordPromptState {
     pub resume_entry_index: Option<usize>,
 }
 
+/// Modal prompt state for renaming the active disk-backed image file.
+#[derive(Debug, Clone)]
+pub struct RenameState {
+    pub entry_id: EntryId,
+    pub expected_revision: EntryRevision,
+    pub old_path: PathBuf,
+    pub old_name: String,
+    pub new_name: String,
+    pub error_message: Option<String>,
+    pub request_focus: bool,
+}
+
+/// Modal state for managing per-user Windows Shell integrations.
+#[derive(Debug, Clone)]
+pub struct WindowsIntegrationState {
+    pub status: WindowsIntegrationStatus,
+    pub status_message: Option<String>,
+    pub error_message: Option<String>,
+}
+
 /// Pre-flattened tree node used by the virtualized `Files` inspector drawer.
 #[derive(Debug, Clone)]
 pub enum FileTreeNode {
@@ -167,6 +200,7 @@ pub struct UiState {
     pub anim_playing: bool,
     pub anim_is_multi_page: bool,
     pub can_delete_entry: bool,
+    pub can_rename_entry: bool,
     pub can_resort: bool,
     pub sort_order: FolderSortOrder,
     pub match_explorer_sort: bool,
@@ -177,6 +211,8 @@ pub struct UiState {
     pub context_menu_pos: Option<Pos2>,
     pub password_prompt: Option<PasswordPromptState>,
     pub delete_confirm: Option<DeleteConfirmState>,
+    pub rename_prompt: Option<RenameState>,
+    pub windows_integration: Option<WindowsIntegrationState>,
 }
 
 impl Default for UiState {
@@ -219,6 +255,7 @@ impl Default for UiState {
             anim_playing: false,
             anim_is_multi_page: false,
             can_delete_entry: false,
+            can_rename_entry: false,
             can_resort: false,
             sort_order: FolderSortOrder::default(),
             match_explorer_sort: true,
@@ -229,6 +266,8 @@ impl Default for UiState {
             context_menu_pos: None,
             password_prompt: None,
             delete_confirm: None,
+            rename_prompt: None,
+            windows_integration: None,
         }
     }
 }
@@ -236,7 +275,10 @@ impl Default for UiState {
 impl UiState {
     /// Returns true when a modal overlay is currently open.
     pub fn has_modal(&self) -> bool {
-        self.password_prompt.is_some() || self.delete_confirm.is_some()
+        self.password_prompt.is_some()
+            || self.delete_confirm.is_some()
+            || self.rename_prompt.is_some()
+            || self.windows_integration.is_some()
     }
 
     /// Replaces the entry list and invalidates the lazy `Files` drawer tree cache.
@@ -753,6 +795,8 @@ pub fn build_ui(ui: &mut egui::Ui, state: &mut UiState) -> UiFrameOutput {
     build_context_menu_overlay(ui, state, &mut actions);
     build_password_modal(ui, state, &mut actions);
     build_delete_confirm_modal(ui, state, &mut actions);
+    build_rename_modal(ui, state, &mut actions);
+    build_windows_integration_modal(ui, state, &mut actions);
 
     UiFrameOutput {
         central_rect,
@@ -1605,6 +1649,10 @@ fn build_more_popover(ui: &mut egui::Ui, state: &UiState, actions: &mut Vec<UiAc
     let has_image = state.image_dimensions.is_some();
     let can_delete_now =
         state.can_delete_entry && state.entry_count > 0 && state.file_op_label.is_none();
+    let can_rename_now =
+        state.can_rename_entry && state.entry_count > 0 && state.file_op_label.is_none();
+    let can_reveal = state.active_path.is_some()
+        || (state.archive_format.is_some() && state.source_label.is_some());
 
     if menu_action_row(ui, MENU_WIDTH, "Open File...", "Ctrl+O", true, false).clicked() {
         actions.push(UiAction::OpenFileDialog);
@@ -1628,6 +1676,23 @@ fn build_more_popover(ui: &mut egui::Ui, state: &UiState, actions: &mut Vec<UiAc
 
     if menu_action_row(ui, MENU_WIDTH, "Copy Image", "Ctrl+C", has_image, false).clicked() {
         actions.push(UiAction::CopyImage);
+        ui.close();
+    }
+    if menu_action_row(
+        ui,
+        MENU_WIDTH,
+        "Reveal in Explorer",
+        "Ctrl+Shift+E",
+        can_reveal,
+        false,
+    )
+    .clicked()
+    {
+        actions.push(UiAction::RevealInExplorer);
+        ui.close();
+    }
+    if menu_action_row(ui, MENU_WIDTH, "Rename...", "F2", can_rename_now, false).clicked() {
+        actions.push(UiAction::OpenRenameDialog);
         ui.close();
     }
     if menu_action_row(
@@ -1689,6 +1754,22 @@ fn build_more_popover(ui: &mut egui::Ui, state: &UiState, actions: &mut Vec<UiAc
         ui.add_space(2.0);
         build_sort_strip(ui, MENU_WIDTH, state, actions);
     }
+
+    ui.separator();
+
+    if menu_action_row(ui, MENU_WIDTH, "Windows Integration...", "", true, false).clicked() {
+        actions.push(UiAction::OpenWindowsIntegration);
+        ui.close();
+    }
+    ui.add_space(2.0);
+    ui.horizontal(|ui| {
+        ui.add_space(8.0);
+        ui.label(
+            egui::RichText::new(concat!("Quicklime ", env!("QUICKLIME_VERSION")))
+                .small()
+                .color(TEXT_MUTED),
+        );
+    });
 }
 
 fn build_context_menu_overlay(ui: &egui::Ui, state: &mut UiState, actions: &mut Vec<UiAction>) {
@@ -1708,6 +1789,10 @@ fn build_context_menu_overlay(ui: &egui::Ui, state: &mut UiState, actions: &mut 
     let has_image = state.image_dimensions.is_some();
     let can_delete_now =
         state.can_delete_entry && state.entry_count > 0 && state.file_op_label.is_none();
+    let can_rename_now =
+        state.can_rename_entry && state.entry_count > 0 && state.file_op_label.is_none();
+    let can_reveal = state.active_path.is_some()
+        || (state.archive_format.is_some() && state.source_label.is_some());
     let copy_loc = state.copyable_location();
     let undo_name = state.undo_delete_name.clone();
     let mut copied_path_toast = false;
@@ -1764,9 +1849,28 @@ fn build_context_menu_overlay(ui: &egui::Ui, state: &mut UiState, actions: &mut 
                         copied_path_toast = true;
                         close_menu = true;
                     }
+                    if menu_action_row(
+                        ui,
+                        MENU_WIDTH,
+                        "Reveal in Explorer",
+                        "Ctrl+Shift+E",
+                        can_reveal,
+                        false,
+                    )
+                    .clicked()
+                    {
+                        actions.push(UiAction::RevealInExplorer);
+                        close_menu = true;
+                    }
 
                     ui.separator();
 
+                    if menu_action_row(ui, MENU_WIDTH, "Rename...", "F2", can_rename_now, false)
+                        .clicked()
+                    {
+                        actions.push(UiAction::OpenRenameDialog);
+                        close_menu = true;
+                    }
                     if menu_action_row(
                         ui,
                         MENU_WIDTH,
@@ -3132,6 +3236,345 @@ fn build_delete_confirm_modal(ui: &egui::Ui, state: &mut UiState, actions: &mut 
     } else if confirm_now {
         actions.push(UiAction::ConfirmPermanentDelete);
     }
+}
+
+fn build_rename_modal(ui: &egui::Ui, state: &mut UiState, actions: &mut Vec<UiAction>) {
+    let Some(rename) = &mut state.rename_prompt else {
+        return;
+    };
+
+    let screen_rect = ui.ctx().content_rect();
+    egui::Area::new(ui.scope_id().with("rename_backdrop"))
+        .order(egui::Order::Middle)
+        .fade_in(false)
+        .fixed_pos(screen_rect.min)
+        .interactable(true)
+        .show(ui.ctx(), |ui| {
+            let (rect, _) = ui.allocate_exact_size(screen_rect.size(), Sense::click());
+            ui.painter()
+                .rect_filled(rect, 0.0, Color32::from_rgba_unmultiplied(0, 0, 0, 165));
+        });
+
+    let mut submit_now = false;
+    let mut cancel_now = false;
+    let busy = state.file_op_label.is_some();
+
+    egui::Area::new(ui.scope_id().with("rename_modal"))
+        .order(egui::Order::Foreground)
+        .fade_in(false)
+        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+        .show(ui.ctx(), |ui| {
+            Frame::window(ui.style())
+                .fill(POPUP_BG)
+                .stroke(Stroke::new(1.0, BORDER_STRONG))
+                .corner_radius(CornerRadius::same(10))
+                .inner_margin(Margin::same(18))
+                .show(ui, |ui| {
+                    ui.set_width(380.0);
+                    ui.label(egui::RichText::new("Rename File").strong().color(TEXT_PRIMARY));
+                    ui.separator();
+                    ui.add_space(8.0);
+
+                    let mut output = egui::TextEdit::singleline(&mut rename.new_name)
+                        .desired_width(f32::INFINITY)
+                        .show(ui);
+                    if rename.request_focus {
+                        output.response.request_focus();
+                        let stem_len = filename_stem_char_len(&rename.new_name);
+                        output
+                            .state
+                            .cursor
+                            .set_char_range(Some(egui::text::CCursorRange::two(
+                                egui::text::CCursor::new(0),
+                                egui::text::CCursor::new(stem_len),
+                            )));
+                        output.state.store(ui.ctx(), output.response.id);
+                        rename.request_focus = false;
+                    }
+                    if output.response.changed() {
+                        rename.error_message = None;
+                    }
+
+                    if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                        cancel_now = true;
+                    }
+
+                    let validation = validate_rename_filename(&rename.new_name);
+                    if let Err(msg) = &validation {
+                        if !rename.new_name.is_empty() {
+                            ui.add_space(6.0);
+                            ui.colored_label(Color32::from_rgb(235, 118, 118), msg);
+                        }
+                    } else if let Some(err) = &rename.error_message {
+                        ui.add_space(6.0);
+                        ui.colored_label(Color32::from_rgb(235, 118, 118), err);
+                    } else {
+                        let new_ext = Path::new(&rename.new_name)
+                            .extension()
+                            .and_then(|e| e.to_str());
+                        if !new_ext.is_some_and(is_supported_image_extension) {
+                            ui.add_space(6.0);
+                            ui.colored_label(
+                                Color32::from_rgb(235, 185, 95),
+                                "Extension is not a supported image type; file will leave the viewer list.",
+                            );
+                        }
+                    }
+
+                    ui.add_space(12.0);
+                    ui.horizontal(|ui| {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let can_submit = !busy && validation.is_ok();
+                            if ui
+                                .add_enabled(can_submit, egui::Button::new("Rename"))
+                                .clicked()
+                            {
+                                submit_now = true;
+                            }
+                            let cancel_resp = ui.button("Cancel");
+                            if cancel_resp.clicked() {
+                                cancel_now = true;
+                            } else if !cancel_resp.has_focus()
+                                && can_submit
+                                && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                            {
+                                submit_now = true;
+                            }
+                        });
+                    });
+                });
+        });
+
+    if cancel_now {
+        actions.push(UiAction::CancelRename);
+    } else if submit_now {
+        actions.push(UiAction::SubmitRename(rename.new_name.clone()));
+    }
+}
+
+fn build_windows_integration_modal(
+    ui: &egui::Ui,
+    state: &mut UiState,
+    actions: &mut Vec<UiAction>,
+) {
+    let Some(integ) = &state.windows_integration else {
+        return;
+    };
+
+    let screen_rect = ui.ctx().content_rect();
+    egui::Area::new(ui.scope_id().with("windows_integration_backdrop"))
+        .order(egui::Order::Middle)
+        .fade_in(false)
+        .fixed_pos(screen_rect.min)
+        .interactable(true)
+        .show(ui.ctx(), |ui| {
+            let (rect, _) = ui.allocate_exact_size(screen_rect.size(), Sense::click());
+            ui.painter()
+                .rect_filled(rect, 0.0, Color32::from_rgba_unmultiplied(0, 0, 0, 165));
+        });
+
+    let mut close_now = ui.input(|i| i.key_pressed(egui::Key::Escape));
+
+    egui::Area::new(ui.scope_id().with("windows_integration_modal"))
+        .order(egui::Order::Foreground)
+        .fade_in(false)
+        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+        .show(ui.ctx(), |ui| {
+            Frame::window(ui.style())
+                .fill(POPUP_BG)
+                .stroke(Stroke::new(1.0, BORDER_STRONG))
+                .corner_radius(CornerRadius::same(10))
+                .inner_margin(Margin::same(18))
+                .show(ui, |ui| {
+                    ui.set_width(450.0);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new("Windows Integration")
+                                .strong()
+                                .color(TEXT_PRIMARY),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if icon_button(ui, Icon::Close, Vec2::splat(22.0), false, true, "Close")
+                                .clicked()
+                            {
+                                close_now = true;
+                            }
+                            ui.label(
+                                egui::RichText::new(env!("QUICKLIME_VERSION"))
+                                    .small()
+                                    .color(TEXT_MUTED),
+                            );
+                        });
+                    });
+                    ui.separator();
+                    ui.add_space(6.0);
+
+                    if !integ.status.exe_path.is_empty() {
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(&integ.status.exe_path)
+                                    .monospace()
+                                    .small()
+                                    .color(TEXT_MUTED),
+                            )
+                            .truncate(),
+                        );
+                        ui.add_space(8.0);
+                    }
+
+                    // 1. Image File Associations
+                    integration_card(
+                        ui,
+                        "Image File Associations",
+                        "Registers HKCU Open With & Default Apps entries for supported image formats.",
+                        integ.status.images_registered,
+                        integ.status.images_path_matches,
+                        |ui| {
+                            if integ.status.images_registered && !integ.status.images_path_matches {
+                                if ui.button("Update Path").clicked() {
+                                    actions.push(UiAction::SetImageAssociations(true));
+                                }
+                                if ui.button("Remove").clicked() {
+                                    actions.push(UiAction::SetImageAssociations(false));
+                                }
+                            } else if integ.status.images_registered {
+                                if ui.button("Open Default Apps").clicked() {
+                                    actions.push(UiAction::OpenWindowsDefaultApps);
+                                }
+                                if ui.button("Remove").clicked() {
+                                    actions.push(UiAction::SetImageAssociations(false));
+                                }
+                            } else {
+                                if ui.button("Register").clicked() {
+                                    actions.push(UiAction::SetImageAssociations(true));
+                                }
+                            }
+                        },
+                    );
+                    ui.add_space(8.0);
+
+                    // 2. Archive Context Menu (WinRAR-safe)
+                    integration_card(
+                        ui,
+                        "Archive Right-Click Menu",
+                        "Adds \"Open with Quicklime\" for .zip, .cbz, .7z, .cb7, .rar, .cbr without altering WinRAR/default handlers.",
+                        integ.status.archive_menu_registered,
+                        integ.status.archive_menu_path_matches,
+                        |ui| {
+                            if integ.status.archive_menu_registered
+                                && !integ.status.archive_menu_path_matches
+                            {
+                                if ui.button("Update Path").clicked() {
+                                    actions.push(UiAction::SetArchiveContextMenu(true));
+                                }
+                                if ui.button("Remove").clicked() {
+                                    actions.push(UiAction::SetArchiveContextMenu(false));
+                                }
+                            } else if integ.status.archive_menu_registered {
+                                if ui.button("Remove").clicked() {
+                                    actions.push(UiAction::SetArchiveContextMenu(false));
+                                }
+                            } else if ui.button("Enable").clicked() {
+                                actions.push(UiAction::SetArchiveContextMenu(true));
+                            }
+                        },
+                    );
+                    ui.add_space(8.0);
+
+                    // 3. Folder Context Menu
+                    integration_card(
+                        ui,
+                        "Folder Right-Click Menu",
+                        "Adds \"Open in Quicklime\" to folders and folder backgrounds.",
+                        integ.status.folder_menu_registered,
+                        integ.status.folder_menu_path_matches,
+                        |ui| {
+                            if integ.status.folder_menu_registered
+                                && !integ.status.folder_menu_path_matches
+                            {
+                                if ui.button("Update Path").clicked() {
+                                    actions.push(UiAction::SetFolderContextMenu(true));
+                                }
+                                if ui.button("Remove").clicked() {
+                                    actions.push(UiAction::SetFolderContextMenu(false));
+                                }
+                            } else if integ.status.folder_menu_registered {
+                                if ui.button("Remove").clicked() {
+                                    actions.push(UiAction::SetFolderContextMenu(false));
+                                }
+                            } else if ui.button("Enable").clicked() {
+                                actions.push(UiAction::SetFolderContextMenu(true));
+                            }
+                        },
+                    );
+
+                    if let Some(err) = &integ.error_message {
+                        ui.add_space(8.0);
+                        ui.colored_label(Color32::from_rgb(235, 118, 118), err);
+                    } else if let Some(msg) = &integ.status_message {
+                        ui.add_space(8.0);
+                        ui.label(egui::RichText::new(msg).color(ACCENT));
+                    }
+
+                    ui.add_space(12.0);
+                    ui.horizontal(|ui| {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if ui.button("Done").clicked() {
+                                close_now = true;
+                            }
+                        });
+                    });
+                });
+        });
+
+    if close_now {
+        actions.push(UiAction::CloseWindowsIntegration);
+    }
+}
+
+fn integration_card(
+    ui: &mut egui::Ui,
+    title: &str,
+    description: &str,
+    registered: bool,
+    path_matches: bool,
+    add_buttons: impl FnOnce(&mut egui::Ui),
+) {
+    Frame::NONE
+        .fill(WELL_BG)
+        .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+        .corner_radius(CornerRadius::same(8))
+        .inner_margin(Margin::same(10))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new(title).strong().color(TEXT_PRIMARY));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    let (badge, color) = if registered && path_matches {
+                        ("Active", ACCENT)
+                    } else if registered {
+                        ("Path Differs", Color32::from_rgb(235, 185, 95))
+                    } else {
+                        ("Off", TEXT_MUTED)
+                    };
+                    ui.label(egui::RichText::new(badge).small().color(color));
+                });
+            });
+            ui.add_space(4.0);
+            ui.add(
+                egui::Label::new(
+                    egui::RichText::new(description)
+                        .small()
+                        .color(TEXT_SECONDARY),
+                )
+                .wrap(),
+            );
+            ui.add_space(8.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
+                add_buttons(ui);
+            });
+        });
 }
 
 /// Formats a byte count into a compact human-readable size string.
