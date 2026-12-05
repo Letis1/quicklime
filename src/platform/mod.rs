@@ -225,6 +225,19 @@ pub fn rename_file_no_replace(old_path: &Path, new_path: &Path) -> Result<(), St
     }
 }
 
+/// Atomically moves `tmp_path` onto `target_path`, replacing any existing file at `target_path`.
+pub fn replace_file_atomic(tmp_path: &Path, target_path: &Path) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        windows::replace_file_atomic(tmp_path, target_path)
+    }
+    #[cfg(not(windows))]
+    {
+        std::fs::rename(tmp_path, target_path)
+            .map_err(|err| format!("failed to replace {}: {err}", target_path.display()))
+    }
+}
+
 /// Opens the system file manager with `path` selected.
 pub fn reveal_in_explorer(path: &Path) -> Result<(), String> {
     #[cfg(windows)]

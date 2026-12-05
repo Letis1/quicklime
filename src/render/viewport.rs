@@ -125,6 +125,83 @@ pub fn zoom_around_cursor(
     ]
 }
 
+/// Logical-coordinate mapping between image pixels and the rendered viewport quad.
+#[derive(Debug, Clone, Copy)]
+pub struct ImageScreenMapping {
+    pub image_min: [f32; 2],
+    pub zoom_logical: f32,
+    #[allow(dead_code)]
+    pub image_size: [u32; 2],
+}
+
+impl ImageScreenMapping {
+    /// Converts image-pixel coordinates `(ix, iy)` into logical screen coordinates.
+    pub fn image_to_screen(self, ix: f32, iy: f32) -> [f32; 2] {
+        [
+            self.image_min[0] + ix * self.zoom_logical,
+            self.image_min[1] + iy * self.zoom_logical,
+        ]
+    }
+
+    /// Converts logical screen coordinates `(sx, sy)` into image-pixel coordinates.
+    pub fn screen_to_image(self, sx: f32, sy: f32) -> [f32; 2] {
+        if self.zoom_logical <= 0.0 {
+            return [0.0, 0.0];
+        }
+        [
+            (sx - self.image_min[0]) / self.zoom_logical,
+            (sy - self.image_min[1]) / self.zoom_logical,
+        ]
+    }
+}
+
+/// Computes the exact logical screen mapping matching `viewport.wgsl` projection and snapping.
+pub fn compute_image_screen_mapping(
+    viewport_rect: ViewportRect,
+    pixels_per_point: f32,
+    image_size: [u32; 2],
+    zoom_mode: ZoomMode,
+    pan_offset: [f32; 2],
+    smooth: bool,
+) -> Option<ImageScreenMapping> {
+    if !viewport_rect.is_valid()
+        || image_size[0] == 0
+        || image_size[1] == 0
+        || !pixels_per_point.is_finite()
+        || pixels_per_point <= 0.0
+    {
+        return None;
+    }
+
+    let vp_size = [viewport_rect.width, viewport_rect.height];
+    let zoom = compute_effective_zoom(zoom_mode, image_size, vp_size);
+    let clamped_pan = clamp_pan(pan_offset, image_size, vp_size, zoom);
+
+    let center_x = vp_size[0] as f32 * 0.5 + clamped_pan[0];
+    let center_y = vp_size[1] as f32 * 0.5 + clamped_pan[1];
+    let scaled_w = image_size[0] as f32 * zoom;
+    let scaled_h = image_size[1] as f32 * zoom;
+    let raw_left = center_x - scaled_w * 0.5;
+    let raw_top = center_y - scaled_h * 0.5;
+
+    let is_one_to_one = (zoom - 1.0).abs() < 0.0001;
+    let (local_left, local_top) = if is_one_to_one || !smooth {
+        ((raw_left + 0.5).floor(), (raw_top + 0.5).floor())
+    } else {
+        (raw_left, raw_top)
+    };
+
+    let phys_min_x = viewport_rect.x as f32 + local_left;
+    let phys_min_y = viewport_rect.y as f32 + local_top;
+    let inv_ppp = 1.0 / pixels_per_point;
+
+    Some(ImageScreenMapping {
+        image_min: [phys_min_x * inv_ppp, phys_min_y * inv_ppp],
+        zoom_logical: zoom * inv_ppp,
+        image_size,
+    })
+}
+
 /// Fits `(width, height)` within `max_dim` while preserving aspect ratio.
 pub fn fit_texture_dimensions(width: u32, height: u32, max_dim: u32) -> (u32, u32) {
     if max_dim == 0 {
@@ -647,8 +724,8 @@ impl ViewportRenderer {
 #[cfg(test)]
 mod tests {
     use super::{
-        ZoomMode, compute_effective_zoom, fit_texture_dimensions, prepare_texture_pixels,
-        zoom_around_cursor,
+        ViewportRect, ZoomMode, compute_effective_zoom, compute_image_screen_mapping,
+        fit_texture_dimensions, prepare_texture_pixels, zoom_around_cursor,
     };
 
     #[test]
@@ -709,5 +786,29 @@ mod tests {
             prepare_texture_pixels(2, 2, &rgba, 1).expect("downscale should succeed");
         assert_eq!((tw, th), (1, 1));
         assert_eq!(scaled.as_ref(), &[255, 0, 0, 128]);
+    }
+
+    #[test]
+    fn image_screen_mapping_round_trips_across_dpi_and_snapping() {
+        let vp = ViewportRect {
+            x: 30,
+            y: 60,
+            width: 900,
+            height: 600,
+        };
+
+        for (ppp, zoom_mode, smooth) in [
+            (1.0, ZoomMode::ShrinkToFit, true),
+            (1.5, ZoomMode::ActualSize, false),
+            (1.5, ZoomMode::Manual(2.0), true),
+        ] {
+            let mapping =
+                compute_image_screen_mapping(vp, ppp, [400, 300], zoom_mode, [12.5, -8.0], smooth)
+                    .expect("mapping");
+            let pt = mapping.image_to_screen(123.0, 211.0);
+            let back = mapping.screen_to_image(pt[0], pt[1]);
+            assert!((back[0] - 123.0).abs() < 1e-4, "x mismatch: {back:?}");
+            assert!((back[1] - 211.0).abs() < 1e-4, "y mismatch: {back:?}");
+        }
     }
 }

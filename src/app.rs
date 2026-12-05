@@ -16,9 +16,14 @@ use crate::cache::{
     CacheKey, DEFAULT_CACHE_BUDGET_BYTES, DecodeError, ImageCache, SourceId, cache_key_for,
 };
 use crate::codec::stream::AnimationStreamPlayer;
-use crate::codec::{DecodedFrame, DecodedImage, ImageMetadata, LoopCount};
+use crate::codec::{
+    DEFAULT_JPEG_QUALITY, DecodedFrame, DecodedImage, ImageMetadata, LoopCount, SaveFormat,
+    encode_rgba_to_format, write_file_atomic,
+};
 use crate::ops::{
-    DeletedFileRecord, FileUndoStack, dirs_match, next_index_after_delete, validate_rename_filename,
+    CropRect, DeletedFileRecord, EditSession, FileUndoStack, ResizeFilter, crop_rgba, dirs_match,
+    flip_horizontal, flip_vertical, next_index_after_delete, nudge_crop_rect, resize_rgba,
+    rotate_90_ccw, rotate_90_cw, rotate_180, validate_rename_filename,
 };
 use crate::platform::{
     self, ClipboardContent, DragOutOutcome, FolderWatcher, RecycleOutcome, RestoreError,
@@ -35,8 +40,8 @@ use crate::source::{
     normalized_path_id,
 };
 use crate::ui::{
-    self, DeleteConfirmState, PasswordPromptState, PermanentDeleteReason, RenameState, UiAction,
-    UiState, WindowsIntegrationState,
+    self, CropUiState, DeleteConfirmState, PasswordPromptState, PermanentDeleteReason, RenameState,
+    ResizeModalState, UiAction, UiState, UnsavedModalState, WindowsIntegrationState,
 };
 
 const INITIAL_WINDOW_SIZE: (f64, f64) = (1280.0, 800.0);
@@ -105,7 +110,17 @@ struct ClipboardEncodedResult {
     seq: u64,
     width: u32,
     height: u32,
+    toast_override: Option<String>,
     payload: Result<(Vec<u8>, Vec<u8>), String>,
+}
+
+#[derive(Debug, Clone)]
+enum PendingUnsavedAction {
+    StepEntry(isize),
+    SelectEntry(usize),
+    OpenPath(PathBuf),
+    PasteImage,
+    CloseWindow,
 }
 
 enum DragOutFile {
@@ -414,6 +429,11 @@ pub struct QuicklimeApp {
     active_entry_id: Option<EntryId>,
     active_image: Option<Arc<DecodedImage>>,
     active_displayed_frame: Option<Arc<DecodedFrame>>,
+    edit_session: Option<EditSession>,
+    pending_unsaved_action: Option<PendingUnsavedAction>,
+    last_self_save: Option<(PathBuf, Instant)>,
+    jpeg_quality: u8,
+    should_exit: bool,
     anim_stream: Option<AnimationStreamPlayer>,
     anim_waiting_frame: Option<usize>,
     anim: AnimPlayback,
@@ -518,6 +538,11 @@ impl QuicklimeApp {
             active_entry_id: None,
             active_image: None,
             active_displayed_frame: None,
+            edit_session: None,
+            pending_unsaved_action: None,
+            last_self_save: None,
+            jpeg_quality: DEFAULT_JPEG_QUALITY,
+            should_exit: false,
             anim_stream: None,
             anim_waiting_frame: None,
             anim: AnimPlayback::default(),
@@ -547,7 +572,7 @@ impl QuicklimeApp {
     }
 
     fn start_startup_open(&mut self, path: PathBuf) {
-        self.open_path(path.clone());
+        self.open_path_immediate(path.clone());
         if is_archive_path(&path) && !path.is_dir() {
             return;
         }
@@ -702,6 +727,7 @@ impl QuicklimeApp {
                 return;
             }
         };
+        let dirty = if self.ui_state.edit_dirty { "* " } else { "" };
         let title = if self.ui_state.archive_format.is_some()
             && let Some(arch_name) = self
                 .active_archive_path
@@ -709,14 +735,21 @@ impl QuicklimeApp {
                 .and_then(|p| p.file_name())
                 .and_then(|n| n.to_str())
         {
-            format!("{prefix} [{arch_name}] — Quicklime")
+            format!("{dirty}{prefix} [{arch_name}] — Quicklime")
         } else {
-            format!("{prefix} — Quicklime")
+            format!("{dirty}{prefix} — Quicklime")
         };
         window.set_title(&title);
     }
 
     fn open_path(&mut self, path: PathBuf) {
+        if !self.guard_unsaved(PendingUnsavedAction::OpenPath(path.clone())) {
+            return;
+        }
+        self.open_path_immediate(path);
+    }
+
+    fn open_path_immediate(&mut self, path: PathBuf) {
         if is_archive_path(&path) && !path.is_dir() {
             self.open_archive_path(path, None, None);
             return;
@@ -1000,7 +1033,7 @@ impl QuicklimeApp {
             self.update_window_title();
             self.request_redraw();
         } else {
-            self.select_entry(start_index);
+            self.select_entry_immediate(start_index);
         }
 
         if let Some(msg) = warning {
@@ -1107,6 +1140,28 @@ impl QuicklimeApp {
                 .is_some_and(|cur| Arc::ptr_eq(cur, cached))
         });
 
+        if !already_active && !self.guard_unsaved(PendingUnsavedAction::SelectEntry(index)) {
+            return;
+        }
+        self.select_entry_immediate(index);
+    }
+
+    fn select_entry_immediate(&mut self, index: usize) {
+        let Some(source) = self.source.clone() else {
+            return;
+        };
+        if source.is_empty() {
+            return;
+        }
+        let index = index.min(source.len() - 1);
+        let cached_entry = cache_key_for(source.as_ref(), self.source_id, index)
+            .and_then(|key| self.cache.get(&key));
+        let already_active = cached_entry.as_ref().is_some_and(|cached| {
+            self.active_image
+                .as_ref()
+                .is_some_and(|cur| Arc::ptr_eq(cur, cached))
+        });
+
         self.active_index = index;
         self.active_entry_id = source.entry_id(index);
         self.pending_reload_notice_key = None;
@@ -1179,11 +1234,15 @@ impl QuicklimeApp {
     fn clear_active_media(&mut self) {
         self.active_image = None;
         self.active_displayed_frame = None;
+        self.edit_session = None;
         self.anim_stream = None;
         self.anim_waiting_frame = None;
         self.anim = AnimPlayback::default();
+        self.ui_state.crop = None;
+        self.ui_state.resize_modal = None;
         self.ui_state.image_metadata = ImageMetadata::default();
         self.ui_state.expanded_metadata_keys.clear();
+        self.sync_edit_ui_state();
         self.sync_anim_seeking_ui();
     }
 
@@ -1210,6 +1269,9 @@ impl QuicklimeApp {
     fn activate_decoded_image(&mut self, img: Arc<DecodedImage>) {
         self.anim_stream = None;
         self.anim_waiting_frame = None;
+        self.edit_session = None;
+        self.ui_state.crop = None;
+        self.ui_state.resize_modal = None;
         self.sync_anim_seeking_ui();
 
         let Some(frame) = img.frames.first().cloned() else {
@@ -1283,6 +1345,7 @@ impl QuicklimeApp {
         }
 
         self.active_image = Some(img);
+        self.sync_edit_ui_state();
         self.sync_camera_transform();
     }
 
@@ -1333,8 +1396,512 @@ impl QuicklimeApp {
         if len <= 1 {
             return;
         }
+        if !self.guard_unsaved(PendingUnsavedAction::StepEntry(delta)) {
+            return;
+        }
         let next = (self.active_index as isize + delta).rem_euclid(len as isize) as usize;
-        self.select_entry(next);
+        self.select_entry_immediate(next);
+    }
+
+    fn sync_edit_ui_state(&mut self) {
+        let dirty = self
+            .edit_session
+            .as_ref()
+            .is_some_and(EditSession::is_dirty);
+        let can_undo = self
+            .edit_session
+            .as_ref()
+            .is_some_and(EditSession::can_undo);
+        let can_redo = self
+            .edit_session
+            .as_ref()
+            .is_some_and(EditSession::can_redo);
+        let multi_frame_source = self
+            .edit_session
+            .as_ref()
+            .is_some_and(|s| s.source_was_multiframe)
+            || self.ui_state.anim_frame_count > 1;
+        let writable_disk_path = self.active_folder.is_some()
+            && self
+                .ui_state
+                .active_path
+                .as_deref()
+                .and_then(SaveFormat::from_path)
+                .is_some();
+
+        self.ui_state.edit_dirty = dirty;
+        self.ui_state.can_edit_undo = can_undo;
+        self.ui_state.can_edit_redo = can_redo;
+        self.ui_state.can_save_in_place = writable_disk_path && !multi_frame_source;
+    }
+
+    fn active_frame_for_edit(&self) -> Option<Arc<DecodedFrame>> {
+        if let Some(session) = &self.edit_session {
+            return Some(Arc::clone(session.current()));
+        }
+        if let Some(frame) = &self.active_displayed_frame {
+            return Some(Arc::clone(frame));
+        }
+        let img = self.active_image.as_ref()?;
+        img.frames
+            .get(self.anim.frame_index)
+            .or_else(|| img.frames.first())
+            .cloned()
+            .map(Arc::new)
+    }
+
+    fn activate_edited_frame(&mut self, frame: Arc<DecodedFrame>) {
+        // Pause and detach multi-frame streaming when pixel edits alter the active frame.
+        self.anim_stream = None;
+        self.anim_waiting_frame = None;
+        self.anim.playing = false;
+        self.ui_state.anim_playing = false;
+        self.ui_state.anim_frame_count = 1;
+        self.ui_state.anim_frame_index = 0;
+        self.ui_state.anim_is_multi_page = false;
+        self.sync_anim_seeking_ui();
+
+        let mut downscaled_notice = None;
+        if let Some(gpu) = &mut self.gpu {
+            match gpu.frame_renderer.viewport_mut().set_image(
+                &gpu.device,
+                &gpu.queue,
+                frame.width,
+                frame.height,
+                &frame.rgba,
+            ) {
+                Ok(scaled) => downscaled_notice = scaled,
+                Err(err) => {
+                    self.ui_state.show_toast(
+                        format!("Failed to update viewport: {err}"),
+                        Duration::from_secs(3),
+                    );
+                    return;
+                }
+            }
+        }
+
+        self.ui_state.image_dimensions = Some((frame.width, frame.height));
+        if let Some(crop) = &mut self.ui_state.crop {
+            crop.rect = CropRect::full(frame.width, frame.height);
+            crop.drag = None;
+        }
+        self.active_displayed_frame = Some(frame);
+        self.sync_edit_ui_state();
+        self.sync_camera_transform();
+        self.update_window_title();
+        if let Some((tw, th)) = downscaled_notice {
+            self.ui_state.show_toast(
+                format!("Scaled to {tw}×{th} to fit GPU texture limit"),
+                Duration::from_secs(3),
+            );
+        }
+        self.request_redraw();
+    }
+
+    fn apply_pixel_transform(
+        &mut self,
+        toast_label: &str,
+        transform: impl FnOnce(&DecodedFrame) -> Result<DecodedFrame, String>,
+    ) {
+        let Some(base_frame) = self.active_frame_for_edit() else {
+            return;
+        };
+        let was_multiframe = self
+            .edit_session
+            .as_ref()
+            .map_or(self.ui_state.anim_frame_count > 1, |s| {
+                s.source_was_multiframe
+            });
+        let first_edit = self.edit_session.is_none();
+
+        let next_frame = match transform(base_frame.as_ref()) {
+            Ok(f) => Arc::new(f),
+            Err(err) => {
+                self.ui_state.show_toast(err, Duration::from_secs(3));
+                self.request_redraw();
+                return;
+            }
+        };
+
+        let session = self
+            .edit_session
+            .get_or_insert_with(|| EditSession::new(base_frame, was_multiframe));
+        session.push_edit(Arc::clone(&next_frame));
+        self.activate_edited_frame(next_frame);
+
+        if first_edit && was_multiframe {
+            self.ui_state.show_toast(
+                format!("{toast_label} (editing current frame; Save As exports static image)"),
+                Duration::from_secs(3),
+            );
+        } else {
+            self.ui_state
+                .show_toast(toast_label.to_owned(), Duration::from_secs(2));
+        }
+    }
+
+    fn enter_crop_mode(&mut self) {
+        if self.ui_state.crop.is_some() {
+            self.cancel_crop_mode();
+            return;
+        }
+        let Some((w, h)) = self.ui_state.image_dimensions else {
+            return;
+        };
+        self.anim.playing = false;
+        self.ui_state.anim_playing = false;
+        self.ui_state.crop = Some(CropUiState::full(w, h));
+        self.request_redraw();
+    }
+
+    fn cancel_crop_mode(&mut self) {
+        self.ui_state.crop = None;
+        self.request_redraw();
+    }
+
+    fn apply_crop(&mut self) {
+        let Some(crop) = self.ui_state.crop.take() else {
+            return;
+        };
+        let rect = crop.rect;
+        let dims = (rect.width, rect.height);
+        self.apply_pixel_transform(&format!("Cropped to {}×{}", dims.0, dims.1), |frame| {
+            crop_rgba(frame, rect)
+        });
+    }
+
+    fn crop_to_clipboard(&mut self) {
+        let Some(crop) = self.ui_state.crop.as_ref() else {
+            return;
+        };
+        let rect = crop.rect;
+        let Some(frame) = self.active_frame_for_edit() else {
+            return;
+        };
+        match crop_rgba(frame.as_ref(), rect) {
+            Ok(cropped) => {
+                let toast = format!(
+                    "Copied {}×{} crop to clipboard",
+                    cropped.width, cropped.height
+                );
+                self.copy_rgba_to_clipboard(
+                    cropped.width,
+                    cropped.height,
+                    cropped.rgba,
+                    Some(toast),
+                );
+            }
+            Err(err) => {
+                self.ui_state.show_toast(err, Duration::from_secs(3));
+                self.request_redraw();
+            }
+        }
+    }
+
+    fn crop_to_file(&mut self) {
+        let Some(crop) = self.ui_state.crop.as_ref() else {
+            return;
+        };
+        let rect = crop.rect;
+        let Some(frame) = self.active_frame_for_edit() else {
+            return;
+        };
+        let cropped = match crop_rgba(frame.as_ref(), rect) {
+            Ok(f) => f,
+            Err(err) => {
+                self.ui_state.show_toast(err, Duration::from_secs(3));
+                self.request_redraw();
+                return;
+            }
+        };
+        let (default_stem, default_dir, default_ext) = self.default_save_location("_crop");
+        if let Some((saved_path, _fmt, _bytes)) = self.prompt_save_as_rgba(
+            "Save Cropped Region",
+            &default_stem,
+            default_dir.as_deref(),
+            &default_ext,
+            cropped.width,
+            cropped.height,
+            &cropped.rgba,
+        ) {
+            let name = saved_path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("crop");
+            self.ui_state
+                .show_toast(format!("Saved crop to {name}"), Duration::from_secs(2));
+            self.request_redraw();
+        }
+    }
+
+    fn open_resize_dialog(&mut self) {
+        let Some((w, h)) = self.ui_state.image_dimensions else {
+            return;
+        };
+        self.ui_state.crop = None;
+        self.ui_state.resize_modal = Some(ResizeModalState::new(w, h));
+        self.request_redraw();
+    }
+
+    fn apply_resize(&mut self, width: u32, height: u32, filter: ResizeFilter) {
+        self.ui_state.resize_modal = None;
+        self.apply_pixel_transform(&format!("Resized to {width}×{height}"), |frame| {
+            resize_rgba(frame, width, height, filter)
+        });
+    }
+
+    fn undo_edit(&mut self) {
+        let Some(next) = self.edit_session.as_mut().and_then(EditSession::undo) else {
+            return;
+        };
+        self.activate_edited_frame(next);
+        self.ui_state
+            .show_toast("Undid edit", Duration::from_secs(2));
+    }
+
+    fn redo_edit(&mut self) {
+        let Some(next) = self.edit_session.as_mut().and_then(EditSession::redo) else {
+            return;
+        };
+        self.activate_edited_frame(next);
+        self.ui_state
+            .show_toast("Redid edit", Duration::from_secs(2));
+    }
+
+    fn default_save_location(&self, stem_suffix: &str) -> (String, Option<PathBuf>, String) {
+        let active_path = self.ui_state.active_path.as_deref();
+        let default_dir = active_path
+            .and_then(|p| p.parent())
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(Path::to_path_buf);
+        let raw_name = self
+            .ui_state
+            .display_name
+            .as_deref()
+            .or_else(|| {
+                active_path
+                    .and_then(|p| p.file_name())
+                    .and_then(|n| n.to_str())
+            })
+            .unwrap_or("image.png");
+        let stem = Path::new(raw_name)
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .filter(|s| !s.is_empty())
+            .unwrap_or("image");
+        let default_ext = active_path
+            .and_then(SaveFormat::from_path)
+            .map(|f| f.extension())
+            .unwrap_or("png")
+            .to_owned();
+        (format!("{stem}{stem_suffix}"), default_dir, default_ext)
+    }
+
+    fn save_active_image(&mut self, force_save_as: bool) -> bool {
+        let Some(frame) = self.active_frame_for_edit() else {
+            self.ui_state
+                .show_toast("No image loaded to save", Duration::from_secs(2));
+            self.request_redraw();
+            return false;
+        };
+
+        if !force_save_as
+            && self.ui_state.can_save_in_place
+            && let Some(target_path) = self.ui_state.active_path.clone()
+            && let Some(format) = SaveFormat::from_path(&target_path)
+        {
+            let encoded = match encode_rgba_to_format(
+                frame.width,
+                frame.height,
+                &frame.rgba,
+                format,
+                self.jpeg_quality,
+            ) {
+                Ok(bytes) => bytes,
+                Err(err) => {
+                    self.ui_state
+                        .show_toast(format!("Save failed: {err}"), Duration::from_secs(4));
+                    self.request_redraw();
+                    return false;
+                }
+            };
+            let byte_len = encoded.len() as u64;
+            if let Err(err) = write_file_atomic(&target_path, &encoded) {
+                self.ui_state
+                    .show_toast(format!("Save failed: {err}"), Duration::from_secs(4));
+                self.request_redraw();
+                return false;
+            }
+            self.last_self_save = Some((target_path, Instant::now()));
+            self.ui_state.file_size = Some(byte_len);
+            self.refresh_fs_metadata();
+            if let Some(session) = &mut self.edit_session {
+                session.mark_saved();
+            }
+            self.sync_edit_ui_state();
+            self.update_window_title();
+            let name = self.ui_state.display_name.as_deref().unwrap_or("image");
+            self.ui_state
+                .show_toast(format!("Saved {name}"), Duration::from_secs(2));
+            self.request_redraw();
+            return true;
+        }
+
+        let (default_stem, default_dir, default_ext) = self.default_save_location("");
+        let Some((saved_path, _format, byte_len)) = self.prompt_save_as_rgba(
+            "Save Image As",
+            &default_stem,
+            default_dir.as_deref(),
+            &default_ext,
+            frame.width,
+            frame.height,
+            &frame.rgba,
+        ) else {
+            return false;
+        };
+
+        if let Some(session) = &mut self.edit_session {
+            session.mark_saved();
+        }
+        if self
+            .ui_state
+            .active_path
+            .as_ref()
+            .is_some_and(|p| normalized_path_id(p) == normalized_path_id(&saved_path))
+        {
+            self.last_self_save = Some((saved_path.clone(), Instant::now()));
+            self.ui_state.file_size = Some(byte_len as u64);
+            self.refresh_fs_metadata();
+        }
+        self.sync_edit_ui_state();
+        self.update_window_title();
+        let name = saved_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("image");
+        self.ui_state
+            .show_toast(format!("Saved {name}"), Duration::from_secs(2));
+        self.request_redraw();
+        true
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn prompt_save_as_rgba(
+        &mut self,
+        title: &str,
+        default_stem: &str,
+        default_dir: Option<&Path>,
+        default_ext: &str,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+    ) -> Option<(PathBuf, SaveFormat, usize)> {
+        let mut dialog = rfd::FileDialog::new()
+            .set_title(title)
+            .set_file_name(format!("{default_stem}.{default_ext}"))
+            .add_filter("PNG Image (*.png)", &["png"])
+            .add_filter("JPEG Image (*.jpg;*.jpeg)", &["jpg", "jpeg"])
+            .add_filter("WebP Image (*.webp)", &["webp"])
+            .add_filter("TIFF Image (*.tif;*.tiff)", &["tif", "tiff"])
+            .add_filter("BMP Image (*.bmp)", &["bmp"])
+            .add_filter("TGA Image (*.tga)", &["tga"])
+            .add_filter("QOI Image (*.qoi)", &["qoi"]);
+        if let Some(dir) = default_dir
+            && dir.is_dir()
+        {
+            dialog = dialog.set_directory(dir);
+        }
+        if let Some(window) = &self.window {
+            dialog = dialog.set_parent(window.as_ref());
+        }
+        let mut target_path = dialog.save_file()?;
+        if target_path.extension().is_none() {
+            target_path.set_extension(default_ext);
+        }
+        let Some(format) = SaveFormat::from_path(&target_path) else {
+            self.ui_state.show_toast(
+                "Unsupported save format (use PNG, JPEG, WebP, TIFF, BMP, TGA, or QOI)",
+                Duration::from_secs(4),
+            );
+            self.request_redraw();
+            return None;
+        };
+
+        let encoded = match encode_rgba_to_format(width, height, rgba, format, self.jpeg_quality) {
+            Ok(bytes) => bytes,
+            Err(err) => {
+                self.ui_state
+                    .show_toast(format!("Save failed: {err}"), Duration::from_secs(4));
+                self.request_redraw();
+                return None;
+            }
+        };
+        let byte_len = encoded.len();
+        if let Err(err) = write_file_atomic(&target_path, &encoded) {
+            self.ui_state
+                .show_toast(format!("Save failed: {err}"), Duration::from_secs(4));
+            self.request_redraw();
+            return None;
+        }
+        Some((target_path, format, byte_len))
+    }
+
+    fn guard_unsaved(&mut self, action: PendingUnsavedAction) -> bool {
+        if !self
+            .edit_session
+            .as_ref()
+            .is_some_and(EditSession::is_dirty)
+        {
+            self.ui_state.crop = None;
+            return true;
+        }
+
+        let action_description = match &action {
+            PendingUnsavedAction::StepEntry(_) | PendingUnsavedAction::SelectEntry(_) => {
+                "switching images"
+            }
+            PendingUnsavedAction::OpenPath(_) => "opening another file",
+            PendingUnsavedAction::PasteImage => "pasting from clipboard",
+            PendingUnsavedAction::CloseWindow => "closing Quicklime",
+        }
+        .to_owned();
+        let display_name = self
+            .ui_state
+            .display_name
+            .clone()
+            .unwrap_or_else(|| "Current image".to_owned());
+
+        self.sync_edit_ui_state();
+        self.pending_unsaved_action = Some(action);
+        self.ui_state.unsaved_modal = Some(UnsavedModalState {
+            display_name,
+            can_save_in_place: self.ui_state.can_save_in_place,
+            action_description,
+        });
+        self.request_redraw();
+        false
+    }
+
+    fn execute_pending_unsaved_action(&mut self, action: PendingUnsavedAction) {
+        match action {
+            PendingUnsavedAction::StepEntry(delta) => {
+                if let Some(source) = &self.source
+                    && !source.is_empty()
+                {
+                    let len = source.len();
+                    let next =
+                        (self.active_index as isize + delta).rem_euclid(len as isize) as usize;
+                    self.select_entry_immediate(next);
+                }
+            }
+            PendingUnsavedAction::SelectEntry(idx) => self.select_entry_immediate(idx),
+            PendingUnsavedAction::OpenPath(path) => self.open_path_immediate(path),
+            PendingUnsavedAction::PasteImage => self.paste_from_clipboard_immediate(),
+            PendingUnsavedAction::CloseWindow => {
+                self.should_exit = true;
+            }
+        }
     }
 
     fn sync_settings_from_runtime(&mut self) {
@@ -1865,7 +2432,16 @@ impl QuicklimeApp {
             self.request_redraw();
             return;
         };
+        self.copy_rgba_to_clipboard(width, height, rgba, None);
+    }
 
+    fn copy_rgba_to_clipboard(
+        &mut self,
+        width: u32,
+        height: u32,
+        rgba: Vec<u8>,
+        toast_override: Option<String>,
+    ) {
         let seq = self.copy_seq.fetch_add(1, Ordering::SeqCst) + 1;
         let latest_seq = Arc::clone(&self.copy_seq);
         let pending = Arc::clone(&self.pending_clipboard);
@@ -1889,6 +2465,7 @@ impl QuicklimeApp {
                             seq,
                             width,
                             height,
+                            toast_override,
                             payload: encoded,
                         });
                     }
@@ -1918,7 +2495,9 @@ impl QuicklimeApp {
             platform::publish_encoded_to_clipboard(self.owner_hwnd(), &png_bytes, &dib_bytes)
         }) {
             Ok(()) => self.ui_state.show_toast(
-                format!("Copied {}×{} to clipboard", result.width, result.height),
+                result.toast_override.unwrap_or_else(|| {
+                    format!("Copied {}×{} to clipboard", result.width, result.height)
+                }),
                 Duration::from_secs(2),
             ),
             Err(err) => self
@@ -1929,10 +2508,17 @@ impl QuicklimeApp {
     }
 
     fn paste_from_clipboard(&mut self) {
+        if !self.guard_unsaved(PendingUnsavedAction::PasteImage) {
+            return;
+        }
+        self.paste_from_clipboard_immediate();
+    }
+
+    fn paste_from_clipboard_immediate(&mut self) {
         match platform::read_from_clipboard() {
             Ok(Some(ClipboardContent::Files(paths))) => {
                 if let Some(path) = paths.into_iter().find(|p| p.exists()) {
-                    self.open_path(path);
+                    self.open_path_immediate(path);
                 } else {
                     self.ui_state.show_toast(
                         "Clipboard file path no longer exists",
@@ -2063,7 +2649,11 @@ impl QuicklimeApp {
     }
 
     fn prepare_drag_out_file(&mut self) -> Result<DragOutFile, String> {
-        if let Some(source) = &self.source {
+        let is_edited = self
+            .edit_session
+            .as_ref()
+            .is_some_and(EditSession::is_dirty);
+        if !is_edited && let Some(source) = &self.source {
             if let Some(path) = source.entry_path(self.active_index)
                 && path.is_file()
             {
@@ -2090,7 +2680,16 @@ impl QuicklimeApp {
             .export_active_rgba()
             .ok_or_else(|| "no decoded image available to drag out".to_string())?;
         let png_bytes = platform::encode_rgba_to_png(width, height, &rgba)?;
-        let (staged, stage_dir) = self.allocate_drag_stage_path("quicklime_image.png")?;
+        let stage_name = self
+            .ui_state
+            .display_name
+            .as_deref()
+            .and_then(|n| Path::new(n).file_stem()?.to_str())
+            .map(|stem| {
+                platform::sanitize_drag_filename(&format!("{stem}.png"), "quicklime_image.png")
+            })
+            .unwrap_or_else(|| "quicklime_image.png".to_owned());
+        let (staged, stage_dir) = self.allocate_drag_stage_path(&stage_name)?;
         std::fs::write(&staged, png_bytes)
             .map_err(|err| format!("failed to stage drag-out PNG: {err}"))?;
         Ok(DragOutFile::Staged {
@@ -2845,7 +3444,7 @@ impl QuicklimeApp {
 
         if was_active {
             if let Some(next_idx) = next_index_after_delete(removed_idx, old_len) {
-                self.select_entry(next_idx);
+                self.select_entry_immediate(next_idx);
             } else {
                 self.enter_empty_folder_state();
             }
@@ -3033,18 +3632,38 @@ impl QuicklimeApp {
                     self.update_window_title();
 
                     if old_revision != Some(new_rev) {
-                        self.pending_reload_notice_key =
-                            cache_key_for(updated_arc.as_ref(), self.source_id, new_idx);
-                        if let Some(key) = &self.pending_reload_notice_key
-                            && let Some(cached) = self.cache.get(key)
-                        {
-                            self.pending_reload_notice_key = None;
-                            self.activate_decoded_image(cached);
-                            self.ui_state
-                                .show_toast("Reloaded updated image", Duration::from_secs(2));
+                        let is_self_save = self
+                            .last_self_save
+                            .as_ref()
+                            .zip(self.ui_state.active_path.as_ref())
+                            .is_some_and(|((saved_path, saved_at), cur_path)| {
+                                normalized_path_id(saved_path) == normalized_path_id(cur_path)
+                                    && saved_at.elapsed() <= Duration::from_secs(3)
+                            });
+                        let is_edit_dirty = self
+                            .edit_session
+                            .as_ref()
+                            .is_some_and(EditSession::is_dirty);
+
+                        if is_self_save || is_edit_dirty {
+                            if is_self_save {
+                                self.last_self_save = None;
+                                self.refresh_fs_metadata();
+                            }
                         } else {
-                            self.cache
-                                .request_and_prefetch(&source, self.source_id, new_idx);
+                            self.pending_reload_notice_key =
+                                cache_key_for(updated_arc.as_ref(), self.source_id, new_idx);
+                            if let Some(key) = &self.pending_reload_notice_key
+                                && let Some(cached) = self.cache.get(key)
+                            {
+                                self.pending_reload_notice_key = None;
+                                self.activate_decoded_image(cached);
+                                self.ui_state
+                                    .show_toast("Reloaded updated image", Duration::from_secs(2));
+                            } else {
+                                self.cache
+                                    .request_and_prefetch(&source, self.source_id, new_idx);
+                            }
                         }
                     } else {
                         self.cache
@@ -3053,11 +3672,11 @@ impl QuicklimeApp {
                 } else {
                     self.pending_reload_notice_key = None;
                     let next_idx = next_index_after_delete(old_index, old_len).unwrap_or(0);
-                    self.select_entry(next_idx);
+                    self.select_entry_immediate(next_idx);
                 }
             } else {
                 self.pending_reload_notice_key = None;
-                self.select_entry(0);
+                self.select_entry_immediate(0);
             }
         }
 
@@ -3253,6 +3872,75 @@ impl QuicklimeApp {
                     self.ui_state.password_prompt = None;
                     self.request_redraw();
                 }
+                UiAction::ToggleCropMode => self.enter_crop_mode(),
+                UiAction::ApplyCrop => self.apply_crop(),
+                UiAction::CropToClipboard => self.crop_to_clipboard(),
+                UiAction::CropToFile => self.crop_to_file(),
+                UiAction::CancelCrop => self.cancel_crop_mode(),
+                UiAction::RotateCw => {
+                    self.apply_pixel_transform("Rotated 90° Right", |f| Ok(rotate_90_cw(f)));
+                }
+                UiAction::RotateCcw => {
+                    self.apply_pixel_transform("Rotated 90° Left", |f| Ok(rotate_90_ccw(f)));
+                }
+                UiAction::Rotate180 => {
+                    self.apply_pixel_transform("Rotated 180°", |f| Ok(rotate_180(f)));
+                }
+                UiAction::FlipHorizontal => {
+                    self.apply_pixel_transform("Flipped Horizontal", |f| Ok(flip_horizontal(f)));
+                }
+                UiAction::FlipVertical => {
+                    self.apply_pixel_transform("Flipped Vertical", |f| Ok(flip_vertical(f)));
+                }
+                UiAction::OpenResizeDialog => self.open_resize_dialog(),
+                UiAction::ApplyResize {
+                    width,
+                    height,
+                    filter,
+                } => self.apply_resize(width, height, filter),
+                UiAction::CancelResize => {
+                    self.ui_state.resize_modal = None;
+                    self.request_redraw();
+                }
+                UiAction::EditUndo => self.undo_edit(),
+                UiAction::EditRedo => self.redo_edit(),
+                UiAction::SaveImage => {
+                    self.save_active_image(false);
+                }
+                UiAction::SaveImageAs => {
+                    self.save_active_image(true);
+                }
+                UiAction::UnsavedSave => {
+                    self.ui_state.unsaved_modal = None;
+                    if self.save_active_image(false)
+                        && let Some(action) = self.pending_unsaved_action.take()
+                    {
+                        self.execute_pending_unsaved_action(action);
+                    }
+                }
+                UiAction::UnsavedSaveAs => {
+                    self.ui_state.unsaved_modal = None;
+                    if self.save_active_image(true)
+                        && let Some(action) = self.pending_unsaved_action.take()
+                    {
+                        self.execute_pending_unsaved_action(action);
+                    }
+                }
+                UiAction::UnsavedDiscard => {
+                    self.ui_state.unsaved_modal = None;
+                    self.edit_session = None;
+                    self.ui_state.crop = None;
+                    self.sync_edit_ui_state();
+                    self.update_window_title();
+                    if let Some(action) = self.pending_unsaved_action.take() {
+                        self.execute_pending_unsaved_action(action);
+                    }
+                }
+                UiAction::UnsavedCancel => {
+                    self.ui_state.unsaved_modal = None;
+                    self.pending_unsaved_action = None;
+                    self.request_redraw();
+                }
             }
         }
     }
@@ -3264,6 +3952,64 @@ impl QuicklimeApp {
         let PhysicalKey::Code(code) = key_event.physical_key else {
             return false;
         };
+
+        if self.ui_state.crop.is_some() {
+            match code {
+                KeyCode::Enter | KeyCode::NumpadEnter if !key_event.repeat => {
+                    self.apply_crop();
+                    return true;
+                }
+                KeyCode::Escape if !key_event.repeat => {
+                    if self.ui_state.context_menu_pos.is_some() {
+                        self.ui_state.context_menu_pos = None;
+                        self.request_redraw();
+                    } else {
+                        self.cancel_crop_mode();
+                    }
+                    return true;
+                }
+                KeyCode::ArrowLeft
+                | KeyCode::ArrowRight
+                | KeyCode::ArrowUp
+                | KeyCode::ArrowDown
+                    if !self.modifiers.alt_key() =>
+                {
+                    let step = if self.modifiers.control_key() { 10 } else { 1 };
+                    let (dx, dy) = match code {
+                        KeyCode::ArrowLeft => (-step, 0),
+                        KeyCode::ArrowRight => (step, 0),
+                        KeyCode::ArrowUp => (0, -step),
+                        KeyCode::ArrowDown => (0, step),
+                        _ => (0, 0),
+                    };
+                    let resize_edge = self.modifiers.shift_key();
+                    if let Some((img_w, img_h)) = self.ui_state.image_dimensions
+                        && let Some(crop) = &mut self.ui_state.crop
+                    {
+                        crop.rect = nudge_crop_rect(crop.rect, dx, dy, resize_edge, img_w, img_h);
+                        if resize_edge
+                            && let Some((rw, rh)) = crop.preset.ratio(img_w, img_h, crop.swapped)
+                        {
+                            crop.rect =
+                                crate::ops::fit_crop_to_aspect(crop.rect, img_w, img_h, rw, rh);
+                        }
+                        self.request_redraw();
+                    }
+                    return true;
+                }
+                KeyCode::Space
+                | KeyCode::Backspace
+                | KeyCode::PageUp
+                | KeyCode::PageDown
+                | KeyCode::Home
+                | KeyCode::End
+                | KeyCode::Delete
+                | KeyCode::F2 => {
+                    return false;
+                }
+                _ => {}
+            }
+        }
 
         match code {
             KeyCode::ArrowRight | KeyCode::Space | KeyCode::PageDown => {
@@ -3302,10 +4048,70 @@ impl QuicklimeApp {
             }
             KeyCode::KeyS
                 if !key_event.repeat
+                    && self.modifiers.control_key()
+                    && !self.modifiers.alt_key() =>
+            {
+                self.save_active_image(self.modifiers.shift_key());
+                true
+            }
+            KeyCode::KeyS
+                if !key_event.repeat
                     && !self.modifiers.control_key()
                     && !self.modifiers.alt_key() =>
             {
                 self.toggle_smooth();
+                true
+            }
+            KeyCode::KeyX
+                if !key_event.repeat
+                    && !self.modifiers.control_key()
+                    && !self.modifiers.alt_key() =>
+            {
+                self.enter_crop_mode();
+                true
+            }
+            KeyCode::KeyR
+                if !key_event.repeat
+                    && self.modifiers.control_key()
+                    && !self.modifiers.alt_key() =>
+            {
+                self.open_resize_dialog();
+                true
+            }
+            KeyCode::KeyR
+                if !key_event.repeat
+                    && !self.modifiers.control_key()
+                    && !self.modifiers.alt_key()
+                    && !self.modifiers.shift_key() =>
+            {
+                self.apply_pixel_transform("Rotated 90° Right", |f| Ok(rotate_90_cw(f)));
+                true
+            }
+            KeyCode::KeyL
+                if !key_event.repeat
+                    && !self.modifiers.control_key()
+                    && !self.modifiers.alt_key()
+                    && !self.modifiers.shift_key() =>
+            {
+                self.apply_pixel_transform("Rotated 90° Left", |f| Ok(rotate_90_ccw(f)));
+                true
+            }
+            KeyCode::KeyH
+                if !key_event.repeat
+                    && !self.modifiers.control_key()
+                    && !self.modifiers.alt_key()
+                    && !self.modifiers.shift_key() =>
+            {
+                self.apply_pixel_transform("Flipped Horizontal", |f| Ok(flip_horizontal(f)));
+                true
+            }
+            KeyCode::KeyV
+                if !key_event.repeat
+                    && !self.modifiers.control_key()
+                    && !self.modifiers.alt_key()
+                    && !self.modifiers.shift_key() =>
+            {
+                self.apply_pixel_transform("Flipped Vertical", |f| Ok(flip_vertical(f)));
                 true
             }
             KeyCode::Equal | KeyCode::NumpadAdd => {
@@ -3407,13 +4213,31 @@ impl QuicklimeApp {
                 self.request_delete_active(self.modifiers.shift_key());
                 true
             }
-            KeyCode::KeyZ
+            KeyCode::KeyY
                 if !key_event.repeat
                     && self.modifiers.control_key()
                     && !self.modifiers.alt_key()
                     && !self.modifiers.shift_key() =>
             {
-                self.request_restore_last_deleted();
+                self.redo_edit();
+                true
+            }
+            KeyCode::KeyZ
+                if !key_event.repeat
+                    && self.modifiers.control_key()
+                    && !self.modifiers.alt_key() =>
+            {
+                if self.modifiers.shift_key() {
+                    self.redo_edit();
+                } else if self
+                    .edit_session
+                    .as_ref()
+                    .is_some_and(EditSession::can_undo)
+                {
+                    self.undo_edit();
+                } else {
+                    self.request_restore_last_deleted();
+                }
                 true
             }
             _ => false,
@@ -3425,15 +4249,22 @@ impl QuicklimeApp {
         let toast_remaining = self.ui_state.prune_toast(now);
         let anim_tick = self.advance_animation_if_due(now);
 
+        let Some(gpu_ref) = &self.gpu else {
+            return;
+        };
+        let surf_size = [gpu_ref.config.width, gpu_ref.config.height];
+        if surf_size[0] == 0 || surf_size[1] == 0 {
+            return;
+        }
+        self.sync_camera_transform();
+        self.ui_state.viewport_surface_size = surf_size;
+        self.ui_state.viewport_pan_offset = self.pan_offset;
+
         let (Some(window), Some(gpu), Some(egui_state)) =
             (&self.window, &mut self.gpu, &mut self.egui_state)
         else {
             return;
         };
-
-        if gpu.config.width == 0 || gpu.config.height == 0 {
-            return;
-        }
 
         let raw_input = egui_state.take_egui_input(window);
         let mut frame_output = None;
@@ -3736,7 +4567,7 @@ impl ApplicationHandler<AppEvent> for QuicklimeApp {
                 if self.modifiers.control_key() {
                     let factor = ZOOM_STEP_FACTOR.powf(scroll.clamp(-8.0, 8.0));
                     self.zoom_by(factor, self.last_cursor_pos);
-                } else {
+                } else if self.ui_state.crop.is_none() {
                     let steps = accumulate_wheel_steps(&mut self.wheel_nav_accum, scroll);
                     if steps != 0 {
                         self.step_entry(-steps);
@@ -3757,6 +4588,9 @@ impl ApplicationHandler<AppEvent> for QuicklimeApp {
 
         match event {
             WindowEvent::CloseRequested => {
+                if !self.guard_unsaved(PendingUnsavedAction::CloseWindow) {
+                    return;
+                }
                 self.sync_settings_from_runtime();
                 self.flush_settings_if_dirty();
                 event_loop.exit();
@@ -3812,6 +4646,12 @@ impl ApplicationHandler<AppEvent> for QuicklimeApp {
     }
 
     fn about_to_wait(&mut self, event_loop: &ActiveEventLoop) {
+        if self.should_exit {
+            self.sync_settings_from_runtime();
+            self.flush_settings_if_dirty();
+            event_loop.exit();
+            return;
+        }
         let now = Instant::now();
         if let Some(dirty_at) = self.settings_dirty_at
             && now >= dirty_at

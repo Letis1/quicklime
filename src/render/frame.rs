@@ -1209,4 +1209,97 @@ mod tests {
         );
         maybe_dump_png("phase3e_info_metadata", width, height, &rgba_info);
     }
+
+    #[test]
+    fn headless_render_crop_mode() {
+        use crate::ops::{CropAspectPreset, CropRect};
+        use crate::render::ZoomMode;
+        use crate::ui::CropUiState;
+
+        let width = 1280u32;
+        let height = 800u32;
+        let img_w = 480u32;
+        let img_h = 320u32;
+        let mut rgba_img = Vec::with_capacity((img_w * img_h * 4) as usize);
+        for y in 0..img_h {
+            for x in 0..img_w {
+                let checker = ((x / 24) + (y / 24)) % 2 == 0;
+                let r = if checker { 120 } else { 70 };
+                let g = ((x * 200) / img_w) as u8;
+                let b = ((y * 220) / img_h) as u8;
+                rgba_img.extend_from_slice(&[r, g, b, 255]);
+            }
+        }
+
+        let mut crop_state = UiState {
+            source_label: Some(r"C:\Photos\Japan".to_owned()),
+            active_path: Some(PathBuf::from(r"C:\Photos\Japan\IMG_0421.png")),
+            display_name: Some("IMG_0421.png".to_owned()),
+            entry_index: 3,
+            entry_count: 24,
+            image_dimensions: Some((img_w, img_h)),
+            file_size: Some(842_120),
+            format_name: Some("PNG"),
+            zoom_mode: ZoomMode::ShrinkToFit,
+            zoom_percent: 100.0,
+            viewport_surface_size: [width, height],
+            edit_dirty: true,
+            can_save_in_place: true,
+            crop: Some(CropUiState {
+                rect: CropRect {
+                    x: 80,
+                    y: 45,
+                    width: 320,
+                    height: 220,
+                },
+                preset: CropAspectPreset::Free,
+                swapped: false,
+                show_thirds: true,
+                drag: None,
+            }),
+            ..Default::default()
+        };
+
+        let (rgba_crop, _) = render_offscreen_frame(
+            width,
+            height,
+            &mut crop_state,
+            Some((img_w, img_h, &rgba_img)),
+            ViewportTransform::default(),
+        );
+        maybe_dump_png("phase4a_crop_mode", width, height, &rgba_crop);
+    }
+
+    #[test]
+    fn headless_render_resize_modal() {
+        use crate::ui::ResizeModalState;
+
+        let width = 1280u32;
+        let height = 800u32;
+        let img_w = 480u32;
+        let img_h = 320u32;
+        let rgba_img = [72, 132, 188, 255].repeat((img_w * img_h) as usize);
+
+        let mut resize_state = UiState {
+            source_label: Some(r"C:\Photos\Japan".to_owned()),
+            active_path: Some(PathBuf::from(r"C:\Photos\Japan\IMG_0421.png")),
+            display_name: Some("IMG_0421.png".to_owned()),
+            entry_index: 3,
+            entry_count: 24,
+            image_dimensions: Some((img_w, img_h)),
+            file_size: Some(842_120),
+            format_name: Some("PNG"),
+            resize_modal: Some(ResizeModalState::new(1920, 1080)),
+            ..Default::default()
+        };
+
+        let (rgba_resize, _) = render_offscreen_frame(
+            width,
+            height,
+            &mut resize_state,
+            Some((img_w, img_h, &rgba_img)),
+            ViewportTransform::default(),
+        );
+        maybe_dump_png("phase4a_resize_modal", width, height, &rgba_resize);
+    }
 }

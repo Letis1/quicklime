@@ -12,9 +12,12 @@ use egui::{
 
 use self::icons::{Icon, draw_icon, icon_button, pill_toggle_button};
 use crate::codec::ImageMetadata;
-use crate::ops::{filename_stem_char_len, validate_rename_filename};
+use crate::ops::{
+    CropAspectPreset, CropHandle, CropRect, MAX_EDIT_DIMENSION, ResizeFilter, apply_crop_drag,
+    filename_stem_char_len, fit_crop_to_aspect, validate_rename_filename,
+};
 use crate::platform::{FileSystemMeta, WindowsIntegrationStatus};
-use crate::render::ZoomMode;
+use crate::render::{ZoomMode, compute_image_screen_mapping};
 use crate::settings::{
     FILES_SIDEBAR_DEFAULT_WIDTH, FILES_SIDEBAR_MAX_WIDTH, FILES_SIDEBAR_MIN_WIDTH,
     INFO_PANEL_DEFAULT_WIDTH, INFO_PANEL_MAX_WIDTH, INFO_PANEL_MIN_WIDTH,
@@ -84,6 +87,31 @@ pub enum UiAction {
         resume_entry_index: Option<usize>,
     },
     CancelArchivePassword,
+    ToggleCropMode,
+    ApplyCrop,
+    CropToClipboard,
+    CropToFile,
+    CancelCrop,
+    RotateCw,
+    RotateCcw,
+    Rotate180,
+    FlipHorizontal,
+    FlipVertical,
+    OpenResizeDialog,
+    ApplyResize {
+        width: u32,
+        height: u32,
+        filter: ResizeFilter,
+    },
+    CancelResize,
+    EditUndo,
+    EditRedo,
+    SaveImage,
+    SaveImageAs,
+    UnsavedSave,
+    UnsavedSaveAs,
+    UnsavedDiscard,
+    UnsavedCancel,
 }
 
 /// Ephemeral notification displayed inside the canvas without blocking input.
@@ -144,6 +172,78 @@ pub struct WindowsIntegrationState {
     pub error_message: Option<String>,
 }
 
+/// Active pointer-drag gesture inside the interactive Crop overlay.
+#[derive(Debug, Clone, Copy)]
+pub struct CropDragState {
+    pub handle: CropHandle,
+    pub start_px: [f32; 2],
+    pub start_rect: CropRect,
+}
+
+/// Interactive non-occluding Crop Mode state.
+#[derive(Debug, Clone)]
+pub struct CropUiState {
+    pub rect: CropRect,
+    pub preset: CropAspectPreset,
+    pub swapped: bool,
+    pub show_thirds: bool,
+    pub drag: Option<CropDragState>,
+}
+
+impl CropUiState {
+    /// Initializes Crop Mode covering the full `(img_w, img_h)` image.
+    pub fn full(img_w: u32, img_h: u32) -> Self {
+        Self {
+            rect: CropRect::full(img_w, img_h),
+            preset: CropAspectPreset::Free,
+            swapped: false,
+            show_thirds: true,
+            drag: None,
+        }
+    }
+}
+
+/// Modal prompt state for resizing the active image.
+#[derive(Debug, Clone)]
+pub struct ResizeModalState {
+    pub orig_w: u32,
+    pub orig_h: u32,
+    pub width: u32,
+    pub height: u32,
+    pub percent_w: f32,
+    pub percent_h: f32,
+    pub use_percent: bool,
+    pub lock_aspect: bool,
+    pub filter: ResizeFilter,
+    pub request_focus: bool,
+}
+
+impl ResizeModalState {
+    /// Creates a new Resize dialog prefilled with the current `(width, height)`.
+    pub fn new(width: u32, height: u32) -> Self {
+        Self {
+            orig_w: width.max(1),
+            orig_h: height.max(1),
+            width: width.max(1),
+            height: height.max(1),
+            percent_w: 100.0,
+            percent_h: 100.0,
+            use_percent: false,
+            lock_aspect: true,
+            filter: ResizeFilter::Lanczos3,
+            request_focus: true,
+        }
+    }
+}
+
+/// Modal prompt state guarding navigation or close when unsaved edits exist.
+#[derive(Debug, Clone)]
+pub struct UnsavedModalState {
+    pub display_name: String,
+    pub can_save_in_place: bool,
+    pub action_description: String,
+}
+
 /// Pre-flattened tree node used by the virtualized `Files` inspector drawer.
 #[derive(Debug, Clone)]
 pub enum FileTreeNode {
@@ -192,6 +292,13 @@ pub struct UiState {
     pub zoom_mode: ZoomMode,
     pub zoom_percent: f32,
     pub smooth_scaling: bool,
+    pub viewport_surface_size: [u32; 2],
+    pub viewport_pan_offset: [f32; 2],
+    pub edit_dirty: bool,
+    pub can_edit_undo: bool,
+    pub can_edit_redo: bool,
+    pub can_save_in_place: bool,
+    pub crop: Option<CropUiState>,
     pub opening_label: Option<String>,
     pub loading: bool,
     pub error_title: Option<String>,
@@ -218,6 +325,8 @@ pub struct UiState {
     pub password_prompt: Option<PasswordPromptState>,
     pub delete_confirm: Option<DeleteConfirmState>,
     pub rename_prompt: Option<RenameState>,
+    pub resize_modal: Option<ResizeModalState>,
+    pub unsaved_modal: Option<UnsavedModalState>,
     pub windows_integration: Option<WindowsIntegrationState>,
 }
 
@@ -252,6 +361,13 @@ impl Default for UiState {
             zoom_mode: ZoomMode::ShrinkToFit,
             zoom_percent: 100.0,
             smooth_scaling: true,
+            viewport_surface_size: [0, 0],
+            viewport_pan_offset: [0.0, 0.0],
+            edit_dirty: false,
+            can_edit_undo: false,
+            can_edit_redo: false,
+            can_save_in_place: false,
+            crop: None,
             opening_label: None,
             loading: false,
             error_title: None,
@@ -278,6 +394,8 @@ impl Default for UiState {
             password_prompt: None,
             delete_confirm: None,
             rename_prompt: None,
+            resize_modal: None,
+            unsaved_modal: None,
             windows_integration: None,
         }
     }
@@ -289,6 +407,8 @@ impl UiState {
         self.password_prompt.is_some()
             || self.delete_confirm.is_some()
             || self.rename_prompt.is_some()
+            || self.resize_modal.is_some()
+            || self.unsaved_modal.is_some()
             || self.windows_integration.is_some()
     }
 
@@ -727,6 +847,9 @@ pub fn build_ui(ui: &mut egui::Ui, state: &mut UiState) -> UiFrameOutput {
     if !state.fullscreen {
         build_top_bar(ui, state, &mut actions, has_modal);
         build_bottom_bar(ui, state, &mut actions, has_modal);
+        if state.crop.is_some() {
+            build_crop_bar(ui, state, &mut actions, has_modal);
+        }
 
         if state.files_sidebar_open {
             let sidebar_frame = Frame::NONE
@@ -782,6 +905,8 @@ pub fn build_ui(ui: &mut egui::Ui, state: &mut UiState) -> UiFrameOutput {
                 state.info_panel_width = measured.clamp(INFO_PANEL_MIN_WIDTH, INFO_PANEL_MAX_WIDTH);
             }
         }
+    } else if state.crop.is_some() {
+        build_crop_bar(ui, state, &mut actions, has_modal);
     }
 
     let mut canvas_double_clicked = false;
@@ -802,7 +927,7 @@ pub fn build_ui(ui: &mut egui::Ui, state: &mut UiState) -> UiFrameOutput {
                         .ctx()
                         .pointer_latest_pos()
                         .or_else(|| response.interact_pointer_pos());
-                } else if !menu_open {
+                } else if !menu_open && state.crop.is_none() {
                     if response.double_clicked() {
                         canvas_double_clicked = true;
                     }
@@ -815,6 +940,15 @@ pub fn build_ui(ui: &mut egui::Ui, state: &mut UiState) -> UiFrameOutput {
                     } else if response.dragged_by(egui::PointerButton::Primary) && !alt_down {
                         canvas_drag_delta = response.drag_delta();
                     }
+                }
+            }
+
+            if state.crop.is_some() && !has_modal && !menu_open {
+                let middle_drag = response.dragged_by(egui::PointerButton::Middle);
+                let space_drag = ui.input(|i| i.key_down(egui::Key::Space))
+                    && response.dragged_by(egui::PointerButton::Primary);
+                if middle_drag || space_drag {
+                    canvas_drag_delta = response.drag_delta();
                 }
             }
 
@@ -872,6 +1006,10 @@ pub fn build_ui(ui: &mut egui::Ui, state: &mut UiState) -> UiFrameOutput {
                 build_empty_folder_state(ui, rect, state, &mut actions);
             }
 
+            if state.crop.is_some() {
+                build_crop_overlay(ui, rect, &response, has_modal, state, &mut actions);
+            }
+
             build_toast(ui, rect, state, &mut actions);
             build_anim_seek_indicator(ui, rect, state);
             rect
@@ -882,6 +1020,8 @@ pub fn build_ui(ui: &mut egui::Ui, state: &mut UiState) -> UiFrameOutput {
     build_password_modal(ui, state, &mut actions);
     build_delete_confirm_modal(ui, state, &mut actions);
     build_rename_modal(ui, state, &mut actions);
+    build_resize_modal(ui, state, &mut actions);
+    build_unsaved_modal(ui, state, &mut actions);
     build_windows_integration_modal(ui, state, &mut actions);
 
     UiFrameOutput {
@@ -960,6 +1100,7 @@ fn build_top_bar(
                 Pos2::new((left_end_x + 8.0).min(bar_rect.max.x), bar_rect.min.y),
                 bar_rect.max,
             );
+            let has_image_top = state.image_dimensions.is_some();
             let right_content_rect = ui
                 .scope_builder(egui::UiBuilder::new().max_rect(right_bounds), |ui| {
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -1015,6 +1156,41 @@ fn build_top_bar(
                         .clicked()
                         {
                             actions.push(UiAction::ToggleInfoPanel);
+                        }
+
+                        if pill_toggle_button(
+                            ui,
+                            Icon::Crop,
+                            wide_labels.then_some("Crop"),
+                            btn_h,
+                            state.crop.is_some(),
+                            has_image_top,
+                            "Crop image (X)",
+                        )
+                        .clicked()
+                        {
+                            actions.push(UiAction::ToggleCropMode);
+                        }
+
+                        if state.edit_dirty {
+                            let save_tip = if state.can_save_in_place {
+                                "Save edited image (Ctrl+S)"
+                            } else {
+                                "Save edited image as... (Ctrl+Shift+S)"
+                            };
+                            if pill_toggle_button(
+                                ui,
+                                Icon::Save,
+                                wide_labels.then_some("Save"),
+                                btn_h,
+                                false,
+                                has_image_top,
+                                save_tip,
+                            )
+                            .clicked()
+                            {
+                                actions.push(UiAction::SaveImage);
+                            }
                         }
                     })
                     .response
@@ -1197,6 +1373,10 @@ fn build_file_pill(
         }
 
         let name = state.active_file_name().unwrap_or("Untitled");
+        if state.edit_dirty && right_x - left_x > 20.0 {
+            painter.circle_filled(Pos2::new(left_x + 3.0, rect.center().y), 3.0, ACCENT);
+            left_x += 10.0;
+        }
         let name_avail = (right_x - left_x).max(0.0);
         if name_avail > 8.0 {
             let truncated = middle_truncate_to_width(painter, name, &body_font, name_avail);
@@ -1761,6 +1941,147 @@ fn build_smooth_pill(ui: &mut egui::Ui, state: &UiState, actions: &mut Vec<UiAct
     }
 }
 
+fn build_edit_menu_section(
+    ui: &mut egui::Ui,
+    state: &UiState,
+    actions: &mut Vec<UiAction>,
+    close_flag: &mut bool,
+) {
+    let has_image = state.image_dimensions.is_some();
+
+    if menu_action_row(
+        ui,
+        MENU_WIDTH,
+        if state.crop.is_some() {
+            "Exit Crop Mode"
+        } else {
+            "Crop..."
+        },
+        "X",
+        has_image,
+        state.crop.is_some(),
+    )
+    .clicked()
+    {
+        actions.push(UiAction::ToggleCropMode);
+        *close_flag = true;
+    }
+
+    ui.add_space(2.0);
+    ui.horizontal(|ui| {
+        ui.add_space(22.0);
+        ui.spacing_mut().item_spacing.x = 4.0;
+        let btn = Vec2::splat(26.0);
+        if icon_button(
+            ui,
+            Icon::RotateLeft,
+            btn,
+            false,
+            has_image,
+            "Rotate 90° Left (L)",
+        )
+        .clicked()
+        {
+            actions.push(UiAction::RotateCcw);
+            *close_flag = true;
+        }
+        if icon_button(
+            ui,
+            Icon::RotateRight,
+            btn,
+            false,
+            has_image,
+            "Rotate 90° Right (R)",
+        )
+        .clicked()
+        {
+            actions.push(UiAction::RotateCw);
+            *close_flag = true;
+        }
+        if icon_button(
+            ui,
+            Icon::FlipHorizontal,
+            btn,
+            false,
+            has_image,
+            "Flip Horizontal (H)",
+        )
+        .clicked()
+        {
+            actions.push(UiAction::FlipHorizontal);
+            *close_flag = true;
+        }
+        if icon_button(
+            ui,
+            Icon::FlipVertical,
+            btn,
+            false,
+            has_image,
+            "Flip Vertical (V)",
+        )
+        .clicked()
+        {
+            actions.push(UiAction::FlipVertical);
+            *close_flag = true;
+        }
+        if icon_button(
+            ui,
+            Icon::Resize,
+            btn,
+            false,
+            has_image,
+            "Resize Image... (Ctrl+R)",
+        )
+        .clicked()
+        {
+            actions.push(UiAction::OpenResizeDialog);
+            *close_flag = true;
+        }
+    });
+    ui.add_space(2.0);
+
+    if menu_action_row(ui, MENU_WIDTH, "Rotate 180°", "", has_image, false).clicked() {
+        actions.push(UiAction::Rotate180);
+        *close_flag = true;
+    }
+    if menu_action_row(ui, MENU_WIDTH, "Resize...", "Ctrl+R", has_image, false).clicked() {
+        actions.push(UiAction::OpenResizeDialog);
+        *close_flag = true;
+    }
+
+    if state.can_edit_undo
+        && menu_action_row(ui, MENU_WIDTH, "Undo Edit", "Ctrl+Z", true, false).clicked()
+    {
+        actions.push(UiAction::EditUndo);
+        *close_flag = true;
+    }
+    if state.can_edit_redo
+        && menu_action_row(ui, MENU_WIDTH, "Redo Edit", "Ctrl+Y", true, false).clicked()
+    {
+        actions.push(UiAction::EditRedo);
+        *close_flag = true;
+    }
+
+    let can_save = has_image && state.can_save_in_place;
+    if menu_action_row(ui, MENU_WIDTH, "Save", "Ctrl+S", can_save, false).clicked() {
+        actions.push(UiAction::SaveImage);
+        *close_flag = true;
+    }
+    if menu_action_row(
+        ui,
+        MENU_WIDTH,
+        "Save As...",
+        "Ctrl+Shift+S",
+        has_image,
+        false,
+    )
+    .clicked()
+    {
+        actions.push(UiAction::SaveImageAs);
+        *close_flag = true;
+    }
+}
+
 fn build_more_popover(ui: &mut egui::Ui, state: &UiState, actions: &mut Vec<UiAction>) {
     let has_image = state.image_dimensions.is_some();
     let can_delete_now =
@@ -1769,10 +2090,11 @@ fn build_more_popover(ui: &mut egui::Ui, state: &UiState, actions: &mut Vec<UiAc
         state.can_rename_entry && state.entry_count > 0 && state.file_op_label.is_none();
     let can_reveal = state.active_path.is_some()
         || (state.archive_format.is_some() && state.source_label.is_some());
+    let mut close_now = false;
 
     if menu_action_row(ui, MENU_WIDTH, "Open File...", "Ctrl+O", true, false).clicked() {
         actions.push(UiAction::OpenFileDialog);
-        ui.close();
+        close_now = true;
     }
     if menu_action_row(
         ui,
@@ -1785,14 +2107,18 @@ fn build_more_popover(ui: &mut egui::Ui, state: &UiState, actions: &mut Vec<UiAc
     .clicked()
     {
         actions.push(UiAction::PasteImage);
-        ui.close();
+        close_now = true;
     }
+
+    ui.separator();
+
+    build_edit_menu_section(ui, state, actions, &mut close_now);
 
     ui.separator();
 
     if menu_action_row(ui, MENU_WIDTH, "Copy Image", "Ctrl+C", has_image, false).clicked() {
         actions.push(UiAction::CopyImage);
-        ui.close();
+        close_now = true;
     }
     if menu_action_row(
         ui,
@@ -1805,11 +2131,11 @@ fn build_more_popover(ui: &mut egui::Ui, state: &UiState, actions: &mut Vec<UiAc
     .clicked()
     {
         actions.push(UiAction::RevealInExplorer);
-        ui.close();
+        close_now = true;
     }
     if menu_action_row(ui, MENU_WIDTH, "Rename...", "F2", can_rename_now, false).clicked() {
         actions.push(UiAction::OpenRenameDialog);
-        ui.close();
+        close_now = true;
     }
     if menu_action_row(
         ui,
@@ -1822,14 +2148,23 @@ fn build_more_popover(ui: &mut egui::Ui, state: &UiState, actions: &mut Vec<UiAc
     .clicked()
     {
         actions.push(UiAction::DeleteImage);
-        ui.close();
+        close_now = true;
     }
     if let Some(undo_name) = &state.undo_delete_name {
         let can_undo = state.file_op_label.is_none();
         let label = format!("Restore {undo_name}");
-        if menu_action_row(ui, MENU_WIDTH, &label, "Ctrl+Z", can_undo, false).clicked() {
+        if menu_action_row(
+            ui,
+            MENU_WIDTH,
+            &label,
+            if state.can_edit_undo { "" } else { "Ctrl+Z" },
+            can_undo,
+            false,
+        )
+        .clicked()
+        {
             actions.push(UiAction::RestoreLastDeleted);
-            ui.close();
+            close_now = true;
         }
     }
 
@@ -1875,7 +2210,7 @@ fn build_more_popover(ui: &mut egui::Ui, state: &UiState, actions: &mut Vec<UiAc
 
     if menu_action_row(ui, MENU_WIDTH, "Windows Integration...", "", true, false).clicked() {
         actions.push(UiAction::OpenWindowsIntegration);
-        ui.close();
+        close_now = true;
     }
     ui.add_space(2.0);
     ui.horizontal(|ui| {
@@ -1886,6 +2221,10 @@ fn build_more_popover(ui: &mut egui::Ui, state: &UiState, actions: &mut Vec<UiAc
                 .color(TEXT_MUTED),
         );
     });
+
+    if close_now {
+        ui.close();
+    }
 }
 
 fn build_context_menu_overlay(ui: &egui::Ui, state: &mut UiState, actions: &mut Vec<UiAction>) {
@@ -1951,6 +2290,10 @@ fn build_context_menu_overlay(ui: &egui::Ui, state: &mut UiState, actions: &mut 
 
                     ui.separator();
 
+                    build_edit_menu_section(ui, state, actions, &mut close_menu);
+
+                    ui.separator();
+
                     if menu_action_row(ui, MENU_WIDTH, "Copy Image", "Ctrl+C", has_image, false)
                         .clicked()
                     {
@@ -2003,8 +2346,15 @@ fn build_context_menu_overlay(ui: &egui::Ui, state: &mut UiState, actions: &mut 
                     if let Some(name) = &undo_name {
                         let can_undo = state.file_op_label.is_none();
                         let label = format!("Restore {name}");
-                        if menu_action_row(ui, MENU_WIDTH, &label, "Ctrl+Z", can_undo, false)
-                            .clicked()
+                        if menu_action_row(
+                            ui,
+                            MENU_WIDTH,
+                            &label,
+                            if state.can_edit_undo { "" } else { "Ctrl+Z" },
+                            can_undo,
+                            false,
+                        )
+                        .clicked()
                         {
                             actions.push(UiAction::RestoreLastDeleted);
                             close_menu = true;
@@ -3922,6 +4272,932 @@ fn build_rename_modal(ui: &egui::Ui, state: &mut UiState, actions: &mut Vec<UiAc
         actions.push(UiAction::CancelRename);
     } else if submit_now {
         actions.push(UiAction::SubmitRename(rename.new_name.clone()));
+    }
+}
+
+fn build_crop_bar(
+    ui: &mut egui::Ui,
+    state: &mut UiState,
+    actions: &mut Vec<UiAction>,
+    has_modal: bool,
+) {
+    let Some((img_w, img_h)) = state.image_dimensions else {
+        return;
+    };
+    let Some(crop) = &mut state.crop else {
+        return;
+    };
+    crop.rect = crop.rect.clamped(img_w, img_h);
+
+    let bar_frame = Frame::NONE
+        .fill(CHROME_BG)
+        .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+        .inner_margin(Margin::symmetric(10, 6));
+
+    egui::Panel::bottom("crop_bar")
+        .min_size(38.0)
+        .frame(bar_frame)
+        .show(ui, |ui| {
+            if has_modal {
+                ui.disable();
+            }
+
+            ui.horizontal_wrapped(|ui| {
+                ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
+
+                // Coordinate & dimension spinboxes.
+                let mut x = crop.rect.x;
+                let mut y = crop.rect.y;
+                let mut w = crop.rect.width;
+                let mut h = crop.rect.height;
+                let locked = crop.preset.ratio(img_w, img_h, crop.swapped);
+
+                ui.label(egui::RichText::new("X").small().color(TEXT_MUTED));
+                let rx = ui.add(
+                    egui::DragValue::new(&mut x)
+                        .speed(1.0)
+                        .range(0..=img_w.saturating_sub(1)),
+                );
+                ui.label(egui::RichText::new("Y").small().color(TEXT_MUTED));
+                let ry = ui.add(
+                    egui::DragValue::new(&mut y)
+                        .speed(1.0)
+                        .range(0..=img_h.saturating_sub(1)),
+                );
+                ui.label(egui::RichText::new("W").small().color(TEXT_MUTED));
+                let rw = ui.add(egui::DragValue::new(&mut w).speed(1.0).range(1..=img_w));
+                ui.label(egui::RichText::new("H").small().color(TEXT_MUTED));
+                let rh = ui.add(egui::DragValue::new(&mut h).speed(1.0).range(1..=img_h));
+
+                if rx.changed() || ry.changed() {
+                    crop.rect.x = x.min(img_w.saturating_sub(1));
+                    crop.rect.y = y.min(img_h.saturating_sub(1));
+                    crop.rect = crop.rect.clamped(img_w, img_h);
+                } else if rw.changed() {
+                    let max_w = (img_w - crop.rect.x).max(1);
+                    let clamped_w = w.clamp(1, max_w);
+                    if let Some((ar_w, ar_h)) = locked {
+                        let target_h = ((f64::from(clamped_w) * ar_h / ar_w).round() as u32)
+                            .clamp(1, (img_h - crop.rect.y).max(1));
+                        let adj_w =
+                            ((f64::from(target_h) * ar_w / ar_h).round() as u32).clamp(1, max_w);
+                        crop.rect.width = adj_w;
+                        crop.rect.height = target_h;
+                    } else {
+                        crop.rect.width = clamped_w;
+                    }
+                    crop.rect = crop.rect.clamped(img_w, img_h);
+                } else if rh.changed() {
+                    let max_h = (img_h - crop.rect.y).max(1);
+                    let clamped_h = h.clamp(1, max_h);
+                    if let Some((ar_w, ar_h)) = locked {
+                        let target_w = ((f64::from(clamped_h) * ar_w / ar_h).round() as u32)
+                            .clamp(1, (img_w - crop.rect.x).max(1));
+                        let adj_h =
+                            ((f64::from(target_w) * ar_h / ar_w).round() as u32).clamp(1, max_h);
+                        crop.rect.width = target_w;
+                        crop.rect.height = adj_h;
+                    } else {
+                        crop.rect.height = clamped_h;
+                    }
+                    crop.rect = crop.rect.clamped(img_w, img_h);
+                }
+
+                ui.separator();
+
+                // Aspect ratio presets & orientation swap.
+                for preset in CropAspectPreset::ALL_BAR_PRESETS {
+                    let selected = crop.preset == preset;
+                    if compact_filter_pill(ui, preset.label(), selected)
+                        .on_hover_text(match preset {
+                            CropAspectPreset::Free => "Freeform aspect ratio",
+                            CropAspectPreset::Original => "Lock to original image aspect ratio",
+                            CropAspectPreset::Square => "Lock 1:1 square aspect ratio",
+                            CropAspectPreset::Ratio4x3 => "Lock 4:3 aspect ratio",
+                            CropAspectPreset::Ratio3x2 => "Lock 3:2 aspect ratio",
+                            CropAspectPreset::Ratio16x9 => "Lock 16:9 aspect ratio",
+                        })
+                        .clicked()
+                    {
+                        crop.preset = preset;
+                        if let Some((ar_w, ar_h)) = preset.ratio(img_w, img_h, crop.swapped) {
+                            crop.rect = fit_crop_to_aspect(crop.rect, img_w, img_h, ar_w, ar_h);
+                        }
+                    }
+                }
+
+                let can_swap = crop
+                    .preset
+                    .ratio(img_w, img_h, false)
+                    .is_some_and(|(aw, ah)| (aw - ah).abs() > 1e-6);
+                if icon_button(
+                    ui,
+                    Icon::Swap,
+                    Vec2::splat(24.0),
+                    crop.swapped && can_swap,
+                    can_swap,
+                    "Swap aspect ratio orientation (landscape / portrait)",
+                )
+                .clicked()
+                {
+                    crop.swapped = !crop.swapped;
+                    if let Some((ar_w, ar_h)) = crop.preset.ratio(img_w, img_h, crop.swapped) {
+                        crop.rect = fit_crop_to_aspect(crop.rect, img_w, img_h, ar_w, ar_h);
+                    }
+                }
+
+                if compact_filter_pill(ui, "Grid", crop.show_thirds)
+                    .on_hover_text("Toggle rule-of-thirds overlay guides")
+                    .clicked()
+                {
+                    crop.show_thirds = !crop.show_thirds;
+                }
+
+                if ui
+                    .button("Reset")
+                    .on_hover_text("Reset crop to full image")
+                    .clicked()
+                {
+                    let full = CropRect::full(img_w, img_h);
+                    crop.rect = match crop.preset.ratio(img_w, img_h, crop.swapped) {
+                        Some((ar_w, ar_h)) => fit_crop_to_aspect(full, img_w, img_h, ar_w, ar_h),
+                        None => full,
+                    };
+                }
+
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+
+                    let apply_btn = egui::Button::new(
+                        egui::RichText::new("Apply").strong().color(Color32::WHITE),
+                    )
+                    .fill(ACTIVE_PILL_BG)
+                    .stroke(Stroke::new(1.0, ACCENT));
+                    if ui
+                        .add(apply_btn)
+                        .on_hover_text("Apply crop in viewer (Enter)")
+                        .clicked()
+                    {
+                        actions.push(UiAction::ApplyCrop);
+                    }
+
+                    if ui
+                        .button("Cancel")
+                        .on_hover_text("Exit Crop Mode (Esc)")
+                        .clicked()
+                    {
+                        actions.push(UiAction::CancelCrop);
+                    }
+
+                    if ui
+                        .button("Save...")
+                        .on_hover_text("Save cropped region directly to a new file")
+                        .clicked()
+                    {
+                        actions.push(UiAction::CropToFile);
+                    }
+
+                    if ui
+                        .button("Copy")
+                        .on_hover_text("Copy cropped region to Clipboard")
+                        .clicked()
+                    {
+                        actions.push(UiAction::CropToClipboard);
+                    }
+                });
+            });
+        });
+}
+
+fn compact_filter_pill(ui: &mut egui::Ui, label: &str, selected: bool) -> egui::Response {
+    let btn = egui::Button::new(egui::RichText::new(label).small().color(if selected {
+        Color32::WHITE
+    } else {
+        TEXT_SECONDARY
+    }))
+    .fill(if selected { ACTIVE_PILL_BG } else { WELL_BG })
+    .stroke(Stroke::new(
+        1.0,
+        if selected { ACCENT } else { BORDER_SUBTLE },
+    ))
+    .corner_radius(CornerRadius::same(5));
+    ui.add(btn)
+}
+
+fn build_crop_overlay(
+    ui: &egui::Ui,
+    viewport_rect: Rect,
+    surface_response: &egui::Response,
+    has_modal: bool,
+    state: &mut UiState,
+    actions: &mut Vec<UiAction>,
+) {
+    let Some((img_w, img_h)) = state.image_dimensions else {
+        return;
+    };
+    let Some(crop) = &mut state.crop else {
+        return;
+    };
+    crop.rect = crop.rect.clamped(img_w, img_h);
+
+    let ppp = ui.ctx().pixels_per_point();
+    let (surf_w, surf_h) =
+        if state.viewport_surface_size[0] > 0 && state.viewport_surface_size[1] > 0 {
+            (
+                state.viewport_surface_size[0],
+                state.viewport_surface_size[1],
+            )
+        } else {
+            let cr = ui.ctx().content_rect();
+            (
+                (cr.width() * ppp).round().max(1.0) as u32,
+                (cr.height() * ppp).round().max(1.0) as u32,
+            )
+        };
+    let physical_vp =
+        crate::render::frame::logical_rect_to_physical(viewport_rect, ppp, surf_w, surf_h);
+    let Some(mapping) = compute_image_screen_mapping(
+        physical_vp,
+        ppp,
+        [img_w, img_h],
+        state.zoom_mode,
+        state.viewport_pan_offset,
+        state.smooth_scaling,
+    ) else {
+        return;
+    };
+
+    let p0 = mapping.image_to_screen(crop.rect.x as f32, crop.rect.y as f32);
+    let p1 = mapping.image_to_screen(
+        (crop.rect.x + crop.rect.width) as f32,
+        (crop.rect.y + crop.rect.height) as f32,
+    );
+    let mut crop_screen = Rect::from_min_max(Pos2::new(p0[0], p0[1]), Pos2::new(p1[0], p1[1]));
+
+    // Handle pointer interaction when unobstructed by menus/modals and not Space-panning.
+    let menu_open = state.context_menu_pos.is_some() || egui::Popup::is_any_open(ui.ctx());
+    let space_down = ui.input(|i| i.key_down(egui::Key::Space));
+    let shift_down = ui.input(|i| i.modifiers.shift);
+    let primary_down = ui.input(|i| i.pointer.button_down(egui::PointerButton::Primary));
+
+    if !has_modal && !menu_open {
+        let pointer_pos = ui
+            .ctx()
+            .pointer_latest_pos()
+            .or_else(|| surface_response.interact_pointer_pos());
+
+        if space_down {
+            if surface_response.hovered() {
+                ui.ctx().set_cursor_icon(egui::CursorIcon::Grab);
+            }
+            if !primary_down {
+                crop.drag = None;
+            }
+        } else {
+            if surface_response.drag_started_by(egui::PointerButton::Primary)
+                && let Some(pos) = pointer_pos
+                && viewport_rect.contains(pos)
+            {
+                let start_px = mapping.screen_to_image(pos.x, pos.y);
+                let handle =
+                    detect_crop_handle(pos, crop_screen).unwrap_or(CropHandle::NewSelection {
+                        anchor: [
+                            start_px[0].clamp(0.0, img_w as f32),
+                            start_px[1].clamp(0.0, img_h as f32),
+                        ],
+                    });
+                crop.drag = Some(CropDragState {
+                    handle,
+                    start_px,
+                    start_rect: crop.rect,
+                });
+            }
+
+            if let Some(drag) = crop.drag
+                && primary_down
+                && let Some(pos) = pointer_pos
+            {
+                let cur_px = mapping.screen_to_image(pos.x, pos.y);
+                let effective_ratio = if shift_down {
+                    match crop.preset {
+                        CropAspectPreset::Free => Some((1.0, 1.0)),
+                        _ => None,
+                    }
+                } else {
+                    crop.preset.ratio(img_w, img_h, crop.swapped)
+                };
+                crop.rect = apply_crop_drag(
+                    drag.start_rect,
+                    drag.handle,
+                    drag.start_px,
+                    cur_px,
+                    img_w,
+                    img_h,
+                    effective_ratio,
+                );
+                let np0 = mapping.image_to_screen(crop.rect.x as f32, crop.rect.y as f32);
+                let np1 = mapping.image_to_screen(
+                    (crop.rect.x + crop.rect.width) as f32,
+                    (crop.rect.y + crop.rect.height) as f32,
+                );
+                crop_screen =
+                    Rect::from_min_max(Pos2::new(np0[0], np0[1]), Pos2::new(np1[0], np1[1]));
+            }
+
+            if surface_response.drag_stopped() || !primary_down {
+                crop.drag = None;
+            }
+
+            if surface_response.double_clicked_by(egui::PointerButton::Primary)
+                && let Some(pos) = pointer_pos
+                && crop_screen.contains(pos)
+            {
+                actions.push(UiAction::ApplyCrop);
+            }
+
+            if let Some(active_drag) = crop.drag {
+                ui.ctx()
+                    .set_cursor_icon(cursor_for_crop_handle(Some(active_drag.handle)));
+            } else if surface_response.hovered()
+                && let Some(pos) = pointer_pos
+            {
+                let hover_handle = detect_crop_handle(pos, crop_screen);
+                ui.ctx()
+                    .set_cursor_icon(cursor_for_crop_handle(hover_handle));
+            }
+        }
+    } else {
+        crop.drag = None;
+    }
+
+    // Draw dimmed outer scrim, border, thirds grid, handles, and live dimensions badge.
+    let painter = ui.painter_at(viewport_rect);
+    let scrim = Color32::from_rgba_unmultiplied(8, 10, 13, 155);
+    let clip = crop_screen.intersect(viewport_rect);
+
+    if clip.is_positive() {
+        if clip.min.y > viewport_rect.min.y {
+            painter.rect_filled(
+                Rect::from_min_max(
+                    viewport_rect.min,
+                    Pos2::new(viewport_rect.max.x, clip.min.y),
+                ),
+                0.0,
+                scrim,
+            );
+        }
+        if clip.max.y < viewport_rect.max.y {
+            painter.rect_filled(
+                Rect::from_min_max(
+                    Pos2::new(viewport_rect.min.x, clip.max.y),
+                    viewport_rect.max,
+                ),
+                0.0,
+                scrim,
+            );
+        }
+        if clip.min.x > viewport_rect.min.x {
+            painter.rect_filled(
+                Rect::from_min_max(
+                    Pos2::new(viewport_rect.min.x, clip.min.y),
+                    Pos2::new(clip.min.x, clip.max.y),
+                ),
+                0.0,
+                scrim,
+            );
+        }
+        if clip.max.x < viewport_rect.max.x {
+            painter.rect_filled(
+                Rect::from_min_max(
+                    Pos2::new(clip.max.x, clip.min.y),
+                    Pos2::new(viewport_rect.max.x, clip.max.y),
+                ),
+                0.0,
+                scrim,
+            );
+        }
+    } else {
+        painter.rect_filled(viewport_rect, 0.0, scrim);
+    }
+
+    // Crisp outer halo + inner white border.
+    painter.rect_stroke(
+        crop_screen,
+        0.0,
+        Stroke::new(2.5, Color32::from_rgba_unmultiplied(0, 0, 0, 150)),
+        egui::StrokeKind::Outside,
+    );
+    painter.rect_stroke(
+        crop_screen,
+        0.0,
+        Stroke::new(1.5, Color32::from_rgb(244, 247, 252)),
+        egui::StrokeKind::Middle,
+    );
+
+    if crop.show_thirds && crop_screen.width() >= 28.0 && crop_screen.height() >= 28.0 {
+        let grid_stroke = Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 78));
+        for step in [1.0 / 3.0, 2.0 / 3.0] {
+            let x = crop_screen.min.x + crop_screen.width() * step;
+            let y = crop_screen.min.y + crop_screen.height() * step;
+            painter.line_segment(
+                [
+                    Pos2::new(x, crop_screen.min.y),
+                    Pos2::new(x, crop_screen.max.y),
+                ],
+                grid_stroke,
+            );
+            painter.line_segment(
+                [
+                    Pos2::new(crop_screen.min.x, y),
+                    Pos2::new(crop_screen.max.x, y),
+                ],
+                grid_stroke,
+            );
+        }
+    }
+
+    // 8 handles: corner L-brackets + side center bars.
+    let corner_len = 13.0f32
+        .min(crop_screen.width() * 0.35)
+        .min(crop_screen.height() * 0.35);
+    let handle_fg = Stroke::new(3.0, Color32::WHITE);
+    let handle_bg = Stroke::new(5.0, Color32::from_rgba_unmultiplied(0, 0, 0, 175));
+    if corner_len >= 4.0 {
+        let c_pts = [
+            (
+                Pos2::new(crop_screen.min.x, crop_screen.min.y + corner_len),
+                Pos2::new(crop_screen.min.x, crop_screen.min.y),
+                Pos2::new(crop_screen.min.x + corner_len, crop_screen.min.y),
+            ),
+            (
+                Pos2::new(crop_screen.max.x - corner_len, crop_screen.min.y),
+                Pos2::new(crop_screen.max.x, crop_screen.min.y),
+                Pos2::new(crop_screen.max.x, crop_screen.min.y + corner_len),
+            ),
+            (
+                Pos2::new(crop_screen.max.x, crop_screen.max.y - corner_len),
+                Pos2::new(crop_screen.max.x, crop_screen.max.y),
+                Pos2::new(crop_screen.max.x - corner_len, crop_screen.max.y),
+            ),
+            (
+                Pos2::new(crop_screen.min.x + corner_len, crop_screen.max.y),
+                Pos2::new(crop_screen.min.x, crop_screen.max.y),
+                Pos2::new(crop_screen.min.x, crop_screen.max.y - corner_len),
+            ),
+        ];
+        for (a, b, c) in c_pts {
+            painter.line_segment([a, b], handle_bg);
+            painter.line_segment([b, c], handle_bg);
+            painter.line_segment([a, b], handle_fg);
+            painter.line_segment([b, c], handle_fg);
+        }
+    }
+
+    let edge_half_w = 9.0f32.min(crop_screen.width() * 0.22);
+    let edge_half_h = 9.0f32.min(crop_screen.height() * 0.22);
+    if edge_half_w >= 4.0 {
+        let cx = crop_screen.center().x;
+        for ey in [crop_screen.min.y, crop_screen.max.y] {
+            let seg = [
+                Pos2::new(cx - edge_half_w, ey),
+                Pos2::new(cx + edge_half_w, ey),
+            ];
+            painter.line_segment(seg, handle_bg);
+            painter.line_segment(seg, handle_fg);
+        }
+    }
+    if edge_half_h >= 4.0 {
+        let cy = crop_screen.center().y;
+        for ex in [crop_screen.min.x, crop_screen.max.x] {
+            let seg = [
+                Pos2::new(ex, cy - edge_half_h),
+                Pos2::new(ex, cy + edge_half_h),
+            ];
+            painter.line_segment(seg, handle_bg);
+            painter.line_segment(seg, handle_fg);
+        }
+    }
+
+    // Floating W x H pill badge near top-left of selection.
+    let badge_text = format!("{} × {}", crop.rect.width, crop.rect.height);
+    let font = FontId::new(11.5, FontFamily::Proportional);
+    let galley = painter.layout_no_wrap(badge_text, font, Color32::WHITE);
+    let pill_size = galley.size() + Vec2::new(12.0, 6.0);
+    let raw_pos = if crop_screen.min.y - pill_size.y - 6.0 >= viewport_rect.min.y + 4.0 {
+        Pos2::new(crop_screen.min.x, crop_screen.min.y - pill_size.y - 6.0)
+    } else {
+        Pos2::new(crop_screen.min.x + 8.0, crop_screen.min.y + 8.0)
+    };
+    let clamped_x = raw_pos.x.clamp(
+        viewport_rect.min.x + 6.0,
+        (viewport_rect.max.x - pill_size.x - 6.0).max(viewport_rect.min.x + 6.0),
+    );
+    let clamped_y = raw_pos.y.clamp(
+        viewport_rect.min.y + 6.0,
+        (viewport_rect.max.y - pill_size.y - 6.0).max(viewport_rect.min.y + 6.0),
+    );
+    let badge_rect = Rect::from_min_size(Pos2::new(clamped_x, clamped_y), pill_size);
+    painter.rect(
+        badge_rect,
+        CornerRadius::same(5),
+        Color32::from_rgba_unmultiplied(20, 22, 27, 225),
+        Stroke::new(1.0, BORDER_STRONG),
+        egui::StrokeKind::Inside,
+    );
+    painter.galley(badge_rect.min + Vec2::new(6.0, 3.0), galley, Color32::WHITE);
+}
+
+fn detect_crop_handle(pos: Pos2, crop_rect: Rect) -> Option<CropHandle> {
+    let c_hit = 11.0;
+    let e_hit = 8.0;
+
+    let near_left = (pos.x - crop_rect.min.x).abs() <= c_hit;
+    let near_right = (pos.x - crop_rect.max.x).abs() <= c_hit;
+    let near_top = (pos.y - crop_rect.min.y).abs() <= c_hit;
+    let near_bottom = (pos.y - crop_rect.max.y).abs() <= c_hit;
+
+    if near_left && near_top {
+        return Some(CropHandle::NW);
+    }
+    if near_right && near_top {
+        return Some(CropHandle::NE);
+    }
+    if near_right && near_bottom {
+        return Some(CropHandle::SE);
+    }
+    if near_left && near_bottom {
+        return Some(CropHandle::SW);
+    }
+
+    let in_x_span = pos.x >= crop_rect.min.x - e_hit && pos.x <= crop_rect.max.x + e_hit;
+    let in_y_span = pos.y >= crop_rect.min.y - e_hit && pos.y <= crop_rect.max.y + e_hit;
+    if in_x_span && (pos.y - crop_rect.min.y).abs() <= e_hit {
+        return Some(CropHandle::N);
+    }
+    if in_x_span && (pos.y - crop_rect.max.y).abs() <= e_hit {
+        return Some(CropHandle::S);
+    }
+    if in_y_span && (pos.x - crop_rect.min.x).abs() <= e_hit {
+        return Some(CropHandle::W);
+    }
+    if in_y_span && (pos.x - crop_rect.max.x).abs() <= e_hit {
+        return Some(CropHandle::E);
+    }
+
+    if crop_rect.contains(pos) {
+        return Some(CropHandle::Move);
+    }
+    None
+}
+
+fn cursor_for_crop_handle(handle: Option<CropHandle>) -> egui::CursorIcon {
+    match handle {
+        Some(CropHandle::NW | CropHandle::SE) => egui::CursorIcon::ResizeNwSe,
+        Some(CropHandle::NE | CropHandle::SW) => egui::CursorIcon::ResizeNeSw,
+        Some(CropHandle::N | CropHandle::S) => egui::CursorIcon::ResizeVertical,
+        Some(CropHandle::E | CropHandle::W) => egui::CursorIcon::ResizeHorizontal,
+        Some(CropHandle::Move) => egui::CursorIcon::Move,
+        Some(CropHandle::NewSelection { .. }) | None => egui::CursorIcon::Crosshair,
+    }
+}
+
+fn build_resize_modal(ui: &egui::Ui, state: &mut UiState, actions: &mut Vec<UiAction>) {
+    let Some(modal) = &mut state.resize_modal else {
+        return;
+    };
+
+    let screen_rect = ui.ctx().content_rect();
+    egui::Area::new(ui.scope_id().with("resize_backdrop"))
+        .order(egui::Order::Middle)
+        .fade_in(false)
+        .fixed_pos(screen_rect.min)
+        .interactable(true)
+        .show(ui.ctx(), |ui| {
+            let (rect, _) = ui.allocate_exact_size(screen_rect.size(), Sense::click());
+            ui.painter()
+                .rect_filled(rect, 0.0, Color32::from_rgba_unmultiplied(0, 0, 0, 165));
+        });
+
+    let mut apply_now = false;
+    let mut cancel_now = ui.input(|i| i.key_pressed(egui::Key::Escape));
+
+    egui::Area::new(ui.scope_id().with("resize_modal"))
+        .order(egui::Order::Foreground)
+        .fade_in(false)
+        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+        .show(ui.ctx(), |ui| {
+            Frame::window(ui.style())
+                .fill(POPUP_BG)
+                .stroke(Stroke::new(1.0, BORDER_STRONG))
+                .corner_radius(CornerRadius::same(10))
+                .inner_margin(Margin::same(18))
+                .show(ui, |ui| {
+                    ui.set_width(360.0);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new("Resize Image")
+                                .strong()
+                                .color(TEXT_PRIMARY),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "{} × {} px",
+                                    modal.orig_w, modal.orig_h
+                                ))
+                                .small()
+                                .color(TEXT_MUTED),
+                            );
+                        });
+                    });
+                    ui.separator();
+                    ui.add_space(8.0);
+
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 6.0;
+                        if compact_filter_pill(ui, "Pixels", !modal.use_percent).clicked() {
+                            modal.use_percent = false;
+                        }
+                        if compact_filter_pill(ui, "Percent", modal.use_percent).clicked() {
+                            modal.use_percent = true;
+                        }
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.checkbox(&mut modal.lock_aspect, "Lock aspect");
+                        });
+                    });
+                    ui.add_space(8.0);
+
+                    if modal.use_percent {
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new("Width %").color(TEXT_SECONDARY));
+                            let pw_resp = ui.add(
+                                egui::DragValue::new(&mut modal.percent_w)
+                                    .speed(0.5)
+                                    .range(1.0..=1000.0)
+                                    .suffix("%"),
+                            );
+                            if modal.request_focus {
+                                pw_resp.request_focus();
+                                modal.request_focus = false;
+                            }
+                            ui.add_space(12.0);
+                            ui.label(egui::RichText::new("Height %").color(TEXT_SECONDARY));
+                            let ph_resp = ui.add(
+                                egui::DragValue::new(&mut modal.percent_h)
+                                    .speed(0.5)
+                                    .range(1.0..=1000.0)
+                                    .suffix("%"),
+                            );
+                            if pw_resp.changed() {
+                                if modal.lock_aspect {
+                                    modal.percent_h = modal.percent_w;
+                                }
+                                modal.width =
+                                    ((f64::from(modal.orig_w) * f64::from(modal.percent_w) / 100.0)
+                                        .round() as u32)
+                                        .clamp(1, MAX_EDIT_DIMENSION);
+                                modal.height =
+                                    ((f64::from(modal.orig_h) * f64::from(modal.percent_h) / 100.0)
+                                        .round() as u32)
+                                        .clamp(1, MAX_EDIT_DIMENSION);
+                            } else if ph_resp.changed() {
+                                if modal.lock_aspect {
+                                    modal.percent_w = modal.percent_h;
+                                }
+                                modal.width =
+                                    ((f64::from(modal.orig_w) * f64::from(modal.percent_w) / 100.0)
+                                        .round() as u32)
+                                        .clamp(1, MAX_EDIT_DIMENSION);
+                                modal.height =
+                                    ((f64::from(modal.orig_h) * f64::from(modal.percent_h) / 100.0)
+                                        .round() as u32)
+                                        .clamp(1, MAX_EDIT_DIMENSION);
+                            }
+                        });
+                    } else {
+                        ui.horizontal(|ui| {
+                            ui.label(egui::RichText::new("Width").color(TEXT_SECONDARY));
+                            let w_resp = ui.add(
+                                egui::DragValue::new(&mut modal.width)
+                                    .speed(1.0)
+                                    .range(1..=MAX_EDIT_DIMENSION)
+                                    .suffix(" px"),
+                            );
+                            if modal.request_focus {
+                                w_resp.request_focus();
+                                modal.request_focus = false;
+                            }
+                            ui.add_space(12.0);
+                            ui.label(egui::RichText::new("Height").color(TEXT_SECONDARY));
+                            let h_resp = ui.add(
+                                egui::DragValue::new(&mut modal.height)
+                                    .speed(1.0)
+                                    .range(1..=MAX_EDIT_DIMENSION)
+                                    .suffix(" px"),
+                            );
+                            if w_resp.changed() {
+                                modal.width = modal.width.clamp(1, MAX_EDIT_DIMENSION);
+                                if modal.lock_aspect {
+                                    modal.height =
+                                        ((f64::from(modal.width) * f64::from(modal.orig_h)
+                                            / f64::from(modal.orig_w))
+                                        .round() as u32)
+                                            .clamp(1, MAX_EDIT_DIMENSION);
+                                }
+                                modal.percent_w = (modal.width as f32 / modal.orig_w as f32
+                                    * 100.0)
+                                    .clamp(1.0, 1000.0);
+                                modal.percent_h = (modal.height as f32 / modal.orig_h as f32
+                                    * 100.0)
+                                    .clamp(1.0, 1000.0);
+                            } else if h_resp.changed() {
+                                modal.height = modal.height.clamp(1, MAX_EDIT_DIMENSION);
+                                if modal.lock_aspect {
+                                    modal.width =
+                                        ((f64::from(modal.height) * f64::from(modal.orig_w)
+                                            / f64::from(modal.orig_h))
+                                        .round() as u32)
+                                            .clamp(1, MAX_EDIT_DIMENSION);
+                                }
+                                modal.percent_w = (modal.width as f32 / modal.orig_w as f32
+                                    * 100.0)
+                                    .clamp(1.0, 1000.0);
+                                modal.percent_h = (modal.height as f32 / modal.orig_h as f32
+                                    * 100.0)
+                                    .clamp(1.0, 1000.0);
+                            }
+                        });
+                    }
+
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("Scale").small().color(TEXT_MUTED));
+                        for pct in [25u32, 50, 75, 150, 200] {
+                            if compact_filter_pill(ui, &format!("{pct}%"), false).clicked() {
+                                modal.width = ((f64::from(modal.orig_w) * f64::from(pct) / 100.0)
+                                    .round() as u32)
+                                    .clamp(1, MAX_EDIT_DIMENSION);
+                                modal.height = ((f64::from(modal.orig_h) * f64::from(pct) / 100.0)
+                                    .round()
+                                    as u32)
+                                    .clamp(1, MAX_EDIT_DIMENSION);
+                                modal.percent_w = pct as f32;
+                                modal.percent_h = pct as f32;
+                            }
+                        }
+                    });
+
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        ui.label(egui::RichText::new("Filter").small().color(TEXT_MUTED));
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                            for filter in ResizeFilter::ALL {
+                                let short = match filter {
+                                    ResizeFilter::Lanczos3 => "Lanczos3",
+                                    ResizeFilter::CatmullRom => "Catmull-Rom",
+                                    ResizeFilter::Triangle => "Bilinear",
+                                    ResizeFilter::Nearest => "Nearest",
+                                };
+                                if compact_filter_pill(ui, short, modal.filter == filter)
+                                    .on_hover_text(filter.label())
+                                    .clicked()
+                                {
+                                    modal.filter = filter;
+                                }
+                            }
+                        });
+                    });
+
+                    ui.add_space(8.0);
+                    ui.label(
+                        egui::RichText::new(format!(
+                            "Output: {} × {} px",
+                            modal.width, modal.height
+                        ))
+                        .small()
+                        .color(ACCENT),
+                    );
+
+                    ui.add_space(12.0);
+                    ui.horizontal(|ui| {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let resize_btn = egui::Button::new(
+                                egui::RichText::new("Resize").strong().color(Color32::WHITE),
+                            )
+                            .fill(ACTIVE_PILL_BG)
+                            .stroke(Stroke::new(1.0, ACCENT));
+                            if ui.add(resize_btn).clicked() {
+                                apply_now = true;
+                            }
+                            let cancel_resp = ui.button("Cancel");
+                            if cancel_resp.clicked() {
+                                cancel_now = true;
+                            } else if !cancel_resp.has_focus()
+                                && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                            {
+                                apply_now = true;
+                            }
+                        });
+                    });
+                });
+        });
+
+    if cancel_now {
+        actions.push(UiAction::CancelResize);
+    } else if apply_now {
+        actions.push(UiAction::ApplyResize {
+            width: modal.width,
+            height: modal.height,
+            filter: modal.filter,
+        });
+    }
+}
+
+fn build_unsaved_modal(ui: &egui::Ui, state: &mut UiState, actions: &mut Vec<UiAction>) {
+    let Some(modal) = state.unsaved_modal.clone() else {
+        return;
+    };
+
+    let screen_rect = ui.ctx().content_rect();
+    egui::Area::new(ui.scope_id().with("unsaved_backdrop"))
+        .order(egui::Order::Middle)
+        .fade_in(false)
+        .fixed_pos(screen_rect.min)
+        .interactable(true)
+        .show(ui.ctx(), |ui| {
+            let (rect, _) = ui.allocate_exact_size(screen_rect.size(), Sense::click());
+            ui.painter()
+                .rect_filled(rect, 0.0, Color32::from_rgba_unmultiplied(0, 0, 0, 165));
+        });
+
+    let mut chosen: Option<UiAction> = None;
+    if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+        chosen = Some(UiAction::UnsavedCancel);
+    }
+
+    egui::Area::new(ui.scope_id().with("unsaved_modal"))
+        .order(egui::Order::Foreground)
+        .fade_in(false)
+        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+        .show(ui.ctx(), |ui| {
+            Frame::window(ui.style())
+                .fill(POPUP_BG)
+                .stroke(Stroke::new(1.0, BORDER_STRONG))
+                .corner_radius(CornerRadius::same(10))
+                .inner_margin(Margin::same(18))
+                .show(ui, |ui| {
+                    ui.set_width(400.0);
+                    ui.label(
+                        egui::RichText::new("Unsaved Changes")
+                            .strong()
+                            .color(TEXT_PRIMARY),
+                    );
+                    ui.separator();
+                    ui.add_space(8.0);
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(format!(
+                                "\"{}\" has unsaved edits. Save before {}?",
+                                modal.display_name, modal.action_description
+                            ))
+                            .color(TEXT_SECONDARY),
+                        )
+                        .wrap(),
+                    );
+                    ui.add_space(14.0);
+                    ui.horizontal(|ui| {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if modal.can_save_in_place {
+                                let save_btn = egui::Button::new(
+                                    egui::RichText::new("Save").strong().color(Color32::WHITE),
+                                )
+                                .fill(ACTIVE_PILL_BG)
+                                .stroke(Stroke::new(1.0, ACCENT));
+                                if ui.add(save_btn).clicked() {
+                                    chosen = Some(UiAction::UnsavedSave);
+                                }
+                            }
+                            if ui.button("Save As...").clicked() {
+                                chosen = Some(UiAction::UnsavedSaveAs);
+                            }
+                            let discard_btn = egui::Button::new(
+                                egui::RichText::new("Discard")
+                                    .color(Color32::from_rgb(235, 118, 118)),
+                            );
+                            if ui.add(discard_btn).clicked() {
+                                chosen = Some(UiAction::UnsavedDiscard);
+                            }
+                            if ui.button("Cancel").clicked() {
+                                chosen = Some(UiAction::UnsavedCancel);
+                            }
+                        });
+                    });
+                });
+        });
+
+    if let Some(action) = chosen {
+        actions.push(action);
     }
 }
 

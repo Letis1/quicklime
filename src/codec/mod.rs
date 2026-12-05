@@ -1,7 +1,10 @@
+pub mod encode;
 pub mod metadata;
 pub mod stream;
 #[cfg(windows)]
 mod wic;
+
+pub use encode::{DEFAULT_JPEG_QUALITY, SaveFormat, encode_rgba_to_format, write_file_atomic};
 
 use std::io::{Cursor, Read, Seek};
 use std::sync::{Arc, OnceLock};

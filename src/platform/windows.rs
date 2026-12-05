@@ -14,8 +14,9 @@ use windows::Win32::Foundation::{
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OVERLAPPED, FILE_LIST_DIRECTORY,
     FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SIZE,
-    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, MOVE_FILE_FLAGS, MoveFileExW,
-    OPEN_EXISTING, ReadDirectoryChangesW,
+    FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, MOVE_FILE_FLAGS,
+    MOVEFILE_REPLACE_EXISTING, MOVEFILE_WRITE_THROUGH, MoveFileExW, OPEN_EXISTING,
+    ReadDirectoryChangesW,
 };
 use windows::Win32::System::Com::{
     CLSCTX_ALL, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE, CoCreateInstance, CoInitializeEx,
@@ -1143,6 +1144,39 @@ pub fn rename_file_no_replace(old_path: &Path, new_path: &Path) -> Result<(), St
             format!("Access denied or file is locked: {}", old_abs.display())
         } else {
             format!("Rename failed: {err}")
+        }
+    })
+}
+
+pub fn replace_file_atomic(tmp_path: &Path, target_path: &Path) -> Result<(), String> {
+    let tmp_abs = strip_verbatim_prefix(
+        &std::path::absolute(tmp_path)
+            .map_err(|err| format!("failed to resolve temp save path: {err}"))?,
+    );
+    let target_abs = strip_verbatim_prefix(
+        &std::path::absolute(target_path)
+            .map_err(|err| format!("failed to resolve target save path: {err}"))?,
+    );
+    let tmp_w: Vec<u16> = tmp_abs.as_os_str().encode_wide().chain(Some(0)).collect();
+    let target_w: Vec<u16> = target_abs
+        .as_os_str()
+        .encode_wide()
+        .chain(Some(0))
+        .collect();
+
+    unsafe {
+        MoveFileExW(
+            PCWSTR(tmp_w.as_ptr()),
+            PCWSTR(target_w.as_ptr()),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    }
+    .map_err(|err| {
+        let code = err.code().0 as u32 & 0xFFFF;
+        if code == 5 || code == 32 || code == 33 {
+            format!("Access denied or file is locked: {}", target_abs.display())
+        } else {
+            format!("Failed to replace {}: {err}", target_abs.display())
         }
     })
 }

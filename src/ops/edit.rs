@@ -1,0 +1,916 @@
+use std::sync::Arc;
+
+use image::RgbaImage;
+use image::imageops::{self, FilterType};
+
+use crate::codec::{DecodedFrame, MAX_DECODED_IMAGE_BYTES};
+
+/// Maximum pixel dimension permitted for single-frame resize operations.
+pub const MAX_EDIT_DIMENSION: u32 = 16_384;
+
+const MAX_EDIT_UNDO_BYTES: usize = 256 * 1024 * 1024;
+const MAX_EDIT_UNDO_STEPS: usize = 20;
+
+/// Pixel-exact rectangle within image coordinates (`0..width`, `0..height`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct CropRect {
+    pub x: u32,
+    pub y: u32,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl CropRect {
+    /// Returns a crop rectangle covering the entire image.
+    pub fn full(img_w: u32, img_h: u32) -> Self {
+        Self {
+            x: 0,
+            y: 0,
+            width: img_w.max(1),
+            height: img_h.max(1),
+        }
+    }
+
+    /// Clamps the rectangle so it is at least 1x1 and lies strictly inside `(img_w, img_h)`.
+    pub fn clamped(self, img_w: u32, img_h: u32) -> Self {
+        let max_w = img_w.max(1);
+        let max_h = img_h.max(1);
+        let x = self.x.min(max_w - 1);
+        let y = self.y.min(max_h - 1);
+        let width = self.width.clamp(1, max_w - x);
+        let height = self.height.clamp(1, max_h - y);
+        Self {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+}
+
+/// Standard aspect ratio presets for interactive cropping.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum CropAspectPreset {
+    #[default]
+    Free,
+    Original,
+    Square,
+    Ratio4x3,
+    Ratio3x2,
+    Ratio16x9,
+}
+
+impl CropAspectPreset {
+    pub const ALL_BAR_PRESETS: [Self; 6] = [
+        Self::Free,
+        Self::Original,
+        Self::Square,
+        Self::Ratio4x3,
+        Self::Ratio3x2,
+        Self::Ratio16x9,
+    ];
+
+    /// Human-readable short label for buttons and tooltips.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Free => "Free",
+            Self::Original => "Orig",
+            Self::Square => "1:1",
+            Self::Ratio4x3 => "4:3",
+            Self::Ratio3x2 => "3:2",
+            Self::Ratio16x9 => "16:9",
+        }
+    }
+
+    /// Returns `(ratio_w, ratio_h)` when locked, optionally swapped between landscape and portrait.
+    pub fn ratio(self, img_w: u32, img_h: u32, swapped: bool) -> Option<(f64, f64)> {
+        let base = match self {
+            Self::Free => return None,
+            Self::Original => (f64::from(img_w.max(1)), f64::from(img_h.max(1))),
+            Self::Square => (1.0, 1.0),
+            Self::Ratio4x3 => (4.0, 3.0),
+            Self::Ratio3x2 => (3.0, 2.0),
+            Self::Ratio16x9 => (16.0, 9.0),
+        };
+        if swapped {
+            Some((base.1, base.0))
+        } else {
+            Some(base)
+        }
+    }
+}
+
+/// Interactive handle or gesture mode for dragging a crop selection.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub enum CropHandle {
+    NW,
+    N,
+    NE,
+    E,
+    SE,
+    S,
+    SW,
+    W,
+    Move,
+    NewSelection { anchor: [f32; 2] },
+}
+
+/// Fits `rect` inside `(img_w, img_h)` around its center while satisfying `ratio_w / ratio_h`.
+pub fn fit_crop_to_aspect(
+    rect: CropRect,
+    img_w: u32,
+    img_h: u32,
+    ratio_w: f64,
+    ratio_h: f64,
+) -> CropRect {
+    let img_w = img_w.max(1);
+    let img_h = img_h.max(1);
+    let rect = rect.clamped(img_w, img_h);
+    let target = (ratio_w / ratio_h.max(f64::EPSILON)).max(f64::EPSILON);
+
+    let cx = f64::from(rect.x) + f64::from(rect.width) * 0.5;
+    let cy = f64::from(rect.y) + f64::from(rect.height) * 0.5;
+
+    let mut w = f64::from(rect.width);
+    let mut h = w / target;
+    if h > f64::from(rect.height) {
+        h = f64::from(rect.height);
+        w = h * target;
+    }
+
+    if w > f64::from(img_w) {
+        w = f64::from(img_w);
+        h = w / target;
+    }
+    if h > f64::from(img_h) {
+        h = f64::from(img_h);
+        w = h * target;
+    }
+
+    let out_w = (w.round() as u32).clamp(1, img_w);
+    let out_h = (h.round() as u32).clamp(1, img_h);
+    let x = (cx - f64::from(out_w) * 0.5)
+        .round()
+        .clamp(0.0, f64::from(img_w - out_w)) as u32;
+    let y = (cy - f64::from(out_h) * 0.5)
+        .round()
+        .clamp(0.0, f64::from(img_h - out_h)) as u32;
+
+    CropRect {
+        x,
+        y,
+        width: out_w,
+        height: out_h,
+    }
+    .clamped(img_w, img_h)
+}
+
+/// Applies a pointer drag delta in image-pixel space to produce an updated clamped `CropRect`.
+pub fn apply_crop_drag(
+    start_rect: CropRect,
+    handle: CropHandle,
+    start_px: [f32; 2],
+    current_px: [f32; 2],
+    img_w: u32,
+    img_h: u32,
+    locked_ratio: Option<(f64, f64)>,
+) -> CropRect {
+    let img_w = img_w.max(1);
+    let img_h = img_h.max(1);
+    let start_rect = start_rect.clamped(img_w, img_h);
+    let iw = f64::from(img_w);
+    let ih = f64::from(img_h);
+
+    match handle {
+        CropHandle::Move => {
+            let dx = (f64::from(current_px[0]) - f64::from(start_px[0])).round();
+            let dy = (f64::from(current_px[1]) - f64::from(start_px[1])).round();
+            let max_x = f64::from(img_w - start_rect.width);
+            let max_y = f64::from(img_h - start_rect.height);
+            let x = (f64::from(start_rect.x) + dx).clamp(0.0, max_x) as u32;
+            let y = (f64::from(start_rect.y) + dy).clamp(0.0, max_y) as u32;
+            CropRect {
+                x,
+                y,
+                width: start_rect.width,
+                height: start_rect.height,
+            }
+        }
+        CropHandle::NewSelection { anchor } => {
+            let ax = f64::from(anchor[0]).clamp(0.0, iw);
+            let ay = f64::from(anchor[1]).clamp(0.0, ih);
+            let cx = f64::from(current_px[0]).clamp(0.0, iw);
+            let cy = f64::from(current_px[1]).clamp(0.0, ih);
+            let sign_x = if cx >= ax { 1.0 } else { -1.0 };
+            let sign_y = if cy >= ay { 1.0 } else { -1.0 };
+
+            let mut w = (cx - ax).abs().max(1.0);
+            let mut h = (cy - ay).abs().max(1.0);
+            if let Some((rw, rh)) = locked_ratio {
+                let target = (rw / rh.max(f64::EPSILON)).max(f64::EPSILON);
+                let max_w = if sign_x > 0.0 { iw - ax } else { ax }.max(1.0);
+                let max_h = if sign_y > 0.0 { ih - ay } else { ay }.max(1.0);
+                if w / h > target {
+                    w = h * target;
+                } else {
+                    h = w / target;
+                }
+                if w > max_w {
+                    w = max_w;
+                    h = w / target;
+                }
+                if h > max_h {
+                    h = max_h;
+                    w = h * target;
+                }
+            }
+
+            let out_w = (w.round() as u32).clamp(1, img_w);
+            let out_h = (h.round() as u32).clamp(1, img_h);
+            let raw_x = if sign_x > 0.0 {
+                ax
+            } else {
+                ax - f64::from(out_w)
+            };
+            let raw_y = if sign_y > 0.0 {
+                ay
+            } else {
+                ay - f64::from(out_h)
+            };
+            CropRect {
+                x: raw_x.round().clamp(0.0, f64::from(img_w - out_w)) as u32,
+                y: raw_y.round().clamp(0.0, f64::from(img_h - out_h)) as u32,
+                width: out_w,
+                height: out_h,
+            }
+            .clamped(img_w, img_h)
+        }
+        edge_or_corner => {
+            let sx0 = f64::from(start_rect.x);
+            let sy0 = f64::from(start_rect.y);
+            let sx1 = f64::from(start_rect.x + start_rect.width);
+            let sy1 = f64::from(start_rect.y + start_rect.height);
+            let dx = f64::from(current_px[0]) - f64::from(start_px[0]);
+            let dy = f64::from(current_px[1]) - f64::from(start_px[1]);
+
+            let (mut x0, mut y0, mut x1, mut y1) = (sx0, sy0, sx1, sy1);
+            match edge_or_corner {
+                CropHandle::NW => {
+                    x0 = (sx0 + dx).clamp(0.0, sx1 - 1.0);
+                    y0 = (sy0 + dy).clamp(0.0, sy1 - 1.0);
+                }
+                CropHandle::N => {
+                    y0 = (sy0 + dy).clamp(0.0, sy1 - 1.0);
+                }
+                CropHandle::NE => {
+                    x1 = (sx1 + dx).clamp(sx0 + 1.0, iw);
+                    y0 = (sy0 + dy).clamp(0.0, sy1 - 1.0);
+                }
+                CropHandle::E => {
+                    x1 = (sx1 + dx).clamp(sx0 + 1.0, iw);
+                }
+                CropHandle::SE => {
+                    x1 = (sx1 + dx).clamp(sx0 + 1.0, iw);
+                    y1 = (sy1 + dy).clamp(sy0 + 1.0, ih);
+                }
+                CropHandle::S => {
+                    y1 = (sy1 + dy).clamp(sy0 + 1.0, ih);
+                }
+                CropHandle::SW => {
+                    x0 = (sx0 + dx).clamp(0.0, sx1 - 1.0);
+                    y1 = (sy1 + dy).clamp(sy0 + 1.0, ih);
+                }
+                CropHandle::W => {
+                    x0 = (sx0 + dx).clamp(0.0, sx1 - 1.0);
+                }
+                CropHandle::Move | CropHandle::NewSelection { .. } => unreachable!(),
+            }
+
+            if let Some((rw, rh)) = locked_ratio {
+                let target = (rw / rh.max(f64::EPSILON)).max(f64::EPSILON);
+                match edge_or_corner {
+                    CropHandle::N | CropHandle::S => {
+                        let h = (y1 - y0).max(1.0);
+                        let cx = (sx0 + sx1) * 0.5;
+                        let max_w = (cx.min(iw - cx) * 2.0).max(1.0);
+                        let mut w = h * target;
+                        if w > max_w {
+                            w = max_w;
+                            let clamped_h = (w / target).max(1.0);
+                            if matches!(edge_or_corner, CropHandle::N) {
+                                y0 = (y1 - clamped_h).max(0.0);
+                            } else {
+                                y1 = (y0 + clamped_h).min(ih);
+                            }
+                        }
+                        x0 = (cx - w * 0.5).max(0.0);
+                        x1 = (cx + w * 0.5).min(iw);
+                    }
+                    CropHandle::E | CropHandle::W => {
+                        let w = (x1 - x0).max(1.0);
+                        let cy = (sy0 + sy1) * 0.5;
+                        let max_h = (cy.min(ih - cy) * 2.0).max(1.0);
+                        let mut h = w / target;
+                        if h > max_h {
+                            h = max_h;
+                            let clamped_w = (h * target).max(1.0);
+                            if matches!(edge_or_corner, CropHandle::W) {
+                                x0 = (x1 - clamped_w).max(0.0);
+                            } else {
+                                x1 = (x0 + clamped_w).min(iw);
+                            }
+                        }
+                        y0 = (cy - h * 0.5).max(0.0);
+                        y1 = (cy + h * 0.5).min(ih);
+                    }
+                    CropHandle::NW | CropHandle::NE | CropHandle::SE | CropHandle::SW => {
+                        let anchor_left = matches!(edge_or_corner, CropHandle::NE | CropHandle::SE);
+                        let anchor_top = matches!(edge_or_corner, CropHandle::SW | CropHandle::SE);
+                        let max_w = if anchor_left { iw - x0 } else { x1 }.max(1.0);
+                        let max_h = if anchor_top { ih - y0 } else { y1 }.max(1.0);
+                        let mut w = (x1 - x0).max(1.0);
+                        let mut h = (y1 - y0).max(1.0);
+                        if (w - (sx1 - sx0)).abs() / max_w >= (h - (sy1 - sy0)).abs() / max_h {
+                            h = w / target;
+                        } else {
+                            w = h * target;
+                        }
+                        if w > max_w {
+                            w = max_w;
+                            h = w / target;
+                        }
+                        if h > max_h {
+                            h = max_h;
+                            w = h * target;
+                        }
+                        if anchor_left {
+                            x1 = x0 + w;
+                        } else {
+                            x0 = x1 - w;
+                        }
+                        if anchor_top {
+                            y1 = y0 + h;
+                        } else {
+                            y0 = y1 - h;
+                        }
+                    }
+                    CropHandle::Move | CropHandle::NewSelection { .. } => unreachable!(),
+                }
+            }
+
+            let out_x = x0.round().clamp(0.0, iw - 1.0) as u32;
+            let out_y = y0.round().clamp(0.0, ih - 1.0) as u32;
+            let out_w = (x1.round() as u32).saturating_sub(out_x).max(1);
+            let out_h = (y1.round() as u32).saturating_sub(out_y).max(1);
+            CropRect {
+                x: out_x,
+                y: out_y,
+                width: out_w,
+                height: out_h,
+            }
+            .clamped(img_w, img_h)
+        }
+    }
+}
+
+/// Nudges a crop rectangle by `(dx, dy)` pixels or adjusts its bottom/right extent when `resize_edge` is true.
+pub fn nudge_crop_rect(
+    rect: CropRect,
+    dx: i32,
+    dy: i32,
+    resize_edge: bool,
+    img_w: u32,
+    img_h: u32,
+) -> CropRect {
+    let img_w = img_w.max(1);
+    let img_h = img_h.max(1);
+    let rect = rect.clamped(img_w, img_h);
+    if resize_edge {
+        let new_w =
+            (i64::from(rect.width) + i64::from(dx)).clamp(1, i64::from(img_w - rect.x)) as u32;
+        let new_h =
+            (i64::from(rect.height) + i64::from(dy)).clamp(1, i64::from(img_h - rect.y)) as u32;
+        CropRect {
+            width: new_w,
+            height: new_h,
+            ..rect
+        }
+    } else {
+        let new_x =
+            (i64::from(rect.x) + i64::from(dx)).clamp(0, i64::from(img_w - rect.width)) as u32;
+        let new_y =
+            (i64::from(rect.y) + i64::from(dy)).clamp(0, i64::from(img_h - rect.height)) as u32;
+        CropRect {
+            x: new_x,
+            y: new_y,
+            ..rect
+        }
+    }
+}
+
+/// Resampling kernel used for destructive resize operations.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum ResizeFilter {
+    #[default]
+    Lanczos3,
+    CatmullRom,
+    Triangle,
+    Nearest,
+}
+
+impl ResizeFilter {
+    pub const ALL: [Self; 4] = [
+        Self::Lanczos3,
+        Self::CatmullRom,
+        Self::Triangle,
+        Self::Nearest,
+    ];
+
+    /// Human-readable filter label for the Resize dialog.
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Lanczos3 => "Lanczos3 (Sharp)",
+            Self::CatmullRom => "Catmull-Rom (Bicubic)",
+            Self::Triangle => "Bilinear",
+            Self::Nearest => "Nearest Neighbor",
+        }
+    }
+
+    fn to_image_filter(self) -> FilterType {
+        match self {
+            Self::Lanczos3 => FilterType::Lanczos3,
+            Self::CatmullRom => FilterType::CatmullRom,
+            Self::Triangle => FilterType::Triangle,
+            Self::Nearest => FilterType::Nearest,
+        }
+    }
+}
+
+/// Crops `frame` to `rect` in pixel coordinates.
+pub fn crop_rgba(frame: &DecodedFrame, rect: CropRect) -> Result<DecodedFrame, String> {
+    if frame.width == 0 || frame.height == 0 {
+        return Err("cannot crop an empty image".to_owned());
+    }
+    let rect = rect.clamped(frame.width, frame.height);
+    let src_stride = (frame.width as usize)
+        .checked_mul(4)
+        .ok_or_else(|| "source dimensions overflow RGBA stride".to_owned())?;
+    let expected_len = src_stride
+        .checked_mul(frame.height as usize)
+        .ok_or_else(|| "source dimensions overflow RGBA byte count".to_owned())?;
+    if frame.rgba.len() != expected_len {
+        return Err("source RGBA buffer length mismatch".to_owned());
+    }
+
+    let dst_stride = (rect.width as usize) * 4;
+    let dst_len = dst_stride
+        .checked_mul(rect.height as usize)
+        .ok_or_else(|| "crop dimensions overflow RGBA byte count".to_owned())?;
+    let mut out = Vec::with_capacity(dst_len);
+    let x_byte = (rect.x as usize) * 4;
+    for row in rect.y..(rect.y + rect.height) {
+        let start = (row as usize) * src_stride + x_byte;
+        out.extend_from_slice(&frame.rgba[start..(start + dst_stride)]);
+    }
+
+    Ok(DecodedFrame {
+        width: rect.width,
+        height: rect.height,
+        rgba: out,
+        delay: frame.delay,
+    })
+}
+
+/// Rotates `frame` 90 degrees clockwise.
+pub fn rotate_90_cw(frame: &DecodedFrame) -> DecodedFrame {
+    let w = frame.width as usize;
+    let h = frame.height as usize;
+    let mut out = vec![0u8; w * h * 4];
+    for y in 0..h {
+        for x in 0..w {
+            let src = (y * w + x) * 4;
+            let dst_x = h - 1 - y;
+            let dst_y = x;
+            let dst = (dst_y * h + dst_x) * 4;
+            out[dst..dst + 4].copy_from_slice(&frame.rgba[src..src + 4]);
+        }
+    }
+    DecodedFrame {
+        width: frame.height,
+        height: frame.width,
+        rgba: out,
+        delay: frame.delay,
+    }
+}
+
+/// Rotates `frame` 90 degrees counter-clockwise.
+pub fn rotate_90_ccw(frame: &DecodedFrame) -> DecodedFrame {
+    let w = frame.width as usize;
+    let h = frame.height as usize;
+    let mut out = vec![0u8; w * h * 4];
+    for y in 0..h {
+        for x in 0..w {
+            let src = (y * w + x) * 4;
+            let dst_x = y;
+            let dst_y = w - 1 - x;
+            let dst = (dst_y * h + dst_x) * 4;
+            out[dst..dst + 4].copy_from_slice(&frame.rgba[src..src + 4]);
+        }
+    }
+    DecodedFrame {
+        width: frame.height,
+        height: frame.width,
+        rgba: out,
+        delay: frame.delay,
+    }
+}
+
+/// Rotates `frame` 180 degrees.
+pub fn rotate_180(frame: &DecodedFrame) -> DecodedFrame {
+    let w = frame.width as usize;
+    let h = frame.height as usize;
+    let total_px = w * h;
+    let mut out = vec![0u8; total_px * 4];
+    for px in 0..total_px {
+        let src = px * 4;
+        let dst = (total_px - 1 - px) * 4;
+        out[dst..dst + 4].copy_from_slice(&frame.rgba[src..src + 4]);
+    }
+    DecodedFrame {
+        width: frame.width,
+        height: frame.height,
+        rgba: out,
+        delay: frame.delay,
+    }
+}
+
+/// Mirrors `frame` left-to-right.
+pub fn flip_horizontal(frame: &DecodedFrame) -> DecodedFrame {
+    let w = frame.width as usize;
+    let h = frame.height as usize;
+    let mut out = vec![0u8; w * h * 4];
+    for y in 0..h {
+        for x in 0..w {
+            let src = (y * w + x) * 4;
+            let dst = (y * w + (w - 1 - x)) * 4;
+            out[dst..dst + 4].copy_from_slice(&frame.rgba[src..src + 4]);
+        }
+    }
+    DecodedFrame {
+        width: frame.width,
+        height: frame.height,
+        rgba: out,
+        delay: frame.delay,
+    }
+}
+
+/// Mirrors `frame` top-to-bottom.
+pub fn flip_vertical(frame: &DecodedFrame) -> DecodedFrame {
+    let w = frame.width as usize;
+    let h = frame.height as usize;
+    let row_bytes = w * 4;
+    let mut out = vec![0u8; row_bytes * h];
+    for y in 0..h {
+        let src = y * row_bytes;
+        let dst = (h - 1 - y) * row_bytes;
+        out[dst..dst + row_bytes].copy_from_slice(&frame.rgba[src..src + row_bytes]);
+    }
+    DecodedFrame {
+        width: frame.width,
+        height: frame.height,
+        rgba: out,
+        delay: frame.delay,
+    }
+}
+
+/// Resizes `frame` to `new_w × new_h` using `filter`.
+pub fn resize_rgba(
+    frame: &DecodedFrame,
+    new_w: u32,
+    new_h: u32,
+    filter: ResizeFilter,
+) -> Result<DecodedFrame, String> {
+    if new_w == 0 || new_h == 0 || new_w > MAX_EDIT_DIMENSION || new_h > MAX_EDIT_DIMENSION {
+        return Err(format!(
+            "Target dimensions must be between 1 and {MAX_EDIT_DIMENSION} pixels."
+        ));
+    }
+    let out_bytes = (new_w as usize)
+        .checked_mul(new_h as usize)
+        .and_then(|px| px.checked_mul(4))
+        .ok_or_else(|| "target dimensions overflow RGBA byte count".to_owned())?;
+    if out_bytes > MAX_DECODED_IMAGE_BYTES {
+        return Err("Target image exceeds 2 GiB decoded memory limit.".to_owned());
+    }
+    let img = RgbaImage::from_raw(frame.width, frame.height, frame.rgba.clone())
+        .ok_or_else(|| "source RGBA buffer length mismatch".to_owned())?;
+    let resized = imageops::resize(&img, new_w, new_h, filter.to_image_filter());
+    Ok(DecodedFrame {
+        width: new_w,
+        height: new_h,
+        rgba: resized.into_raw(),
+        delay: frame.delay,
+    })
+}
+
+/// Bounded in-memory undo/redo session for non-file-destructive pixel edits on the active image.
+#[derive(Debug, Clone)]
+pub struct EditSession {
+    current: Arc<DecodedFrame>,
+    current_rev: u64,
+    saved_rev: u64,
+    next_rev: u64,
+    undo_stack: Vec<(u64, Arc<DecodedFrame>)>,
+    redo_stack: Vec<(u64, Arc<DecodedFrame>)>,
+    pub source_was_multiframe: bool,
+}
+
+impl EditSession {
+    /// Starts an edit session anchored at `initial` (`is_dirty()` is initially false).
+    pub fn new(initial: Arc<DecodedFrame>, source_was_multiframe: bool) -> Self {
+        Self {
+            current: initial,
+            current_rev: 0,
+            saved_rev: 0,
+            next_rev: 1,
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+            source_was_multiframe,
+        }
+    }
+
+    /// Returns the currently displayed edited frame.
+    pub fn current(&self) -> &Arc<DecodedFrame> {
+        &self.current
+    }
+
+    /// Returns true if the active frame differs from the last saved/original revision.
+    pub fn is_dirty(&self) -> bool {
+        self.current_rev != self.saved_rev
+    }
+
+    /// Returns true when at least one edit step can be undone.
+    pub fn can_undo(&self) -> bool {
+        !self.undo_stack.is_empty()
+    }
+
+    /// Returns true when at least one undone edit step can be redone.
+    pub fn can_redo(&self) -> bool {
+        !self.redo_stack.is_empty()
+    }
+
+    /// Records `next` as the new active frame, clearing redo history and enforcing memory caps.
+    pub fn push_edit(&mut self, next: Arc<DecodedFrame>) {
+        self.undo_stack
+            .push((self.current_rev, Arc::clone(&self.current)));
+        self.redo_stack.clear();
+        self.current = next;
+        self.current_rev = self.next_rev;
+        self.next_rev += 1;
+        self.trim_history();
+    }
+
+    /// Undoes the most recent edit and returns the restored frame.
+    pub fn undo(&mut self) -> Option<Arc<DecodedFrame>> {
+        let (prev_rev, prev_frame) = self.undo_stack.pop()?;
+        self.redo_stack
+            .push((self.current_rev, Arc::clone(&self.current)));
+        self.current = prev_frame;
+        self.current_rev = prev_rev;
+        Some(Arc::clone(&self.current))
+    }
+
+    /// Redoes the most recently undone edit and returns the restored frame.
+    pub fn redo(&mut self) -> Option<Arc<DecodedFrame>> {
+        let (next_rev, next_frame) = self.redo_stack.pop()?;
+        self.undo_stack
+            .push((self.current_rev, Arc::clone(&self.current)));
+        self.current = next_frame;
+        self.current_rev = next_rev;
+        self.trim_history();
+        Some(Arc::clone(&self.current))
+    }
+
+    /// Marks the active frame revision as saved to disk.
+    pub fn mark_saved(&mut self) {
+        self.saved_rev = self.current_rev;
+    }
+
+    fn trim_history(&mut self) {
+        while self.undo_stack.len() > MAX_EDIT_UNDO_STEPS {
+            self.undo_stack.remove(0);
+        }
+        let mut total_bytes: usize = self
+            .undo_stack
+            .iter()
+            .chain(self.redo_stack.iter())
+            .map(|(_, f)| f.rgba.len())
+            .sum();
+        while total_bytes > MAX_EDIT_UNDO_BYTES {
+            // Preserve at least the most recent undo entry whenever undo history is non-empty.
+            if !self.redo_stack.is_empty() {
+                let (_, removed) = self.redo_stack.remove(0);
+                total_bytes = total_bytes.saturating_sub(removed.rgba.len());
+            } else if self.undo_stack.len() > 1 {
+                let (_, removed) = self.undo_stack.remove(0);
+                total_bytes = total_bytes.saturating_sub(removed.rgba.len());
+            } else {
+                break;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::time::Duration;
+
+    use super::{
+        CropHandle, CropRect, EditSession, ResizeFilter, apply_crop_drag, crop_rgba,
+        fit_crop_to_aspect, flip_horizontal, flip_vertical, nudge_crop_rect, resize_rgba,
+        rotate_90_ccw, rotate_90_cw, rotate_180,
+    };
+    use crate::codec::DecodedFrame;
+
+    fn sample_3x2_frame() -> DecodedFrame {
+        // Row 0: A, B, C ; Row 1: D, E, F encoded in R channel (10..=60).
+        let mut rgba = Vec::with_capacity(3 * 2 * 4);
+        for id in [10u8, 20, 30, 40, 50, 60] {
+            rgba.extend_from_slice(&[id, id + 1, id + 2, 255]);
+        }
+        DecodedFrame {
+            width: 3,
+            height: 2,
+            rgba,
+            delay: Duration::from_millis(40),
+        }
+    }
+
+    fn pixel_ids(frame: &DecodedFrame) -> Vec<u8> {
+        frame.rgba.as_chunks::<4>().0.iter().map(|p| p[0]).collect()
+    }
+
+    #[test]
+    fn crop_and_orientation_transforms_preserve_exact_pixels() {
+        let src = sample_3x2_frame();
+
+        let cropped = crop_rgba(
+            &src,
+            CropRect {
+                x: 1,
+                y: 0,
+                width: 2,
+                height: 2,
+            },
+        )
+        .expect("crop");
+        assert_eq!((cropped.width, cropped.height), (2, 2));
+        assert_eq!(pixel_ids(&cropped), vec![20, 30, 50, 60]);
+
+        let cw = rotate_90_cw(&src);
+        assert_eq!((cw.width, cw.height), (2, 3));
+        assert_eq!(pixel_ids(&cw), vec![40, 10, 50, 20, 60, 30]);
+        assert_eq!(pixel_ids(&rotate_90_ccw(&cw)), pixel_ids(&src));
+
+        let ccw = rotate_90_ccw(&src);
+        assert_eq!((ccw.width, ccw.height), (2, 3));
+        assert_eq!(pixel_ids(&ccw), vec![30, 60, 20, 50, 10, 40]);
+
+        let r180 = rotate_180(&src);
+        assert_eq!(pixel_ids(&r180), vec![60, 50, 40, 30, 20, 10]);
+        assert_eq!(pixel_ids(&rotate_90_cw(&cw)), pixel_ids(&r180));
+
+        let fh = flip_horizontal(&src);
+        assert_eq!(pixel_ids(&fh), vec![30, 20, 10, 60, 50, 40]);
+        assert_eq!(pixel_ids(&flip_horizontal(&fh)), pixel_ids(&src));
+
+        let fv = flip_vertical(&src);
+        assert_eq!(pixel_ids(&fv), vec![40, 50, 60, 10, 20, 30]);
+        assert_eq!(pixel_ids(&flip_vertical(&fv)), pixel_ids(&src));
+    }
+
+    #[test]
+    fn resize_rgba_outputs_requested_dimensions_and_validates_bounds() {
+        let src = sample_3x2_frame();
+        let resized = resize_rgba(&src, 6, 4, ResizeFilter::Nearest).expect("resize");
+        assert_eq!((resized.width, resized.height), (6, 4));
+        assert_eq!(resized.rgba.len(), 6 * 4 * 4);
+
+        assert!(resize_rgba(&src, 0, 10, ResizeFilter::Lanczos3).is_err());
+        assert!(resize_rgba(&src, 20_000, 10, ResizeFilter::Lanczos3).is_err());
+    }
+
+    #[test]
+    fn crop_drag_and_aspect_helpers_clamp_and_respect_ratio() {
+        let fitted = fit_crop_to_aspect(
+            CropRect {
+                x: 0,
+                y: 0,
+                width: 800,
+                height: 600,
+            },
+            800,
+            600,
+            16.0,
+            9.0,
+        );
+        assert_eq!((fitted.width, fitted.height), (800, 450));
+        assert_eq!(fitted.y, 75);
+
+        let moved = apply_crop_drag(
+            CropRect {
+                x: 100,
+                y: 100,
+                width: 200,
+                height: 150,
+            },
+            CropHandle::Move,
+            [150.0, 150.0],
+            [1000.0, 1000.0],
+            800,
+            600,
+            None,
+        );
+        assert_eq!(
+            moved,
+            CropRect {
+                x: 600,
+                y: 450,
+                width: 200,
+                height: 150
+            }
+        );
+
+        let scaled_se = apply_crop_drag(
+            CropRect {
+                x: 100,
+                y: 100,
+                width: 200,
+                height: 200,
+            },
+            CropHandle::SE,
+            [300.0, 300.0],
+            [400.0, 350.0],
+            800,
+            600,
+            Some((1.0, 1.0)),
+        );
+        assert_eq!(scaled_se.width, scaled_se.height);
+        assert_eq!((scaled_se.x, scaled_se.y), (100, 100));
+
+        let nudged = nudge_crop_rect(
+            CropRect {
+                x: 0,
+                y: 0,
+                width: 200,
+                height: 200,
+            },
+            -20,
+            15,
+            false,
+            800,
+            600,
+        );
+        assert_eq!((nudged.x, nudged.y), (0, 15));
+    }
+
+    #[test]
+    fn edit_session_tracks_dirty_undo_redo_and_capacity() {
+        let f0 = Arc::new(sample_3x2_frame());
+        let f1 = Arc::new(rotate_90_cw(&f0));
+        let f2 = Arc::new(flip_horizontal(&f1));
+
+        let mut session = EditSession::new(Arc::clone(&f0), false);
+        assert!(!session.is_dirty());
+        assert!(!session.can_undo());
+        assert!(!session.can_redo());
+
+        session.push_edit(Arc::clone(&f1));
+        assert!(session.is_dirty());
+        assert!(session.can_undo());
+
+        session.push_edit(Arc::clone(&f2));
+        let u1 = session.undo().expect("undo 1");
+        assert_eq!((u1.width, u1.height), (f1.width, f1.height));
+        assert!(session.is_dirty());
+        assert!(session.can_redo());
+
+        // Undoing all the way back to saved_rev clears the dirty flag.
+        let u0 = session.undo().expect("undo 2");
+        assert_eq!((u0.width, u0.height), (f0.width, f0.height));
+        assert!(!session.is_dirty());
+        assert!(!session.can_undo());
+        assert!(session.can_redo());
+
+        let r1 = session.redo().expect("redo 1");
+        assert_eq!((r1.width, r1.height), (f1.width, f1.height));
+        session.mark_saved();
+        assert!(!session.is_dirty());
+
+        // New edit clears redo stack.
+        session.push_edit(Arc::clone(&f2));
+        assert!(!session.can_redo());
+        assert!(session.is_dirty());
+    }
+}

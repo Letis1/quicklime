@@ -35,6 +35,14 @@ pub enum Icon {
     ArrowDown,
     Copy,
     Check,
+    Crop,
+    RotateLeft,
+    RotateRight,
+    FlipHorizontal,
+    FlipVertical,
+    Resize,
+    Save,
+    Swap,
 }
 
 const ELEVATED_BG: Color32 = Color32::from_rgb(35, 38, 46);
@@ -128,6 +136,30 @@ fn icon_svg(icon: Icon) -> &'static str {
         }
         Icon::Check => {
             r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="2.1" stroke-linecap="round" stroke-linejoin="round"><polyline points="5 12.5 9.8 17.2 19 7.2"/></svg>"##
+        }
+        Icon::Crop => {
+            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M6.5 3v12.5A2 2 0 0 0 8.5 17.5H21"/><path d="M3 6.5h12.5A2 2 0 0 1 17.5 8.5V21"/></svg>"##
+        }
+        Icon::RotateLeft => {
+            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M4.5 9.5A8 8 0 1 1 6.2 16"/><polyline points="4 5 4.5 9.8 9.2 9.2"/></svg>"##
+        }
+        Icon::RotateRight => {
+            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M19.5 9.5A8 8 0 1 0 17.8 16"/><polyline points="20 5 19.5 9.8 14.8 9.2"/></svg>"##
+        }
+        Icon::FlipHorizontal => {
+            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><line x1="12" y1="4" x2="12" y2="20"/><polygon points="4 7 9.5 12 4 17"/><polygon points="20 7 14.5 12 20 17"/></svg>"##
+        }
+        Icon::FlipVertical => {
+            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><line x1="4" y1="12" x2="20" y2="12"/><polygon points="7 4 12 9.5 17 4"/><polygon points="7 20 12 14.5 17 20"/></svg>"##
+        }
+        Icon::Resize => {
+            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><polyline points="15 4 20 4 20 9"/><line x1="13.5" y1="10.5" x2="20" y2="4"/><polyline points="9 20 4 20 4 15"/><line x1="10.5" y1="13.5" x2="4" y2="20"/></svg>"##
+        }
+        Icon::Save => {
+            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M5 4h11.5L20 7.5V19a1.5 1.5 0 0 1-1.5 1.5h-13A1.5 1.5 0 0 1 4 19V5.5A1.5 1.5 0 0 1 5 4z"/><path d="M8 4v5h7V4"/><rect x="7.5" y="13.5" width="9" height="7"/></svg>"##
+        }
+        Icon::Swap => {
+            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><polyline points="7 8 4 5 7 2"/><line x1="4" y1="5" x2="19" y2="5"/><polyline points="17 16 20 19 17 22"/><line x1="20" y1="19" x2="5" y2="19"/></svg>"##
         }
     }
 }
