@@ -4,6 +4,8 @@ use bytemuck::{Pod, Zeroable};
 
 pub const MIN_ZOOM: f32 = 0.02;
 pub const MAX_ZOOM: f32 = 64.0;
+/// Logical inset margin around the image in Crop Mode so corner/edge handles stay clear of bars.
+pub const CROP_VIEWPORT_PADDING_LOGICAL: f32 = 16.0;
 
 /// Physical-pixel rectangle inside the swapchain reserved for the image viewport.
 #[derive(Debug, Clone, Copy, Default)]
@@ -52,10 +54,21 @@ impl Default for ViewportTransform {
 }
 
 /// Computes the effective zoom scale for `mode` given `image_size` and `viewport_size`.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn compute_effective_zoom(
     mode: ZoomMode,
     image_size: [u32; 2],
     viewport_size: [u32; 2],
+) -> f32 {
+    compute_effective_zoom_padded(mode, image_size, viewport_size, 0.0)
+}
+
+/// Computes the effective zoom scale while reserving `padding_phys` around fitted images.
+pub fn compute_effective_zoom_padded(
+    mode: ZoomMode,
+    image_size: [u32; 2],
+    viewport_size: [u32; 2],
+    padding_phys: f32,
 ) -> f32 {
     match mode {
         ZoomMode::ActualSize => 1.0,
@@ -68,8 +81,11 @@ pub fn compute_effective_zoom(
             {
                 return 1.0;
             }
-            let sx = viewport_size[0] as f32 / image_size[0] as f32;
-            let sy = viewport_size[1] as f32 / image_size[1] as f32;
+            let pad = padding_phys.max(0.0) * 2.0;
+            let avail_w = (viewport_size[0] as f32 - pad).max(1.0);
+            let avail_h = (viewport_size[1] as f32 - pad).max(1.0);
+            let sx = avail_w / image_size[0] as f32;
+            let sy = avail_h / image_size[1] as f32;
             let ratio = sx.min(sy);
             // Allow ultra-wide/tall images to shrink past MIN_ZOOM so fitting never crops.
             if matches!(mode, ZoomMode::ShrinkToFit) {
@@ -81,15 +97,17 @@ pub fn compute_effective_zoom(
     }
 }
 
-/// Clamps `pan` so the scaled image stays centered on fitted axes and within bounds on overflowing axes.
-pub fn clamp_pan(
+/// Clamps `pan` while allowing `padding_phys` overscroll beyond overflowing edges for edge handles.
+pub fn clamp_pan_padded(
     pan: [f32; 2],
     image_size: [u32; 2],
     viewport_size: [u32; 2],
     zoom: f32,
+    padding_phys: f32,
 ) -> [f32; 2] {
+    let pad = padding_phys.max(0.0) * 2.0;
     let clamp_axis = |p: f32, img_dim: u32, vp_dim: u32| -> f32 {
-        let scaled = img_dim as f32 * zoom;
+        let scaled = img_dim as f32 * zoom + pad;
         let vp = vp_dim as f32;
         if scaled <= vp || vp <= 0.0 {
             0.0
@@ -163,6 +181,7 @@ pub fn compute_image_screen_mapping(
     zoom_mode: ZoomMode,
     pan_offset: [f32; 2],
     smooth: bool,
+    padding_phys: f32,
 ) -> Option<ImageScreenMapping> {
     if !viewport_rect.is_valid()
         || image_size[0] == 0
@@ -174,8 +193,8 @@ pub fn compute_image_screen_mapping(
     }
 
     let vp_size = [viewport_rect.width, viewport_rect.height];
-    let zoom = compute_effective_zoom(zoom_mode, image_size, vp_size);
-    let clamped_pan = clamp_pan(pan_offset, image_size, vp_size, zoom);
+    let zoom = compute_effective_zoom_padded(zoom_mode, image_size, vp_size, padding_phys);
+    let clamped_pan = clamp_pan_padded(pan_offset, image_size, vp_size, zoom, padding_phys);
 
     let center_x = vp_size[0] as f32 * 0.5 + clamped_pan[0];
     let center_y = vp_size[1] as f32 * 0.5 + clamped_pan[1];
@@ -802,13 +821,38 @@ mod tests {
             (1.5, ZoomMode::ActualSize, false),
             (1.5, ZoomMode::Manual(2.0), true),
         ] {
-            let mapping =
-                compute_image_screen_mapping(vp, ppp, [400, 300], zoom_mode, [12.5, -8.0], smooth)
-                    .expect("mapping");
+            let mapping = compute_image_screen_mapping(
+                vp,
+                ppp,
+                [400, 300],
+                zoom_mode,
+                [12.5, -8.0],
+                smooth,
+                0.0,
+            )
+            .expect("mapping");
             let pt = mapping.image_to_screen(123.0, 211.0);
             let back = mapping.screen_to_image(pt[0], pt[1]);
             assert!((back[0] - 123.0).abs() < 1e-4, "x mismatch: {back:?}");
             assert!((back[1] - 211.0).abs() < 1e-4, "y mismatch: {back:?}");
         }
+
+        // With 16px crop padding, even a large fitted image keeps >= 16px clearance from all edges.
+        let padded = compute_image_screen_mapping(
+            vp,
+            1.0,
+            [1600, 1200],
+            ZoomMode::ShrinkToFit,
+            [0.0, 0.0],
+            true,
+            16.0,
+        )
+        .expect("padded mapping");
+        let top_left = padded.image_to_screen(0.0, 0.0);
+        let bottom_right = padded.image_to_screen(1600.0, 1200.0);
+        assert!(top_left[0] >= vp.x as f32 + 16.0 - 1e-4);
+        assert!(top_left[1] >= vp.y as f32 + 16.0 - 1e-4);
+        assert!(bottom_right[0] <= (vp.x + vp.width) as f32 - 16.0 + 1e-4);
+        assert!(bottom_right[1] <= (vp.y + vp.height) as f32 - 16.0 + 1e-4);
     }
 }

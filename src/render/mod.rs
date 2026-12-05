@@ -3,6 +3,7 @@ pub mod viewport;
 
 pub use frame::FrameRenderer;
 pub use viewport::{
-    MAX_ZOOM, MIN_ZOOM, ViewportRect, ViewportRenderer, ViewportTransform, ZoomMode, clamp_pan,
-    compute_effective_zoom, compute_image_screen_mapping, zoom_around_cursor,
+    CROP_VIEWPORT_PADDING_LOGICAL, MAX_ZOOM, MIN_ZOOM, ViewportRect, ViewportRenderer,
+    ViewportTransform, ZoomMode, clamp_pan_padded, compute_effective_zoom_padded,
+    compute_image_screen_mapping, zoom_around_cursor,
 };

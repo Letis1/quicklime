@@ -17,7 +17,7 @@ use crate::ops::{
     filename_stem_char_len, fit_crop_to_aspect, validate_rename_filename,
 };
 use crate::platform::{FileSystemMeta, WindowsIntegrationStatus};
-use crate::render::{ZoomMode, compute_image_screen_mapping};
+use crate::render::{CROP_VIEWPORT_PADDING_LOGICAL, ZoomMode, compute_image_screen_mapping};
 use crate::settings::{
     FILES_SIDEBAR_DEFAULT_WIDTH, FILES_SIDEBAR_MAX_WIDTH, FILES_SIDEBAR_MIN_WIDTH,
     INFO_PANEL_DEFAULT_WIDTH, INFO_PANEL_MAX_WIDTH, INFO_PANEL_MIN_WIDTH,
@@ -4554,6 +4554,7 @@ fn build_crop_overlay(
         };
     let physical_vp =
         crate::render::frame::logical_rect_to_physical(viewport_rect, ppp, surf_w, surf_h);
+    let padding_phys = (CROP_VIEWPORT_PADDING_LOGICAL * ppp).round();
     let Some(mapping) = compute_image_screen_mapping(
         physical_vp,
         ppp,
@@ -4561,6 +4562,7 @@ fn build_crop_overlay(
         state.zoom_mode,
         state.viewport_pan_offset,
         state.smooth_scaling,
+        padding_phys,
     ) else {
         return;
     };

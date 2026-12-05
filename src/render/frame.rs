@@ -1213,17 +1213,19 @@ mod tests {
     #[test]
     fn headless_render_crop_mode() {
         use crate::ops::{CropAspectPreset, CropRect};
-        use crate::render::ZoomMode;
+        use crate::render::{
+            CROP_VIEWPORT_PADDING_LOGICAL, ZoomMode, compute_effective_zoom_padded,
+        };
         use crate::ui::CropUiState;
 
         let width = 1280u32;
         let height = 800u32;
-        let img_w = 480u32;
-        let img_h = 320u32;
+        let img_w = 1600u32;
+        let img_h = 1200u32;
         let mut rgba_img = Vec::with_capacity((img_w * img_h * 4) as usize);
         for y in 0..img_h {
             for x in 0..img_w {
-                let checker = ((x / 24) + (y / 24)) % 2 == 0;
+                let checker = ((x / 64) + (y / 64)) % 2 == 0;
                 let r = if checker { 120 } else { 70 };
                 let g = ((x * 200) / img_w) as u8;
                 let b = ((y * 220) / img_h) as u8;
@@ -1246,12 +1248,7 @@ mod tests {
             edit_dirty: true,
             can_save_in_place: true,
             crop: Some(CropUiState {
-                rect: Some(CropRect {
-                    x: 80,
-                    y: 45,
-                    width: 320,
-                    height: 220,
-                }),
+                rect: Some(CropRect::full(img_w, img_h)),
                 preset: CropAspectPreset::Free,
                 swapped: false,
                 show_thirds: true,
@@ -1260,12 +1257,30 @@ mod tests {
             ..Default::default()
         };
 
+        let (_, vp_rect) = render_offscreen_frame(
+            width,
+            height,
+            &mut crop_state,
+            None,
+            ViewportTransform::default(),
+        );
+        let zoom = compute_effective_zoom_padded(
+            ZoomMode::ShrinkToFit,
+            [img_w, img_h],
+            [vp_rect.width, vp_rect.height],
+            CROP_VIEWPORT_PADDING_LOGICAL,
+        );
+        crop_state.zoom_percent = zoom * 100.0;
         let (rgba_crop, _) = render_offscreen_frame(
             width,
             height,
             &mut crop_state,
             Some((img_w, img_h, &rgba_img)),
-            ViewportTransform::default(),
+            ViewportTransform {
+                zoom,
+                pan_offset: [0.0, 0.0],
+                smooth: true,
+            },
         );
         maybe_dump_png("phase4a_crop_mode", width, height, &rgba_crop);
     }
