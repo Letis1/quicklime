@@ -1177,6 +1177,38 @@ pub fn format_icon_location(exe: &Path) -> String {
     format!("{},0", exe.display())
 }
 
+/// Returns the embedded Win32 `.ico` resource ID (`101..=121`) for an image extension.
+pub fn icon_resource_id_for_extension(ext: &str) -> u16 {
+    match ext.to_ascii_lowercase().as_str() {
+        "jpg" | "jpeg" | "jpe" | "jfif" => 101,
+        "png" | "apng" => 102,
+        "gif" => 103,
+        "webp" => 104,
+        "jxl" => 105,
+        "avif" => 106,
+        "heic" | "heif" | "hif" => 107,
+        "bmp" | "dib" => 108,
+        "tif" | "tiff" => 109,
+        "svg" | "svgz" => 110,
+        "ico" | "cur" => 111,
+        "tga" => 112,
+        "pcx" => 113,
+        "ppm" | "pgm" | "pbm" | "pnm" => 114,
+        "qoi" => 115,
+        "exr" => 116,
+        "hdr" => 117,
+        "dds" => 118,
+        "dng" | "cr2" | "cr3" | "nef" | "arw" | "orf" | "raf" | "rw2" => 119,
+        "jxr" | "wdp" => 120,
+        _ => 121,
+    }
+}
+
+/// Formats a Windows `DefaultIcon` registry value pointing to an explicit resource ID (`,-<id>`).
+pub fn format_icon_resource_location(exe: &Path, resource_id: u16) -> String {
+    format!("{},-{resource_id}", exe.display())
+}
+
 struct RegKeyGuard(HKEY);
 impl Drop for RegKeyGuard {
     fn drop(&mut self) {
@@ -1396,7 +1428,6 @@ pub fn set_image_associations(enabled: bool) -> Result<(), String> {
     if enabled {
         let exe = current_exe_clean()?;
         let open_cmd = format_open_command(&exe, "%1");
-        let icon_loc = format_icon_location(&exe);
 
         reg_write_hkcu_sz(
             r"Software\Quicklime\Capabilities",
@@ -1429,6 +1460,7 @@ pub fn set_image_associations(enabled: bool) -> Result<(), String> {
             let prog_id = format!("Quicklime.{ext}");
             let prog_key = format!(r"Software\Classes\{prog_id}");
             let upper = ext.to_ascii_uppercase();
+            let icon_loc = format_icon_resource_location(&exe, icon_resource_id_for_extension(ext));
             reg_write_hkcu_sz(&prog_key, None, &format!("{upper} Image (Quicklime)"))?;
             reg_write_hkcu_sz(&format!(r"{prog_key}\DefaultIcon"), None, &icon_loc)?;
             reg_write_hkcu_sz(&format!(r"{prog_key}\shell\open\command"), None, &open_cmd)?;
@@ -1959,7 +1991,11 @@ mod tests {
 
     #[test]
     fn rename_file_no_replace_allows_case_only_and_rejects_collisions() {
-        use super::{format_icon_location, format_open_command, rename_file_no_replace};
+        use super::{
+            format_icon_location, format_icon_resource_location, format_open_command,
+            icon_resource_id_for_extension, rename_file_no_replace,
+        };
+        use crate::source::SUPPORTED_IMAGE_EXTENSIONS;
 
         let unique = format!(
             "quicklime_rename_win_{}_{}",
@@ -2006,6 +2042,21 @@ mod tests {
             format_icon_location(exe),
             r"C:\Apps\Quicklime\quicklime.exe,0"
         );
+        assert_eq!(
+            format_icon_resource_location(exe, icon_resource_id_for_extension("png")),
+            r"C:\Apps\Quicklime\quicklime.exe,-102"
+        );
+        assert_eq!(
+            format_icon_resource_location(exe, icon_resource_id_for_extension("JPG")),
+            r"C:\Apps\Quicklime\quicklime.exe,-101"
+        );
+        for &ext in SUPPORTED_IMAGE_EXTENSIONS {
+            let id = icon_resource_id_for_extension(ext);
+            assert!(
+                (101..=121).contains(&id),
+                "unexpected icon resource id {id} for {ext}"
+            );
+        }
 
         let _ = std::fs::remove_dir_all(&dir);
     }

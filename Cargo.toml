@@ -64,6 +64,9 @@ windows = { version = "0.62", features = [
 [dev-dependencies]
 png = "0.18"
 
+[target.'cfg(windows)'.build-dependencies]
+embed-resource = "3"
+
 [profile.dev.package."*"]
 opt-level = 2
 

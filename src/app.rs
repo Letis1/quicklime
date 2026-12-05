@@ -3143,6 +3143,7 @@ impl ApplicationHandler<AppEvent> for QuicklimeApp {
 
         let mut attrs = Window::default_attributes()
             .with_title("Quicklime")
+            .with_window_icon(load_app_window_icon())
             .with_min_inner_size(LogicalSize::new(MIN_WINDOW_SIZE.0, MIN_WINDOW_SIZE.1));
 
         if let Some(saved_rect) = self.settings.window_rect {
@@ -3391,6 +3392,13 @@ impl ApplicationHandler<AppEvent> for QuicklimeApp {
             }
         }
     }
+}
+
+fn load_app_window_icon() -> Option<winit::window::Icon> {
+    let bytes = include_bytes!("../assets/icons/app_icon_64.png");
+    let img = image::load_from_memory(bytes).ok()?.into_rgba8();
+    let (w, h) = img.dimensions();
+    winit::window::Icon::from_rgba(img.into_raw(), w, h).ok()
 }
 
 fn resolve_folder_dir(path: &Path) -> Option<PathBuf> {
