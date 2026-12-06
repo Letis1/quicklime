@@ -24,9 +24,9 @@ use crate::codec::{
 };
 use crate::ops::{
     AnimEditSession, CensorMode, CropRect, CropTransform, DeletedFileRecord, EditSession,
-    FileUndoStack, Orientation, ResizeFilter, bake_monochrome_rgba, blur_rgba_region, crop_rgba,
+    FileUndoStack, Orientation, ResizeFilter, bake_monochrome_rgba, censor_rgba_region, crop_rgba,
     dirs_match, flip_horizontal, flip_vertical, next_index_after_delete, nudge_crop_rect,
-    pixelate_rgba_region, resize_rgba, rotate_90_ccw, rotate_90_cw, rotate_180,
+    render_censor_preview_rgba, resize_rgba, rotate_90_ccw, rotate_90_cw, rotate_180,
     validate_rename_filename,
 };
 use crate::platform::{
@@ -532,6 +532,7 @@ pub struct QuicklimeApp {
     monochrome_saved: bool,
     last_censor_mode: CensorMode,
     last_censor_strength: u32,
+    censor_preview_key: Option<(usize, CropRect, CensorMode, u32)>,
     pending_unsaved_action: Option<PendingUnsavedAction>,
     last_self_save: Option<(PathBuf, Instant)>,
     jpeg_quality: u8,
@@ -655,6 +656,7 @@ impl QuicklimeApp {
             monochrome_saved: false,
             last_censor_mode: CensorMode::Pixelate,
             last_censor_strength: 16,
+            censor_preview_key: None,
             pending_unsaved_action: None,
             last_self_save: None,
             jpeg_quality: DEFAULT_JPEG_QUALITY,
@@ -1867,6 +1869,80 @@ impl QuicklimeApp {
         self.request_redraw();
     }
 
+    fn sync_censor_preview_overlay(&mut self) {
+        if self.gpu.is_none() {
+            return;
+        }
+        let target = self
+            .ui_state
+            .censor
+            .as_ref()
+            .and_then(|c| c.rect.map(|r| (r, c.mode, c.strength)))
+            .and_then(|(r, mode, strength)| {
+                self.active_frame_for_edit()
+                    .map(|frame| (frame, r, mode, strength))
+            });
+
+        let Some((frame, rect, mode, strength)) = target else {
+            self.censor_preview_key = None;
+            if let Some(gpu) = &mut self.gpu {
+                gpu.frame_renderer.viewport_mut().clear_overlay_patch();
+            }
+            return;
+        };
+
+        let rect = rect.clamped(frame.width, frame.height);
+        let key = (Arc::as_ptr(&frame) as usize, rect, mode, strength);
+        let needs_upload = self.censor_preview_key != Some(key)
+            || self
+                .gpu
+                .as_ref()
+                .is_some_and(|gpu| !gpu.frame_renderer.viewport().has_overlay_patch());
+        if !needs_upload {
+            return;
+        }
+
+        let uploaded = match mode {
+            CensorMode::Black => {
+                let gpu = self.gpu.as_mut().expect("gpu checked above");
+                gpu.frame_renderer.viewport_mut().set_overlay_patch(
+                    &gpu.device,
+                    &gpu.queue,
+                    [rect.x, rect.y],
+                    [rect.width, rect.height],
+                    1,
+                    1,
+                    &[0, 0, 0, 255],
+                )
+            }
+            CensorMode::Pixelate | CensorMode::Blur => {
+                match render_censor_preview_rgba(&frame, rect, mode, strength, 1024) {
+                    Ok((pw, ph, rgba)) => {
+                        let gpu = self.gpu.as_mut().expect("gpu checked above");
+                        gpu.frame_renderer.viewport_mut().set_overlay_patch(
+                            &gpu.device,
+                            &gpu.queue,
+                            [rect.x, rect.y],
+                            [rect.width, rect.height],
+                            pw,
+                            ph,
+                            &rgba,
+                        )
+                    }
+                    Err(err) => Err(err),
+                }
+            }
+        };
+        if uploaded.is_ok() {
+            self.censor_preview_key = Some(key);
+        } else {
+            self.censor_preview_key = None;
+            if let Some(gpu) = &mut self.gpu {
+                gpu.frame_renderer.viewport_mut().clear_overlay_patch();
+            }
+        }
+    }
+
     fn enter_censor_mode(&mut self) {
         if self.ui_state.censor.is_some() {
             self.cancel_censor_mode();
@@ -1914,10 +1990,10 @@ impl QuicklimeApp {
         let label = match mode {
             CensorMode::Pixelate => format!("Pixelated {}×{}", rect.width, rect.height),
             CensorMode::Blur => format!("Blurred {}×{}", rect.width, rect.height),
+            CensorMode::Black => format!("Blacked out {}×{}", rect.width, rect.height),
         };
-        self.apply_pixel_transform(&label, PixelEditKind::Lossy, |frame| match mode {
-            CensorMode::Pixelate => pixelate_rgba_region(frame, rect, strength),
-            CensorMode::Blur => blur_rgba_region(frame, rect, strength),
+        self.apply_pixel_transform(&label, PixelEditKind::Lossy, |frame| {
+            censor_rgba_region(frame, rect, mode, strength)
         });
     }
 
@@ -5396,6 +5472,7 @@ impl QuicklimeApp {
             self.pan_offset[1] += ui_output.canvas_drag_delta.y * pixels_per_point;
         }
         self.sync_camera_transform();
+        self.sync_censor_preview_overlay();
 
         let mut actions = ui_output.actions;
         if ui_output.canvas_double_clicked {

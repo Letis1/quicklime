@@ -26,6 +26,11 @@ impl FrameRenderer {
         }
     }
 
+    /// Returns shared access to the underlying image viewport renderer.
+    pub fn viewport(&self) -> &ViewportRenderer {
+        &self.viewport
+    }
+
     /// Returns mutable access to the underlying image viewport renderer.
     #[allow(dead_code)]
     pub fn viewport_mut(&mut self) -> &mut ViewportRenderer {
@@ -290,6 +295,58 @@ mod tests {
                 frame_output = Some(ui::build_ui(ui, ui_state));
             });
             let ui_output = frame_output.expect("egui UI closure always executes");
+
+            if let (Some(censor), Some((img_w, img_h, img_rgba))) = (&ui_state.censor, sample_image)
+                && let Some(rect) = censor.rect
+            {
+                let rect = rect.clamped(img_w, img_h);
+                match censor.mode {
+                    crate::ops::CensorMode::Black => {
+                        renderer
+                            .viewport_mut()
+                            .set_overlay_patch(
+                                &device,
+                                &queue,
+                                [rect.x, rect.y],
+                                [rect.width, rect.height],
+                                1,
+                                1,
+                                &[0, 0, 0, 255],
+                            )
+                            .expect("offscreen black overlay patch upload failed");
+                    }
+                    crate::ops::CensorMode::Pixelate | crate::ops::CensorMode::Blur => {
+                        let source_frame = crate::codec::DecodedFrame {
+                            width: img_w,
+                            height: img_h,
+                            rgba: img_rgba.to_vec(),
+                            delay: std::time::Duration::ZERO,
+                        };
+                        let (pw, ph, patch_rgba) = crate::ops::render_censor_preview_rgba(
+                            &source_frame,
+                            rect,
+                            censor.mode,
+                            censor.strength,
+                            1024,
+                        )
+                        .expect("offscreen censor preview failed");
+                        renderer
+                            .viewport_mut()
+                            .set_overlay_patch(
+                                &device,
+                                &queue,
+                                [rect.x, rect.y],
+                                [rect.width, rect.height],
+                                pw,
+                                ph,
+                                &patch_rgba,
+                            )
+                            .expect("offscreen censor overlay patch upload failed");
+                    }
+                }
+            } else {
+                renderer.viewport_mut().clear_overlay_patch();
+            }
 
             let pixels_per_point = full_output.pixels_per_point;
             let textures_to_free =
@@ -1319,6 +1376,7 @@ mod tests {
         use crate::ops::{CensorMode, CropRect};
         use crate::render::{
             CROP_VIEWPORT_PADDING_LOGICAL, ZoomMode, compute_effective_zoom_padded,
+            compute_image_screen_mapping,
         };
         use crate::ui::CensorUiState;
 
@@ -1329,13 +1387,21 @@ mod tests {
         let mut rgba_img = Vec::with_capacity((img_w * img_h * 4) as usize);
         for y in 0..img_h {
             for x in 0..img_w {
-                let checker = ((x / 64) + (y / 64)) % 2 == 0;
-                let r = if checker { 120 } else { 70 };
+                let checker = ((x / 32) + (y / 32)) % 2 == 0;
+                let r = if checker { 190 } else { 45 };
                 let g = ((x * 200) / img_w) as u8;
                 let b = ((y * 220) / img_h) as u8;
                 rgba_img.extend_from_slice(&[r, g, b, 255]);
             }
         }
+        let rect = CropRect {
+            x: 420,
+            y: 260,
+            width: 460,
+            height: 220,
+        };
+        let mut censor = CensorUiState::new(CensorMode::Pixelate, 24);
+        censor.rect = Some(rect);
 
         let mut censor_state = UiState {
             source_label: Some(r"C:\Photos\Japan".to_owned()),
@@ -1352,17 +1418,7 @@ mod tests {
             edit_dirty: true,
             can_edit_undo: true,
             can_save_in_place: true,
-            censor: Some(CensorUiState {
-                rect: Some(CropRect {
-                    x: 420,
-                    y: 260,
-                    width: 460,
-                    height: 220,
-                }),
-                mode: CensorMode::Pixelate,
-                strength: 16,
-                drag: None,
-            }),
+            censor: Some(censor),
             ..Default::default()
         };
 
@@ -1380,19 +1436,117 @@ mod tests {
             CROP_VIEWPORT_PADDING_LOGICAL,
         );
         censor_state.zoom_percent = zoom * 100.0;
+        let transform = ViewportTransform {
+            zoom,
+            pan_offset: [0.0, 0.0],
+            smooth: true,
+            monochrome: false,
+        };
         let (rgba_censor, _) = render_offscreen_frame(
             width,
             height,
             &mut censor_state,
             Some((img_w, img_h, &rgba_img)),
-            ViewportTransform {
-                zoom,
-                pan_offset: [0.0, 0.0],
-                smooth: true,
-                monochrome: false,
-            },
+            transform,
         );
         assert!(vp_rect.height > 600);
+
+        let mut baseline_state = UiState {
+            source_label: Some(r"C:\Photos\Japan".to_owned()),
+            active_path: Some(PathBuf::from(r"C:\Photos\Japan\IMG_0421.png")),
+            display_name: Some("IMG_0421.png".to_owned()),
+            entry_index: 3,
+            entry_count: 24,
+            image_dimensions: Some((img_w, img_h)),
+            file_size: Some(842_120),
+            format_name: Some("PNG"),
+            zoom_mode: ZoomMode::ShrinkToFit,
+            zoom_percent: zoom * 100.0,
+            viewport_surface_size: [width, height],
+            edit_dirty: true,
+            can_edit_undo: true,
+            can_save_in_place: true,
+            censor: Some(CensorUiState::new(CensorMode::Pixelate, 24)),
+            ..Default::default()
+        };
+        let (rgba_baseline, _) = render_offscreen_frame(
+            width,
+            height,
+            &mut baseline_state,
+            Some((img_w, img_h, &rgba_img)),
+            transform,
+        );
+
+        let mapping = compute_image_screen_mapping(
+            vp_rect,
+            1.0,
+            [img_w, img_h],
+            ZoomMode::ShrinkToFit,
+            [0.0, 0.0],
+            true,
+            CROP_VIEWPORT_PADDING_LOGICAL,
+        )
+        .expect("image screen mapping");
+        let [bx0, by0] = mapping.image_to_screen(rect.x as f32, rect.y as f32);
+        let [bx1, by1] =
+            mapping.image_to_screen((rect.x + rect.width) as f32, (rect.y + rect.height) as f32);
+        let ix0 = (bx0 as u32).saturating_add(8);
+        let iy0 = (by0 as u32).saturating_add(8);
+        let ix1 = (bx1 as u32).saturating_sub(8);
+        let iy1 = (by1 as u32).saturating_sub(8);
+
+        let mut changed_inside = 0usize;
+        for sy in iy0..iy1 {
+            for sx in ix0..ix1 {
+                let idx = ((sy * width + sx) * 4) as usize;
+                if rgba_censor[idx..idx + 4] != rgba_baseline[idx..idx + 4] {
+                    changed_inside += 1;
+                }
+            }
+        }
+        assert!(
+            changed_inside > 500,
+            "expected live Pixelate preview inside selection, only {changed_inside} pixels changed"
+        );
+
+        // Block (0, 0) spans [420..444, 260..284], 100% inside a single uniform checker square,
+        // so gamma/color at its center must match the baseline viewport pixel closely.
+        let [gx, gy] = mapping.image_to_screen(432.0, 272.0);
+        let g_idx = (((gy as u32) * width + (gx as u32)) * 4) as usize;
+        for ch in 0..3 {
+            let diff = rgba_censor[g_idx + ch].abs_diff(rgba_baseline[g_idx + ch]);
+            assert!(
+                diff <= 6,
+                "expected sRGB gamma parity in uniform Block (0,0) channel {ch}: censor={} baseline={}",
+                rgba_censor[g_idx + ch],
+                rgba_baseline[g_idx + ch]
+            );
+        }
+
+        let [ox, oy] = mapping.image_to_screen(120.0, 120.0);
+        let out_idx = (((oy as u32) * width + (ox as u32)) * 4) as usize;
+        assert_eq!(
+            &rgba_censor[out_idx..out_idx + 4],
+            &rgba_baseline[out_idx..out_idx + 4],
+            "outside image pixel should remain untouched by live preview"
+        );
+
+        // Verify Black mode fills interior pixels with pure opaque black.
+        if let Some(c) = &mut censor_state.censor {
+            c.mode = CensorMode::Black;
+        }
+        let (rgba_black, _) = render_offscreen_frame(
+            width,
+            height,
+            &mut censor_state,
+            Some((img_w, img_h, &rgba_img)),
+            transform,
+        );
+        let cx = (ix0 + ix1) / 2;
+        let cy = (iy0 + iy1) / 2;
+        let c_idx = ((cy * width + cx) * 4) as usize;
+        assert_eq!(&rgba_black[c_idx..c_idx + 4], &[0, 0, 0, 255]);
+
         maybe_dump_png("censor_mode", width, height, &rgba_censor);
     }
 

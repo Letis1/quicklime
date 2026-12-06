@@ -155,6 +155,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     let smooth_enabled = (uniforms.flags & 2u) != 0u;
     let monochrome = (uniforms.flags & 4u) != 0u;
     let tiled_detail = (uniforms.flags & 8u) != 0u;
+    let overlay_patch = (uniforms.flags & 16u) != 0u;
 
     if !has_image {
         return vec4<f32>(backdrop, 1.0);
@@ -168,7 +169,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     // Snap image origin to physical pixels at 1:1 and when nearest-neighbor pixel grid is active.
     let top_left = select(raw_top_left, floor(raw_top_left + 0.5), is_one_to_one || !smooth_enabled);
 
-    if tiled_detail {
+    if tiled_detail || overlay_patch {
         let img_px = (pixel_pos - top_left) / uniforms.zoom;
         let tile_end = uniforms.tile_origin + uniforms.tile_size;
         if img_px.x < uniforms.tile_origin.x
@@ -178,18 +179,25 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         {
             discard;
         }
-        let local_px = img_px - uniforms.tile_origin + uniforms.tile_apron;
         let tex_dims = vec2<i32>(textureDimensions(image_texture, 0));
         let max_coord = tex_dims - vec2<i32>(1, 1);
+        let full_res_patch =
+            tex_dims.x == i32(uniforms.tile_size.x) && tex_dims.y == i32(uniforms.tile_size.y);
+        let local_px = select(
+            img_px - uniforms.tile_origin + uniforms.tile_apron,
+            ((img_px - uniforms.tile_origin) / max(uniforms.tile_size, vec2<f32>(1.0)))
+                * vec2<f32>(tex_dims),
+            overlay_patch && !full_res_patch,
+        );
         var sample: vec4<f32>;
-        if is_one_to_one {
+        if is_one_to_one && (!overlay_patch || full_res_patch) {
             let texel_coord = vec2<i32>(floor(pixel_pos - top_left))
                 - vec2<i32>(uniforms.tile_origin)
                 + vec2<i32>(uniforms.tile_apron);
             sample = load_premul(texel_coord, max_coord, 0);
         } else if !smooth_enabled {
             sample = sample_nearest_texel_premul(local_px);
-        } else if uniforms.zoom < 1.0 {
+        } else if uniforms.zoom < 1.0 && (!overlay_patch || full_res_patch) {
             sample = sample_catmull_rom_texel(local_px);
         } else {
             sample = sample_bilinear_texel_premul(local_px);

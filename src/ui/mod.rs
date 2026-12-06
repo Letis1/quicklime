@@ -211,7 +211,7 @@ impl CropUiState {
     }
 }
 
-/// Interactive non-occluding Blur / Pixelate Censor Mode state.
+/// Interactive non-occluding Pixelate / Blur / Black Censor Mode state.
 #[derive(Debug, Clone)]
 pub struct CensorUiState {
     pub rect: Option<CropRect>,
@@ -226,7 +226,7 @@ impl CensorUiState {
         Self {
             rect: None,
             mode,
-            strength: strength.clamp(4, 64),
+            strength: strength.clamp(2, 128),
             drag: None,
         }
     }
@@ -4715,11 +4715,12 @@ fn build_censor_bar(
             ui.horizontal_wrapped(|ui| {
                 ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
 
-                for mode in [CensorMode::Pixelate, CensorMode::Blur] {
+                for mode in [CensorMode::Pixelate, CensorMode::Blur, CensorMode::Black] {
                     if compact_filter_pill(ui, mode.label(), censor.mode == mode)
                         .on_hover_text(match mode {
                             CensorMode::Pixelate => "Mosaic pixelation censor filter",
                             CensorMode::Blur => "Smooth Gaussian blur censor filter",
+                            CensorMode::Black => "Solid opaque black redaction bar",
                         })
                         .clicked()
                     {
@@ -4729,8 +4730,15 @@ fn build_censor_bar(
 
                 ui.separator();
 
-                ui.label(egui::RichText::new("Strength").small().color(TEXT_MUTED));
-                ui.add(egui::Slider::new(&mut censor.strength, 4..=64).suffix(" px"));
+                let uses_strength = censor.mode != CensorMode::Black;
+                ui.add_enabled_ui(uses_strength, |ui| {
+                    ui.label(egui::RichText::new("Strength").small().color(TEXT_MUTED));
+                    ui.add(
+                        egui::Slider::new(&mut censor.strength, 2..=128)
+                            .logarithmic(true)
+                            .suffix(" px"),
+                    );
+                });
 
                 ui.separator();
 
@@ -5237,28 +5245,17 @@ fn build_censor_overlay(
     };
 
     let painter = ui.painter_at(viewport_rect);
-    let visible_box = box_screen.intersect(viewport_rect);
-    if visible_box.is_positive() {
-        painter.rect_filled(
-            visible_box,
-            0.0,
-            Color32::from_rgba_unmultiplied(120, 172, 232, 34),
-        );
-    }
-
-    draw_selection_outline_handles_and_badge(
-        &painter,
-        viewport_rect,
-        box_screen,
-        false,
-        format!(
+    let badge = match censor.mode {
+        CensorMode::Black => format!("Black  ({} × {})", rect_px.width, rect_px.height),
+        CensorMode::Pixelate | CensorMode::Blur => format!(
             "{} · {} px  ({} × {})",
             censor.mode.label(),
             censor.strength,
             rect_px.width,
             rect_px.height
         ),
-    );
+    };
+    draw_selection_outline_handles_and_badge(&painter, viewport_rect, box_screen, false, badge);
 }
 
 fn detect_crop_handle(pos: Pos2, crop_rect: Rect) -> Option<CropHandle> {

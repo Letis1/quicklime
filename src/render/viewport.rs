@@ -335,7 +335,7 @@ struct ViewportUniforms {
     image_size: [f32; 2],
     pan_offset: [f32; 2],
     zoom: f32,
-    /// Bit 0 = has_image, Bit 1 = smooth scaling, Bit 2 = monochrome Rec.709 luma, Bit 3 = tiled detail.
+    /// Bit 0 = has_image, Bit 1 = smooth scaling, Bit 2 = monochrome Rec.709 luma, Bit 3 = tiled detail, Bit 4 = overlay patch.
     flags: u32,
     tile_origin: [f32; 2],
     tile_size: [f32; 2],
@@ -348,6 +348,16 @@ struct GpuTile {
     size: [u32; 2],
     apron: [u32; 2],
     _texture: wgpu::Texture,
+    uniform_buffer: wgpu::Buffer,
+    bind_group: wgpu::BindGroup,
+}
+
+struct OverlayPatch {
+    origin: [u32; 2],
+    size: [u32; 2],
+    tex_size: [u32; 2],
+    mip_count: u32,
+    texture: wgpu::Texture,
     uniform_buffer: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
 }
@@ -365,6 +375,7 @@ pub struct ViewportRenderer {
     image_size: [u32; 2],
     has_image: bool,
     tiles: Vec<GpuTile>,
+    overlay_patch: Option<OverlayPatch>,
     overview_scale: f32,
     #[cfg(test)]
     max_texture_dim_override: Option<u32>,
@@ -497,6 +508,7 @@ impl ViewportRenderer {
             image_size: [1, 1],
             has_image: false,
             tiles: Vec::new(),
+            overlay_patch: None,
             overview_scale: 1.0,
             #[cfg(test)]
             max_texture_dim_override: None,
@@ -535,6 +547,7 @@ impl ViewportRenderer {
         height: u32,
         rgba: &[u8],
     ) -> Result<Option<(u32, u32)>, String> {
+        self.overlay_patch = None;
         if width == 0 || height == 0 {
             self.clear_image();
             return Ok(None);
@@ -730,6 +743,93 @@ impl ViewportRenderer {
     pub fn clear_image(&mut self) {
         self.has_image = false;
         self.tiles.clear();
+        self.overlay_patch = None;
+    }
+
+    /// Returns whether a live GPU overlay patch is currently active.
+    pub fn has_overlay_patch(&self) -> bool {
+        self.overlay_patch.is_some()
+    }
+
+    /// Removes any active GPU overlay patch without altering the base image.
+    pub fn clear_overlay_patch(&mut self) {
+        self.overlay_patch = None;
+    }
+
+    /// Uploads or updates an RGBA8 overlay patch at image-space `origin`..`origin + size`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_overlay_patch(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        origin: [u32; 2],
+        size: [u32; 2],
+        tex_w: u32,
+        tex_h: u32,
+        rgba: &[u8],
+    ) -> Result<(), String> {
+        if size[0] == 0 || size[1] == 0 || tex_w == 0 || tex_h == 0 {
+            return Err("overlay patch dimensions must be positive".to_owned());
+        }
+        let expected = (tex_w as usize)
+            .checked_mul(tex_h as usize)
+            .and_then(|px| px.checked_mul(4))
+            .ok_or_else(|| "overlay patch byte count overflow".to_owned())?;
+        if rgba.len() != expected {
+            return Err("overlay patch RGBA buffer length mismatch".to_owned());
+        }
+
+        let mip_count = if tex_w == size[0] && tex_h == size[1] {
+            tex_w.max(tex_h).ilog2() + 1
+        } else {
+            1
+        };
+
+        if let Some(patch) = &mut self.overlay_patch
+            && patch.tex_size == [tex_w, tex_h]
+            && patch.mip_count == mip_count
+        {
+            Self::write_rgba_mips(queue, &patch.texture, tex_w, tex_h, mip_count, rgba);
+            patch.origin = origin;
+            patch.size = size;
+            return Ok(());
+        }
+
+        let texture = Self::create_rgba_texture(
+            device,
+            queue,
+            "viewport_overlay_patch_texture",
+            tex_w,
+            tex_h,
+            mip_count,
+            rgba,
+        );
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("viewport_overlay_patch_uniforms"),
+            size: std::mem::size_of::<ViewportUniforms>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let bind_group = Self::create_bind_group(
+            device,
+            &self.bind_group_layout,
+            &uniform_buffer,
+            &view,
+            &self.linear_sampler,
+            &self.nearest_sampler,
+        );
+
+        self.overlay_patch = Some(OverlayPatch {
+            origin,
+            size,
+            tex_size: [tex_w, tex_h],
+            mip_count,
+            texture,
+            uniform_buffer,
+            bind_group,
+        });
+        Ok(())
     }
 
     fn write_rgba_mips(
@@ -827,7 +927,8 @@ impl ViewportRenderer {
             self.has_image && !self.tiles.is_empty() && transform.zoom > self.overview_scale;
 
         let mut visible_tiles: Vec<(usize, [u32; 4])> = Vec::new();
-        if use_tiles {
+        let mut overlay_scissor: Option<[u32; 4]> = None;
+        if use_tiles || (self.has_image && self.overlay_patch.is_some()) {
             let vp_w = rect.width as f32;
             let vp_h = rect.height as f32;
             let scaled_w = self.image_size[0] as f32 * transform.zoom;
@@ -841,39 +942,79 @@ impl ViewportRenderer {
                 (raw_tl_x, raw_tl_y)
             };
 
-            for (idx, tile) in self.tiles.iter().enumerate() {
-                let s_min_x = tl_x + tile.origin[0] as f32 * transform.zoom;
-                let s_min_y = tl_y + tile.origin[1] as f32 * transform.zoom;
-                let s_max_x = tl_x + (tile.origin[0] + tile.size[0]) as f32 * transform.zoom;
-                let s_max_y = tl_y + (tile.origin[1] + tile.size[1]) as f32 * transform.zoom;
+            if use_tiles {
+                for (idx, tile) in self.tiles.iter().enumerate() {
+                    let s_min_x = tl_x + tile.origin[0] as f32 * transform.zoom;
+                    let s_min_y = tl_y + tile.origin[1] as f32 * transform.zoom;
+                    let s_max_x = tl_x + (tile.origin[0] + tile.size[0]) as f32 * transform.zoom;
+                    let s_max_y = tl_y + (tile.origin[1] + tile.size[1]) as f32 * transform.zoom;
+
+                    let sc_x0 = s_min_x.floor().max(0.0);
+                    let sc_y0 = s_min_y.floor().max(0.0);
+                    let sc_x1 = s_max_x.ceil().min(vp_w);
+                    let sc_y1 = s_max_y.ceil().min(vp_h);
+                    if sc_x1 <= sc_x0 || sc_y1 <= sc_y0 {
+                        continue;
+                    }
+
+                    let tile_uniforms = ViewportUniforms {
+                        viewport_size: [vp_w, vp_h],
+                        image_size: [self.image_size[0] as f32, self.image_size[1] as f32],
+                        pan_offset: transform.pan_offset,
+                        zoom: transform.zoom,
+                        flags: base_flags | 8u32,
+                        tile_origin: [tile.origin[0] as f32, tile.origin[1] as f32],
+                        tile_size: [tile.size[0] as f32, tile.size[1] as f32],
+                        tile_apron: [tile.apron[0] as f32, tile.apron[1] as f32],
+                        _pad: [0.0, 0.0],
+                    };
+                    queue.write_buffer(&tile.uniform_buffer, 0, bytemuck::bytes_of(&tile_uniforms));
+                    let scissor = [
+                        rect.x + sc_x0 as u32,
+                        rect.y + sc_y0 as u32,
+                        (sc_x1 as u32 - sc_x0 as u32).max(1),
+                        (sc_y1 as u32 - sc_y0 as u32).max(1),
+                    ];
+                    visible_tiles.push((idx, scissor));
+                }
+            }
+
+            if self.has_image
+                && let Some(patch) = &self.overlay_patch
+            {
+                let s_min_x = tl_x + patch.origin[0] as f32 * transform.zoom;
+                let s_min_y = tl_y + patch.origin[1] as f32 * transform.zoom;
+                let s_max_x = tl_x + (patch.origin[0] + patch.size[0]) as f32 * transform.zoom;
+                let s_max_y = tl_y + (patch.origin[1] + patch.size[1]) as f32 * transform.zoom;
 
                 let sc_x0 = s_min_x.floor().max(0.0);
                 let sc_y0 = s_min_y.floor().max(0.0);
                 let sc_x1 = s_max_x.ceil().min(vp_w);
                 let sc_y1 = s_max_y.ceil().min(vp_h);
-                if sc_x1 <= sc_x0 || sc_y1 <= sc_y0 {
-                    continue;
+                if sc_x1 > sc_x0 && sc_y1 > sc_y0 {
+                    let patch_uniforms = ViewportUniforms {
+                        viewport_size: [vp_w, vp_h],
+                        image_size: [self.image_size[0] as f32, self.image_size[1] as f32],
+                        pan_offset: transform.pan_offset,
+                        zoom: transform.zoom,
+                        flags: base_flags | 16u32,
+                        tile_origin: [patch.origin[0] as f32, patch.origin[1] as f32],
+                        tile_size: [patch.size[0] as f32, patch.size[1] as f32],
+                        tile_apron: [0.0, 0.0],
+                        _pad: [0.0, 0.0],
+                    };
+                    queue.write_buffer(
+                        &patch.uniform_buffer,
+                        0,
+                        bytemuck::bytes_of(&patch_uniforms),
+                    );
+                    overlay_scissor = Some([
+                        rect.x + sc_x0 as u32,
+                        rect.y + sc_y0 as u32,
+                        (sc_x1 as u32 - sc_x0 as u32).max(1),
+                        (sc_y1 as u32 - sc_y0 as u32).max(1),
+                    ]);
                 }
-
-                let tile_uniforms = ViewportUniforms {
-                    viewport_size: [vp_w, vp_h],
-                    image_size: [self.image_size[0] as f32, self.image_size[1] as f32],
-                    pan_offset: transform.pan_offset,
-                    zoom: transform.zoom,
-                    flags: base_flags | 8u32,
-                    tile_origin: [tile.origin[0] as f32, tile.origin[1] as f32],
-                    tile_size: [tile.size[0] as f32, tile.size[1] as f32],
-                    tile_apron: [tile.apron[0] as f32, tile.apron[1] as f32],
-                    _pad: [0.0, 0.0],
-                };
-                queue.write_buffer(&tile.uniform_buffer, 0, bytemuck::bytes_of(&tile_uniforms));
-                let scissor = [
-                    rect.x + sc_x0 as u32,
-                    rect.y + sc_y0 as u32,
-                    (sc_x1 as u32 - sc_x0 as u32).max(1),
-                    (sc_y1 as u32 - sc_y0 as u32).max(1),
-                ];
-                visible_tiles.push((idx, scissor));
             }
         }
 
@@ -911,6 +1052,12 @@ impl ViewportRenderer {
             let [sx, sy, sw, sh] = scissor;
             pass.set_scissor_rect(sx, sy, sw, sh);
             pass.set_bind_group(0, &self.tiles[idx].bind_group, &[]);
+            pass.draw(0..3, 0..1);
+        }
+
+        if let (Some(patch), Some([sx, sy, sw, sh])) = (&self.overlay_patch, overlay_scissor) {
+            pass.set_scissor_rect(sx, sy, sw, sh);
+            pass.set_bind_group(0, &patch.bind_group, &[]);
             pass.draw(0..3, 0..1);
         }
     }

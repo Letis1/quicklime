@@ -944,6 +944,7 @@ pub fn flip_vertical(frame: &DecodedFrame) -> DecodedFrame {
 pub enum CensorMode {
     Pixelate,
     Blur,
+    Black,
 }
 
 impl CensorMode {
@@ -952,6 +953,7 @@ impl CensorMode {
         match self {
             Self::Pixelate => "Pixelate",
             Self::Blur => "Blur",
+            Self::Black => "Black",
         }
     }
 }
@@ -1173,6 +1175,160 @@ pub fn blur_rgba_region(
         rgba: out,
         delay: frame.delay,
     })
+}
+
+/// Fills `rect` with solid opaque black (`#000000`, alpha 255) strictly inside `rect`.
+pub fn blackout_rgba_region(frame: &DecodedFrame, rect: CropRect) -> Result<DecodedFrame, String> {
+    let (img_w, _) = validate_rgba_frame(frame)?;
+    let rect = rect.clamped(frame.width, frame.height);
+    let x0 = rect.x as usize;
+    let y0 = rect.y as usize;
+    let rw = rect.width as usize;
+    let rh = rect.height as usize;
+
+    let mut out = frame.rgba.clone();
+    for ry in 0..rh {
+        let row_start = ((y0 + ry) * img_w + x0) * 4;
+        for rx in 0..rw {
+            let i = row_start + rx * 4;
+            out[i..i + 4].copy_from_slice(&[0, 0, 0, 255]);
+        }
+    }
+
+    Ok(DecodedFrame {
+        width: frame.width,
+        height: frame.height,
+        rgba: out,
+        delay: frame.delay,
+    })
+}
+
+/// Applies the selected `mode` and `strength` strictly inside `rect`.
+pub fn censor_rgba_region(
+    frame: &DecodedFrame,
+    rect: CropRect,
+    mode: CensorMode,
+    strength: u32,
+) -> Result<DecodedFrame, String> {
+    match mode {
+        CensorMode::Pixelate => pixelate_rgba_region(frame, rect, strength),
+        CensorMode::Blur => blur_rgba_region(frame, rect, strength),
+        CensorMode::Black => blackout_rgba_region(frame, rect),
+    }
+}
+
+fn downscale_subregion_box(
+    frame: &DecodedFrame,
+    rect: CropRect,
+    dst_w: u32,
+    dst_h: u32,
+) -> DecodedFrame {
+    let src_w = frame.width as usize;
+    let rw = rect.width as usize;
+    let rh = rect.height as usize;
+    let dw = dst_w as usize;
+    let dh = dst_h as usize;
+    let mut out = vec![0u8; dw * dh * 4];
+
+    for dy in 0..dh {
+        let sy0 = (dy * rh) / dh;
+        let sy1 = ((dy + 1) * rh).div_ceil(dh).clamp(sy0 + 1, rh);
+        for dx in 0..dw {
+            let sx0 = (dx * rw) / dw;
+            let sx1 = ((dx + 1) * rw).div_ceil(dw).clamp(sx0 + 1, rw);
+
+            let mut sum_rgb = [0.0f64; 3];
+            let mut sum_a = 0.0f64;
+            let mut count = 0u64;
+
+            for sy in sy0..sy1 {
+                let row = (rect.y as usize + sy) * src_w + rect.x as usize;
+                for sx in sx0..sx1 {
+                    let i = (row + sx) * 4;
+                    let a = f64::from(frame.rgba[i + 3]) / 255.0;
+                    sum_rgb[0] += f64::from(frame.rgba[i]) * a;
+                    sum_rgb[1] += f64::from(frame.rgba[i + 1]) * a;
+                    sum_rgb[2] += f64::from(frame.rgba[i + 2]) * a;
+                    sum_a += a;
+                    count += 1;
+                }
+            }
+
+            let dst_i = (dy * dw + dx) * 4;
+            let n = count.max(1) as f64;
+            let avg_a = (sum_a / n).clamp(0.0, 1.0);
+            if sum_a <= 1e-6 {
+                out[dst_i..dst_i + 4].copy_from_slice(&[0, 0, 0, 0]);
+            } else {
+                out[dst_i] = (sum_rgb[0] / sum_a).round().clamp(0.0, 255.0) as u8;
+                out[dst_i + 1] = (sum_rgb[1] / sum_a).round().clamp(0.0, 255.0) as u8;
+                out[dst_i + 2] = (sum_rgb[2] / sum_a).round().clamp(0.0, 255.0) as u8;
+                out[dst_i + 3] = (avg_a * 255.0).round().clamp(0.0, 255.0) as u8;
+            }
+        }
+    }
+
+    DecodedFrame {
+        width: dst_w,
+        height: dst_h,
+        rgba: out,
+        delay: frame.delay,
+    }
+}
+
+/// Renders an RGBA preview sub-image matching [`censor_rgba_region`] for `rect`.
+///
+/// Bounding `max_dim` keeps live slider/drag updates fast on large images while matching
+/// full-resolution output at smaller selections. Monochrome and checkerboard compositing run on
+/// the GPU in the viewport shader.
+pub fn render_censor_preview_rgba(
+    frame: &DecodedFrame,
+    rect: CropRect,
+    mode: CensorMode,
+    strength: u32,
+    max_dim: u32,
+) -> Result<(u32, u32, Vec<u8>), String> {
+    let (img_w, _) = validate_rgba_frame(frame)?;
+    let rect = rect.clamped(frame.width, frame.height);
+    let max_dim = max_dim.max(1);
+
+    let (sub_frame, scaled_strength) = if rect.width <= max_dim && rect.height <= max_dim {
+        let rw = rect.width as usize;
+        let rh = rect.height as usize;
+        let mut sub_rgba = vec![0u8; rw * rh * 4];
+        for ry in 0..rh {
+            let src_start = ((rect.y as usize + ry) * img_w + rect.x as usize) * 4;
+            let dst_start = ry * rw * 4;
+            sub_rgba[dst_start..dst_start + rw * 4]
+                .copy_from_slice(&frame.rgba[src_start..src_start + rw * 4]);
+        }
+        (
+            DecodedFrame {
+                width: rect.width,
+                height: rect.height,
+                rgba: sub_rgba,
+                delay: frame.delay,
+            },
+            strength.clamp(1, 128),
+        )
+    } else {
+        let scale = f64::from(max_dim) / f64::from(rect.width.max(rect.height));
+        let dst_w = ((f64::from(rect.width) * scale).round() as u32).clamp(1, max_dim);
+        let dst_h = ((f64::from(rect.height) * scale).round() as u32).clamp(1, max_dim);
+        let scaled = ((f64::from(strength) * (f64::from(dst_w) / f64::from(rect.width))).round()
+            as u32)
+            .clamp(1, 128);
+        (downscale_subregion_box(frame, rect, dst_w, dst_h), scaled)
+    };
+
+    let sub_rect = CropRect {
+        x: 0,
+        y: 0,
+        width: sub_frame.width,
+        height: sub_frame.height,
+    };
+    let censored = censor_rgba_region(&sub_frame, sub_rect, mode, scaled_strength)?;
+    Ok((censored.width, censored.height, censored.rgba))
 }
 
 /// Resizes `frame` to `new_w × new_h` using `filter`.
@@ -1398,10 +1554,11 @@ mod tests {
     use std::time::Duration;
 
     use super::{
-        AnimEditSession, CropHandle, CropRect, CropTransform, EditSession, Orientation,
-        ResizeFilter, apply_crop_drag, bake_monochrome_rgba, blur_rgba_region, crop_rgba,
-        fit_crop_to_aspect, flip_horizontal, flip_vertical, nudge_crop_rect, pixelate_rgba_region,
-        resize_rgba, rotate_90_ccw, rotate_90_cw, rotate_180, srgb_rgb_to_luma_u8,
+        AnimEditSession, CensorMode, CropHandle, CropRect, CropTransform, EditSession, Orientation,
+        ResizeFilter, apply_crop_drag, bake_monochrome_rgba, blur_rgba_region, censor_rgba_region,
+        crop_rgba, fit_crop_to_aspect, flip_horizontal, flip_vertical, nudge_crop_rect,
+        pixelate_rgba_region, render_censor_preview_rgba, resize_rgba, rotate_90_ccw, rotate_90_cw,
+        rotate_180, srgb_rgb_to_luma_u8,
     };
     use crate::codec::DecodedFrame;
 
@@ -1912,5 +2069,75 @@ mod tests {
         let tiny_blur = blur_rgba_region(&frame, tiny_rect, 32).expect("1x1 blur");
         assert_eq!(&tiny_pix.rgba[0..4], &rgba[0..4]);
         assert_eq!(&tiny_blur.rgba[0..4], &rgba[0..4]);
+    }
+
+    #[test]
+    fn blackout_and_censor_preview_match_full_res_apply_and_downscale() {
+        let w = 24u32;
+        let h = 16u32;
+        let mut rgba = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let i = ((y * w + x) * 4) as usize;
+                rgba[i] = ((x * 17 + 10) % 256) as u8;
+                rgba[i + 1] = ((y * 31 + 20) % 256) as u8;
+                rgba[i + 2] = (((x + y) * 13) % 256) as u8;
+                rgba[i + 3] = 255;
+            }
+        }
+        let frame = DecodedFrame {
+            width: w,
+            height: h,
+            rgba: rgba.clone(),
+            delay: Duration::ZERO,
+        };
+        let rect = CropRect {
+            x: 4,
+            y: 3,
+            width: 12,
+            height: 8,
+        };
+
+        // Black censor sets interior pixels to opaque #000000 and leaves exterior untouched.
+        let black = censor_rgba_region(&frame, rect, CensorMode::Black, 24).expect("black censor");
+        for y in 0..h {
+            for x in 0..w {
+                let i = ((y * w + x) * 4) as usize;
+                let inside = (rect.x..rect.x + rect.width).contains(&x)
+                    && (rect.y..rect.y + rect.height).contains(&y);
+                if inside {
+                    assert_eq!(&black.rgba[i..i + 4], &[0, 0, 0, 255]);
+                } else {
+                    assert_eq!(&black.rgba[i..i + 4], &rgba[i..i + 4]);
+                }
+            }
+        }
+
+        // Uncapped preview matches full-resolution Apply sub-region bit-for-bit.
+        for mode in [CensorMode::Pixelate, CensorMode::Blur, CensorMode::Black] {
+            let applied = censor_rgba_region(&frame, rect, mode, 5).expect("apply");
+            let (pw, ph, preview_rgba) =
+                render_censor_preview_rgba(&frame, rect, mode, 5, 1024).expect("preview");
+            assert_eq!((pw, ph), (rect.width, rect.height));
+            for ry in 0..rect.height {
+                let src_row = (((rect.y + ry) * w + rect.x) * 4) as usize;
+                let dst_row = (ry * rect.width * 4) as usize;
+                let len = (rect.width * 4) as usize;
+                assert_eq!(
+                    &preview_rgba[dst_row..dst_row + len],
+                    &applied.rgba[src_row..src_row + len],
+                    "preview mismatch for {mode:?} row {ry}"
+                );
+            }
+        }
+
+        // Large-selection preview downscales within `max_dim` while preserving aspect ratio.
+        let (dw, dh, down_rgba) =
+            render_censor_preview_rgba(&frame, rect, CensorMode::Pixelate, 8, 6)
+                .expect("downscaled preview");
+        assert_eq!(dw, 6);
+        assert_eq!(dh, 4);
+        assert_eq!(down_rgba.len(), (dw * dh * 4) as usize);
+        assert!(down_rgba.as_chunks::<4>().0.iter().all(|px| px[3] == 255));
     }
 }
