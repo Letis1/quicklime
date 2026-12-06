@@ -67,3 +67,23 @@ The old phase numbers have been retired. Below is the complete flat backlog of r
 |---|---|---|
 | Browser Drag-and-Drop `%TEMP%` Fix | Snapshot drops originating from `%TEMP%` into `MemorySource` so images dropped from browsers do not vanish after ~1 second (see [known-issues.md](known-issues.md)) | P1 |
 | Final App & File-Type Icons | Replace placeholder half-lime app icon and generic per-format `.ico` resources with final artwork | P2 |
+
+---
+
+## 7. Rudimentary Video Playback (Scope Widening)
+
+| Feature | Description | Priority |
+|---|---|---|
+| Rudimentary Inline Video Playback | Play video files inline when browsing mixed media folders and archives so navigation does not silently skip over videos | TBD |
+
+- **Minimum Scope:**
+  - Include video files in folder/archive enumeration (`Files` tree, Next/Prev wheel & keyboard stepping) instead of skipping them.
+  - Inline viewport playback (`Space` play/pause, timeline scrubber/seek, mute + volume, auto-play / loop toggle) preserving existing fit/zoom/fullscreen ergonomics.
+  - Keep core viewer file workflows working identically on video entries (Recycle Bin delete + `Ctrl+Z` restore, rename, drag-out, Info metadata).
+- **Explicit Non-Goals:**
+  - **Not** a full-fledged video player (no subtitle engines, chapter menus, multi-track selectors, audio/video DSP equalizers, video editing/transcoding, or network/URL streaming).
+  - **Not** a media manager or library organizer.
+- **Open Design Questions (to decide later):**
+  - **Playback backend on Windows:** Windows Media Foundation (`IMFMediaEngine` / Source Reader + WASAPI) vs. embedded `libmpv` or FFmpeg.
+  - **Container / codec baseline:** MP4, WebM, MKV, MOV (H.264, HEVC, VP9, AV1) and reliable software fallback when hardware decoders are absent.
+  - **Archive streaming & fast cancellation:** Streaming or temp-spilling archive video entries and tearing down decoders immediately during rapid wheel/keyboard navigation.
