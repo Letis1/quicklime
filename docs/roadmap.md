@@ -11,6 +11,7 @@ The old phase numbers have been retired. Below is the complete flat backlog of r
 | Quick Preset Filters | Negative (Invert), Sepia, Auto-Contrast / Auto-Levels | P1 |
 | Blur, Sharpen & Edge Filters | Gaussian Blur, Sharpen / Unsharp Mask, Edge Detect / Emboss | P1 |
 | Levels Adjustment | Input/output black, midtone, and white point Levels control *(Brightness, Contrast, Gamma, Hue, Saturation, and RGB balance completed)* | P1 |
+| Global View Filters | Session-scoped display-only GPU filters (e.g., monochrome, invert, tone tweaks) that stay active across all viewed images until toggled off or the app closes — strictly a viewing mode, distinct from per-image undoable edits (never marks images dirty or alters saves/exports) | Maybe |
 
 ---
 
