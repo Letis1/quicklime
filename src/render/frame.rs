@@ -1604,7 +1604,6 @@ mod tests {
 
         let mut state = UiState {
             fullscreen: true,
-            monochrome: true,
             active_path: Some(PathBuf::from("color.png")),
             image_dimensions: Some((img_w, img_h)),
             zoom_mode: ZoomMode::ActualSize,

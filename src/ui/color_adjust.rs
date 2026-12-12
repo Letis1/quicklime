@@ -62,7 +62,6 @@ pub(super) fn build_color_adjust_panel(
     actions: &mut Vec<UiAction>,
     has_modal: bool,
 ) {
-    let monochrome_active = state.monochrome;
     let Some(color_state) = &mut state.color_adjust else {
         return;
     };
@@ -103,23 +102,6 @@ pub(super) fn build_color_adjust_panel(
                 });
             });
             ui.separator();
-
-            if monochrome_active {
-                ui.add_space(4.0);
-                Frame::NONE
-                    .fill(WELL_BG)
-                    .stroke(Stroke::new(1.0, BORDER_SUBTLE))
-                    .corner_radius(CornerRadius::same(4))
-                    .inner_margin(Margin::symmetric(8, 3))
-                    .show(ui, |ui| {
-                        ui.set_width(ui.available_width());
-                        ui.label(
-                            egui::RichText::new("Monochrome (G) active")
-                                .small()
-                                .color(TEXT_MUTED),
-                        );
-                    });
-            }
 
             ui.add_space(6.0);
 

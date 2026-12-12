@@ -346,12 +346,12 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         } else {
             sample = sample_bilinear_texel_premul(local_px);
         }
-        if color_adjust_enabled {
-            sample = apply_color_adjustments(sample);
-        }
         if monochrome {
             let luma = dot(sample.rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
             sample = vec4<f32>(vec3<f32>(luma), sample.a);
+        }
+        if color_adjust_enabled {
+            sample = apply_color_adjustments(sample);
         }
         let bg = checkerboard(pixel_pos);
         let rgb = bg * (1.0 - sample.a) + sample.rgb;
@@ -384,12 +384,12 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         sample = sample_bilinear_texel_premul(img_uv * vec2<f32>(tex_dims));
     }
 
-    if color_adjust_enabled {
-        sample = apply_color_adjustments(sample);
-    }
     if monochrome {
         let luma = dot(sample.rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
         sample = vec4<f32>(vec3<f32>(luma), sample.a);
+    }
+    if color_adjust_enabled {
+        sample = apply_color_adjustments(sample);
     }
 
     let bg = checkerboard(pixel_pos);

@@ -5,12 +5,13 @@ use std::path::{Path, PathBuf};
 #[allow(unused_imports)]
 pub use edit::apply_color_adjustments_rgb;
 pub use edit::{
-    AnimEditSession, CensorMode, ColorAdjustments, CropAspectPreset, CropHandle, CropRect,
-    CropTransform, EditSession, MAX_EDIT_DIMENSION, Orientation, ResizeFilter,
-    apply_color_adjustments_rgba, apply_crop_drag, bake_color_adjustments_rgba_in_place,
-    bake_monochrome_rgba, censor_rgba_region, crop_rgba, fit_crop_to_aspect, flip_horizontal,
-    flip_vertical, nudge_crop_rect, render_censor_preview_rgba, resize_rgba, rotate_90_ccw,
-    rotate_90_cw, rotate_180, srgb_rgb_to_luma_u8,
+    AnimEditSession, AnimEditState, CensorMode, ColorAdjustments, CropAspectPreset, CropHandle,
+    CropRect, CropTransform, EditSession, MAX_EDIT_DIMENSION, Orientation, ResizeFilter,
+    apply_color_adjustments_rgba, apply_crop_drag, apply_monochrome_rgba,
+    bake_color_adjustments_rgba_in_place, bake_monochrome_rgba, censor_rgba_region, crop_rgba,
+    fit_crop_to_aspect, flip_horizontal, flip_vertical, is_rgba_monochrome, nudge_crop_rect,
+    render_censor_preview_rgba, resize_rgba, rotate_90_ccw, rotate_90_cw, rotate_180,
+    srgb_rgb_to_luma_u8,
 };
 
 use crate::platform::RecycledItem;

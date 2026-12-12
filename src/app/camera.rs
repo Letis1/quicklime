@@ -52,7 +52,7 @@ impl QuicklimeApp {
 
     pub(super) fn sync_camera_transform(&mut self) {
         self.ui_state.smooth_scaling = self.camera.smooth_scaling;
-        self.ui_state.monochrome = self.edit.monochrome;
+        let monochrome = self.edit.active_anim_monochrome();
         let color_adjust = self
             .ui_state
             .color_adjust
@@ -64,7 +64,7 @@ impl QuicklimeApp {
                 zoom: 1.0,
                 pan_offset: [0.0, 0.0],
                 smooth: self.camera.smooth_scaling,
-                monochrome: self.edit.monochrome,
+                monochrome,
                 color_adjust,
             };
             self.ui_state.zoom_mode = self.camera.zoom_mode;
@@ -96,7 +96,7 @@ impl QuicklimeApp {
             zoom,
             pan_offset: self.camera.pan_offset,
             smooth: self.camera.smooth_scaling,
-            monochrome: self.edit.monochrome,
+            monochrome,
             color_adjust,
         };
         self.ui_state.zoom_mode = self.camera.zoom_mode;

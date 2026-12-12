@@ -26,7 +26,7 @@ impl QuicklimeApp {
                 UiAction::ZoomFitWindow => self.set_zoom_mode(ZoomMode::FitToWindow),
                 UiAction::ZoomActual => self.set_zoom_mode(ZoomMode::ActualSize),
                 UiAction::ToggleSmooth => self.toggle_smooth(),
-                UiAction::ToggleMonochrome => self.toggle_monochrome(),
+                UiAction::ApplyMonochrome => self.apply_monochrome(),
                 UiAction::OpenWallpaperDialog => self.open_wallpaper_dialog(),
                 UiAction::SetWallpaper(style) => self.apply_wallpaper_from_modal(style),
                 UiAction::CancelWallpaperDialog => {
@@ -242,9 +242,6 @@ impl QuicklimeApp {
                     self.ui_state.unsaved_modal = None;
                     self.edit.session = None;
                     self.edit.jpeg_lossless = None;
-                    self.edit.monochrome = false;
-                    self.edit.monochrome_saved = false;
-                    self.ui_state.monochrome = false;
                     self.clear_anim_edit_state();
                     self.ui_state.crop = None;
                     self.ui_state.censor = None;
@@ -574,7 +571,7 @@ impl QuicklimeApp {
                 true
             }
             'g' if !key_event.repeat && !ctrl && !alt && !shift => {
-                self.toggle_monochrome();
+                self.apply_monochrome();
                 true
             }
             'x' if !key_event.repeat && !ctrl && !alt => {

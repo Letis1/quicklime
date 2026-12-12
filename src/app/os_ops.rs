@@ -446,7 +446,7 @@ impl QuicklimeApp {
                 .edit
                 .anim_edit
                 .as_ref()
-                .is_some_and(|(_, s)| !s.current().is_identity() || self.edit.monochrome)
+                .is_some_and(|(_, s)| !s.current().is_identity() || s.is_dirty())
         {
             let (_, staged_file) = self.resolve_edited_anim_staged()?;
             return Ok(DragOutFile::CachedAnim(staged_file));

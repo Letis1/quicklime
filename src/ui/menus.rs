@@ -155,17 +155,9 @@ fn build_edit_menu_section(
         actions.push(UiAction::OpenResizeDialog);
         *close_flag = true;
     }
-    if menu_action_row(
-        ui,
-        MENU_WIDTH,
-        "Monochrome",
-        "G",
-        has_image,
-        state.monochrome,
-    )
-    .clicked()
-    {
-        actions.push(UiAction::ToggleMonochrome);
+    if menu_action_row(ui, MENU_WIDTH, "Monochrome", "G", has_image, false).clicked() {
+        actions.push(UiAction::ApplyMonochrome);
+        *close_flag = true;
     }
 
     if state.can_edit_undo

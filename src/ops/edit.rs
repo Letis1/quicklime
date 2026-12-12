@@ -49,6 +49,26 @@ pub fn bake_monochrome_rgba(rgba: &mut [u8]) {
     }
 }
 
+/// Returns `true` when every pixel in tightly packed RGBA8 bytes already has equal RGB channels.
+pub fn is_rgba_monochrome(rgba: &[u8]) -> bool {
+    rgba.as_chunks::<4>()
+        .0
+        .iter()
+        .all(|px| px[0] == px[1] && px[1] == px[2])
+}
+
+/// Returns a monochrome Rec. 709 copy of `frame`, preserving dimensions, alpha, and frame delay.
+pub fn apply_monochrome_rgba(frame: &DecodedFrame) -> DecodedFrame {
+    let mut rgba = frame.rgba.clone();
+    bake_monochrome_rgba(&mut rgba);
+    DecodedFrame {
+        width: frame.width,
+        height: frame.height,
+        rgba,
+        delay: frame.delay,
+    }
+}
+
 /// Real-time sRGB color, tone, and RGB channel balance adjustments.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ColorAdjustments {
@@ -1763,65 +1783,103 @@ impl EditSession {
 
 const MAX_ANIM_EDIT_UNDO_STEPS: usize = 64;
 
-/// Non-destructive orientation edit history for an active animation.
+/// Non-destructive orientation and monochrome state for an active animation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct AnimEditState {
+    pub orientation: Orientation,
+    pub monochrome: bool,
+}
+
+impl AnimEditState {
+    /// Returns true when neither orientation nor monochrome differs from the source animation.
+    pub fn is_identity(self) -> bool {
+        self.orientation.is_identity() && !self.monochrome
+    }
+}
+
+/// Non-destructive orientation and monochrome edit history for an active animation.
 #[derive(Debug, Clone, Default)]
 pub struct AnimEditSession {
-    current: Orientation,
-    saved: Orientation,
-    undo_stack: Vec<(Orientation, CropTransform)>,
-    redo_stack: Vec<(Orientation, CropTransform)>,
+    current: AnimEditState,
+    saved: AnimEditState,
+    undo_stack: Vec<(AnimEditState, Option<CropTransform>)>,
+    redo_stack: Vec<(AnimEditState, Option<CropTransform>)>,
 }
 
 impl AnimEditSession {
-    /// Starts an unmodified animation edit session anchored at `Orientation::IDENTITY`.
+    /// Starts an unmodified animation edit session anchored at identity orientation and color.
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Returns the active net orientation.
-    pub fn current(&self) -> Orientation {
+    /// Returns the active non-destructive edit state.
+    pub fn current(&self) -> AnimEditState {
         self.current
     }
 
-    /// Returns true when the current orientation differs from the last saved orientation.
+    /// Returns the active net orientation.
+    pub fn orientation(&self) -> Orientation {
+        self.current.orientation
+    }
+
+    /// Returns whether monochrome conversion is active in the current edit state.
+    pub fn is_monochrome(&self) -> bool {
+        self.current.monochrome
+    }
+
+    /// Returns true when the current state differs from the last saved state.
     pub fn is_dirty(&self) -> bool {
         self.current != self.saved
     }
 
-    /// Returns true when at least one orientation step can be undone.
+    /// Returns true when at least one edit step can be undone.
     pub fn can_undo(&self) -> bool {
         !self.undo_stack.is_empty()
     }
 
-    /// Returns true when at least one undone orientation step can be redone.
+    /// Returns true when at least one undone edit step can be redone.
     pub fn can_redo(&self) -> bool {
         !self.redo_stack.is_empty()
     }
 
     /// Composes `op` onto the active orientation, clears redo history, and returns the result.
-    pub fn push(&mut self, op: CropTransform) -> Orientation {
-        self.undo_stack.push((self.current, op));
+    pub fn push(&mut self, op: CropTransform) -> AnimEditState {
+        self.undo_stack.push((self.current, Some(op)));
         if self.undo_stack.len() > MAX_ANIM_EDIT_UNDO_STEPS {
             self.undo_stack.remove(0);
         }
         self.redo_stack.clear();
-        self.current = self.current.compose(op);
+        self.current.orientation = self.current.orientation.compose(op);
         self.current
     }
 
-    /// Undoes the most recent orientation edit, returning `(new_orientation, inverse_op)`.
-    pub fn undo(&mut self) -> Option<(Orientation, CropTransform)> {
+    /// Records a one-shot monochrome conversion, returning `false` if already monochrome.
+    pub fn push_monochrome(&mut self) -> bool {
+        if self.current.monochrome {
+            return false;
+        }
+        self.undo_stack.push((self.current, None));
+        if self.undo_stack.len() > MAX_ANIM_EDIT_UNDO_STEPS {
+            self.undo_stack.remove(0);
+        }
+        self.redo_stack.clear();
+        self.current.monochrome = true;
+        true
+    }
+
+    /// Undoes the most recent edit, returning `(new_state, inverse_crop_op)`.
+    pub fn undo(&mut self) -> Option<(AnimEditState, Option<CropTransform>)> {
         let (prev, op) = self.undo_stack.pop()?;
         self.redo_stack.push((self.current, op));
         if self.redo_stack.len() > MAX_ANIM_EDIT_UNDO_STEPS {
             self.redo_stack.remove(0);
         }
         self.current = prev;
-        Some((prev, op.inverse()))
+        Some((prev, op.map(CropTransform::inverse)))
     }
 
-    /// Redoes the most recently undone orientation edit, returning `(new_orientation, op)`.
-    pub fn redo(&mut self) -> Option<(Orientation, CropTransform)> {
+    /// Redoes the most recently undone edit, returning `(new_state, crop_op)`.
+    pub fn redo(&mut self) -> Option<(AnimEditState, Option<CropTransform>)> {
         let (next, op) = self.redo_stack.pop()?;
         self.undo_stack.push((self.current, op));
         if self.undo_stack.len() > MAX_ANIM_EDIT_UNDO_STEPS {
@@ -1831,7 +1889,7 @@ impl AnimEditSession {
         Some((next, op))
     }
 
-    /// Records the active orientation as saved to disk.
+    /// Records the active state as saved to disk.
     pub fn mark_saved(&mut self) {
         self.saved = self.current;
     }
@@ -1845,10 +1903,11 @@ mod tests {
     use super::{
         AnimEditSession, CensorMode, ColorAdjustments, CropHandle, CropRect, CropTransform,
         EditSession, Orientation, ResizeFilter, apply_color_adjustments_rgb,
-        apply_color_adjustments_rgba, apply_crop_drag, bake_monochrome_rgba, blur_rgba_region,
-        censor_rgba_region, crop_rgba, fit_crop_to_aspect, flip_horizontal, flip_vertical,
-        nudge_crop_rect, pixelate_rgba_region, render_censor_preview_rgba, resize_rgba,
-        rotate_90_ccw, rotate_90_cw, rotate_180, srgb_rgb_to_luma_u8,
+        apply_color_adjustments_rgba, apply_crop_drag, apply_monochrome_rgba, bake_monochrome_rgba,
+        blur_rgba_region, censor_rgba_region, crop_rgba, fit_crop_to_aspect, flip_horizontal,
+        flip_vertical, is_rgba_monochrome, nudge_crop_rect, pixelate_rgba_region,
+        render_censor_preview_rgba, resize_rgba, rotate_90_ccw, rotate_90_cw, rotate_180,
+        srgb_rgb_to_luma_u8,
     };
     use crate::codec::DecodedFrame;
 
@@ -2227,13 +2286,13 @@ mod tests {
         assert!(session.can_undo());
 
         let (prev, inv_op) = session.undo().expect("undo 4th rotate");
-        assert_eq!(inv_op, CropTransform::RotateCcw);
-        assert_eq!(prev.rot_cw, 3);
+        assert_eq!(inv_op, Some(CropTransform::RotateCcw));
+        assert_eq!(prev.orientation.rot_cw, 3);
         assert!(session.is_dirty());
         assert!(session.can_redo());
 
         let (redone, redo_op) = session.redo().expect("redo 4th rotate");
-        assert_eq!(redo_op, CropTransform::RotateCw);
+        assert_eq!(redo_op, Some(CropTransform::RotateCw));
         assert!(redone.is_identity());
 
         session.push(CropTransform::FlipHorizontal);
@@ -2242,6 +2301,43 @@ mod tests {
 
         let (undone_to_id, _) = session.undo().expect("undo back from saved");
         assert!(undone_to_id.is_identity());
+        assert!(session.is_dirty());
+    }
+
+    #[test]
+    fn anim_edit_session_interleaves_monochrome_with_orientation_and_rejects_duplicate() {
+        let mut session = AnimEditSession::new();
+        session.push(CropTransform::RotateCw);
+        assert!(session.push_monochrome());
+        assert!(session.is_monochrome());
+        assert!(session.is_dirty());
+
+        // Undoing once restores color while keeping rotation, then redo restores monochrome.
+        let (after_undo_mono, op1) = session.undo().expect("undo monochrome");
+        assert_eq!(op1, None);
+        assert!(!after_undo_mono.monochrome);
+        assert_eq!(after_undo_mono.orientation.rot_cw, 1);
+
+        let (after_redo_mono, redo_op1) = session.redo().expect("redo monochrome");
+        assert_eq!(redo_op1, None);
+        assert!(after_redo_mono.monochrome);
+        assert_eq!(after_redo_mono.orientation.rot_cw, 1);
+
+        // Duplicate monochrome push must not alter undo/redo or dirty state.
+        session.undo().expect("undo monochrome to populate redo");
+        assert!(session.can_redo());
+        session.redo().expect("redo monochrome");
+        session.push(CropTransform::FlipHorizontal);
+        session.undo().expect("undo flip to populate redo");
+        assert!(session.can_redo());
+        assert!(!session.push_monochrome());
+        assert!(session.can_redo());
+
+        session.mark_saved();
+        assert!(!session.is_dirty());
+        let (undone_to_rotated_color, op2) = session.undo().expect("undo monochrome from saved");
+        assert_eq!(op2, None);
+        assert!(!undone_to_rotated_color.monochrome);
         assert!(session.is_dirty());
     }
 
@@ -2256,13 +2352,29 @@ mod tests {
         assert!(lg > lr && lr > lb);
 
         let mut rgba = vec![255, 0, 0, 128, 40, 200, 10, 255];
+        assert!(!is_rgba_monochrome(&rgba));
         bake_monochrome_rgba(&mut rgba);
+        assert!(is_rgba_monochrome(&rgba));
         assert_eq!(rgba[0], rgba[1]);
         assert_eq!(rgba[1], rgba[2]);
         assert_eq!(rgba[3], 128);
         assert_eq!(rgba[4], rgba[5]);
         assert_eq!(rgba[5], rgba[6]);
         assert_eq!(rgba[7], 255);
+
+        let frame = DecodedFrame {
+            width: 2,
+            height: 1,
+            rgba: vec![255, 0, 0, 128, 40, 200, 10, 255],
+            delay: Duration::from_millis(75),
+        };
+        let baked = apply_monochrome_rgba(&frame);
+        assert_eq!(
+            (baked.width, baked.height, baked.delay),
+            (2, 1, frame.delay)
+        );
+        assert!(is_rgba_monochrome(&baked.rgba));
+        assert_eq!(baked.rgba, rgba);
     }
 
     #[test]

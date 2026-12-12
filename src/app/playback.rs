@@ -187,9 +187,6 @@ impl QuicklimeApp {
         self.media.active_displayed_frame = None;
         self.edit.session = None;
         self.edit.jpeg_lossless = None;
-        self.edit.monochrome = false;
-        self.edit.monochrome_saved = false;
-        self.ui_state.monochrome = false;
         self.clear_anim_edit_state();
         self.media.anim_stream = None;
         self.media.anim_waiting_frame = None;
@@ -222,9 +219,6 @@ impl QuicklimeApp {
         self.media.anim_waiting_frame = None;
         self.edit.session = None;
         self.edit.jpeg_lossless = (img.format_name == "JPEG").then(JpegLosslessPlan::new);
-        self.edit.monochrome = false;
-        self.edit.monochrome_saved = false;
-        self.ui_state.monochrome = false;
         self.clear_anim_edit_state();
         self.edit.anim_source_bytes = img.stream.as_ref().map(|s| Arc::clone(&s.bytes));
         self.ui_state.crop = None;
