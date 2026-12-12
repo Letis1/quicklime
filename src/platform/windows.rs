@@ -1264,6 +1264,21 @@ pub fn format_icon_resource_location(exe: &Path, resource_id: u16) -> String {
     format!("{},-{resource_id}", exe.display())
 }
 
+/// Queries `HKCU\Control Panel\Desktop` for the active wallpaper scaling style.
+pub fn query_desktop_wallpaper_style() -> Option<WallpaperStyle> {
+    let style = reg_read_hkcu_sz(r"Control Panel\Desktop", Some("WallpaperStyle"))
+        .unwrap_or_else(|| "0".to_owned());
+    let tile = reg_read_hkcu_sz(r"Control Panel\Desktop", Some("TileWallpaper"))
+        .unwrap_or_else(|| "0".to_owned());
+    WallpaperStyle::from_registry_values(&style, &tile)
+}
+
+/// Queries `HKCU\Control Panel\Colors` for the desktop background RGB color.
+pub fn query_desktop_background_color() -> Option<[u8; 3]> {
+    let raw = reg_read_hkcu_sz(r"Control Panel\Colors", Some("Background"))?;
+    super::parse_windows_rgb(&raw)
+}
+
 /// Sets `HKCU\Control Panel\Desktop` scaling values and applies `image_path` as wallpaper.
 pub fn set_desktop_wallpaper(image_path: &Path, style: WallpaperStyle) -> Result<(), String> {
     if !image_path.is_file() {

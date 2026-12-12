@@ -12,7 +12,6 @@ use super::theme::{
     ACCENT, ACTIVE_PILL_BG, BORDER_STRONG, BORDER_SUBTLE, ELEVATED_BG, ELEVATED_HOVER_BG,
     MENU_WIDTH, POPUP_BG, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, WELL_BG,
 };
-use crate::platform::WallpaperStyle;
 use crate::source::{SortDirection, SortKey};
 
 fn build_edit_menu_section(
@@ -236,19 +235,9 @@ pub(super) fn build_more_popover(ui: &mut egui::Ui, state: &UiState, actions: &m
         actions.push(UiAction::RevealInExplorer);
         close_now = true;
     }
-    if has_image {
-        ui.separator();
-        ui.add_space(2.0);
-        ui.horizontal(|ui| {
-            ui.add_space(8.0);
-            ui.label(
-                egui::RichText::new("Set as Wallpaper")
-                    .small()
-                    .color(TEXT_MUTED),
-            );
-        });
-        ui.add_space(2.0);
-        build_wallpaper_strip(ui, MENU_WIDTH, actions, &mut close_now);
+    if menu_action_row(ui, MENU_WIDTH, "Set as Wallpaper...", "", has_image, false).clicked() {
+        actions.push(UiAction::OpenWallpaperDialog);
+        close_now = true;
     }
     if menu_action_row(ui, MENU_WIDTH, "Rename...", "F2", can_rename_now, false).clicked() {
         actions.push(UiAction::OpenRenameDialog);
@@ -442,18 +431,11 @@ pub(super) fn build_context_menu_overlay(
                         actions.push(UiAction::RevealInExplorer);
                         close_menu = true;
                     }
-                    if has_image {
-                        ui.add_space(2.0);
-                        ui.horizontal(|ui| {
-                            ui.add_space(8.0);
-                            ui.label(
-                                egui::RichText::new("Set as Wallpaper")
-                                    .small()
-                                    .color(TEXT_MUTED),
-                            );
-                        });
-                        ui.add_space(2.0);
-                        build_wallpaper_strip(ui, MENU_WIDTH, actions, &mut close_menu);
+                    if menu_action_row(ui, MENU_WIDTH, "Set as Wallpaper...", "", has_image, false)
+                        .clicked()
+                    {
+                        actions.push(UiAction::OpenWallpaperDialog);
+                        close_menu = true;
                     }
 
                     ui.separator();
@@ -787,72 +769,4 @@ pub(super) fn build_sort_strip(
             actions.push(UiAction::SetSortDirection(flipped_dir));
         }
     });
-}
-
-fn build_wallpaper_strip(
-    ui: &mut egui::Ui,
-    width: f32,
-    actions: &mut Vec<UiAction>,
-    close_flag: &mut bool,
-) {
-    let styles = WallpaperStyle::ALL;
-    let total_w = width.max(160.0);
-    let seg_w = ((total_w - 4.0) / styles.len() as f32).max(28.0);
-    let font = FontId::new(11.0, FontFamily::Proportional);
-
-    let (track_rect, _) = ui.allocate_exact_size(Vec2::new(total_w, 24.0), Sense::hover());
-    if ui.is_rect_visible(track_rect) {
-        ui.painter().rect(
-            track_rect,
-            CornerRadius::same(6),
-            WELL_BG,
-            Stroke::new(1.0, BORDER_SUBTLE),
-            egui::StrokeKind::Inside,
-        );
-    }
-
-    let mut cur_x = track_rect.min.x + 2.0;
-    for (i, style) in styles.iter().enumerate() {
-        let seg_rect = Rect::from_min_size(
-            Pos2::new(cur_x, track_rect.min.y + 2.0),
-            Vec2::new(seg_w, 20.0),
-        );
-        cur_x += seg_w;
-
-        let resp = ui.interact(
-            seg_rect,
-            ui.scope_id().with(("wallpaper_seg", i)),
-            Sense::click(),
-        );
-        if ui.is_rect_visible(seg_rect) {
-            if resp.hovered() {
-                ui.painter()
-                    .rect_filled(seg_rect, CornerRadius::same(4), ELEVATED_BG);
-            }
-            let text_color = if resp.hovered() {
-                Color32::WHITE
-            } else {
-                TEXT_SECONDARY
-            };
-            let galley =
-                ui.painter()
-                    .layout_no_wrap(style.label().to_owned(), font.clone(), text_color);
-            ui.painter().galley(
-                Pos2::new(
-                    seg_rect.center().x - galley.size().x * 0.5,
-                    seg_rect.center().y - galley.size().y * 0.5,
-                ),
-                galley,
-                text_color,
-            );
-        }
-
-        if resp
-            .on_hover_text(format!("Set desktop wallpaper ({})", style.label()))
-            .clicked()
-        {
-            actions.push(UiAction::SetWallpaper(*style));
-            *close_flag = true;
-        }
-    }
 }

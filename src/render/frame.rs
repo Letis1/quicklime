@@ -1769,4 +1769,107 @@ mod tests {
         let center_idx = ((vp_h as usize / 2) * vp_w as usize + (vp_w as usize / 2)) * 4;
         assert!(ov_rgba[center_idx] > 20 || ov_rgba[center_idx + 1] > 20);
     }
+
+    #[test]
+    fn headless_render_wallpaper_modal() {
+        use crate::platform::WallpaperStyle;
+        use crate::ui::{WallpaperModalState, build_wallpaper_preview_image};
+
+        let width = 1280u32;
+        let height = 800u32;
+        let img_w = 480u32;
+        let img_h = 320u32;
+
+        // Distinct framed test pattern: warm amber border, teal interior, bright coral center badge.
+        let mut rgba_img = Vec::with_capacity((img_w * img_h * 4) as usize);
+        for y in 0..img_h {
+            for x in 0..img_w {
+                if x < 24 || y < 24 || x >= img_w - 24 || y >= img_h - 24 {
+                    rgba_img.extend_from_slice(&[235, 165, 55, 255]);
+                } else if (x.abs_diff(img_w / 2)) < 48 && (y.abs_diff(img_h / 2)) < 48 {
+                    rgba_img.extend_from_slice(&[230, 80, 95, 255]);
+                } else {
+                    rgba_img.extend_from_slice(&[45, 175, 145, 255]);
+                }
+            }
+        }
+        let preview = build_wallpaper_preview_image(img_w, img_h, rgba_img.clone())
+            .expect("preview build failed");
+        let desktop_bg = [24, 52, 86];
+
+        let render_style = |style: WallpaperStyle, dump_name: &str| -> Vec<u8> {
+            let mut state = UiState {
+                source_label: Some(r"C:\Photos\Japan".to_owned()),
+                active_path: Some(PathBuf::from(r"C:\Photos\Japan\IMG_0421.png")),
+                display_name: Some("IMG_0421.png".to_owned()),
+                entry_index: 3,
+                entry_count: 24,
+                image_dimensions: Some((img_w, img_h)),
+                file_size: Some(842_120),
+                format_name: Some("PNG"),
+                wallpaper_modal: Some(WallpaperModalState::new(
+                    style,
+                    (img_w, img_h),
+                    (1920, 1080),
+                    desktop_bg,
+                    Some(preview.clone()),
+                )),
+                ..Default::default()
+            };
+            let (rgba, _) = render_offscreen_frame(
+                width,
+                height,
+                &mut state,
+                Some((img_w, img_h, &rgba_img)),
+                ViewportTransform::default(),
+            );
+            maybe_dump_png(dump_name, width, height, &rgba);
+            rgba
+        };
+
+        let rgba_fill = render_style(WallpaperStyle::Fill, "wallpaper_modal_fill");
+        let rgba_fit = render_style(WallpaperStyle::Fit, "wallpaper_modal_fit");
+        let rgba_tile = render_style(WallpaperStyle::Tile, "wallpaper_modal_tile");
+        let rgba_center = render_style(WallpaperStyle::Center, "wallpaper_modal_center");
+
+        // Locate preview band roughly above modal center: verify Fit has desktop_bg pillarbox pixels
+        // while Fill covers the screen with image pixels, and Tile repeats amber/teal across the frame.
+        let count_matching = |rgba: &[u8], target: [u8; 3], tol: i16| -> usize {
+            let mut hits = 0usize;
+            for y in 200..470usize {
+                for x in 420..860usize {
+                    let i = (y * width as usize + x) * 4;
+                    if (i16::from(rgba[i]) - i16::from(target[0])).abs() <= tol
+                        && (i16::from(rgba[i + 1]) - i16::from(target[1])).abs() <= tol
+                        && (i16::from(rgba[i + 2]) - i16::from(target[2])).abs() <= tol
+                    {
+                        hits += 1;
+                    }
+                }
+            }
+            hits
+        };
+
+        let fit_bg_hits = count_matching(&rgba_fit, desktop_bg, 6);
+        let fill_bg_hits = count_matching(&rgba_fill, desktop_bg, 6);
+        let center_bg_hits = count_matching(&rgba_center, desktop_bg, 6);
+        let tile_amber_hits = count_matching(&rgba_tile, [235, 165, 55], 25);
+
+        assert!(
+            fit_bg_hits > 500,
+            "expected desktop background pillarbox in Fit mode, got {fit_bg_hits} pixels"
+        );
+        assert_eq!(
+            fill_bg_hits, 0,
+            "Fill mode should cover the entire preview screen without desktop background"
+        );
+        assert!(
+            center_bg_hits > fit_bg_hits,
+            "Center mode for 480x320 on 1920x1080 should expose more desktop background ({center_bg_hits}) than Fit ({fit_bg_hits})"
+        );
+        assert!(
+            tile_amber_hits > 1000,
+            "Tile mode should repeat amber border across the preview, got {tile_amber_hits} pixels"
+        );
+    }
 }

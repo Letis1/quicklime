@@ -15,7 +15,8 @@ pub use info_panel::format_file_size;
 pub use state::{
     CensorUiState, CropDragState, CropUiState, DeleteConfirmState, FileTreeNode,
     PasswordPromptState, PermanentDeleteReason, RenameState, ResizeModalState, Toast, UiAction,
-    UiFrameOutput, UiState, UnsavedModalState, WindowsIntegrationState,
+    UiFrameOutput, UiState, UnsavedModalState, WallpaperModalState, WindowsIntegrationState,
+    build_wallpaper_preview_image,
 };
 #[allow(unused_imports)]
 pub use theme::{
@@ -238,6 +239,7 @@ pub fn build_ui(ui: &mut egui::Ui, state: &mut UiState) -> UiFrameOutput {
     modals::build_rename_modal(ui, state, &mut actions);
     modals::build_resize_modal(ui, state, &mut actions);
     modals::build_unsaved_modal(ui, state, &mut actions);
+    modals::build_wallpaper_modal(ui, state, &mut actions);
     modals::build_windows_integration_modal(ui, state, &mut actions);
 
     UiFrameOutput {

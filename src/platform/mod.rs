@@ -108,6 +108,55 @@ impl WallpaperStyle {
             Self::Center => ("0", "0"),
         }
     }
+
+    /// Maps Windows `(WallpaperStyle, TileWallpaper)` registry strings back to a [`WallpaperStyle`].
+    pub fn from_registry_values(style: &str, tile: &str) -> Option<Self> {
+        if tile.trim() == "1" {
+            return Some(Self::Tile);
+        }
+        match style.trim() {
+            "10" => Some(Self::Fill),
+            "6" => Some(Self::Fit),
+            "2" => Some(Self::Stretch),
+            "0" => Some(Self::Center),
+            _ => None,
+        }
+    }
+}
+
+pub(crate) fn parse_windows_rgb(raw: &str) -> Option<[u8; 3]> {
+    let mut parts = raw.split_whitespace();
+    let r = parts.next()?.parse::<u8>().ok()?;
+    let g = parts.next()?.parse::<u8>().ok()?;
+    let b = parts.next()?.parse::<u8>().ok()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    Some([r, g, b])
+}
+
+/// Queries the current user's configured desktop wallpaper scaling style.
+pub fn query_desktop_wallpaper_style() -> Option<WallpaperStyle> {
+    #[cfg(windows)]
+    {
+        windows::query_desktop_wallpaper_style()
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
+}
+
+/// Queries the current user's desktop solid background RGB color.
+pub fn query_desktop_background_color() -> Option<[u8; 3]> {
+    #[cfg(windows)]
+    {
+        windows::query_desktop_background_color()
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
 }
 
 /// Applies an image file on disk as the current user's desktop wallpaper.
@@ -945,5 +994,32 @@ mod tests {
         assert_eq!(WallpaperStyle::Stretch.registry_values(), ("2", "0"));
         assert_eq!(WallpaperStyle::Tile.registry_values(), ("0", "1"));
         assert_eq!(WallpaperStyle::Center.registry_values(), ("0", "0"));
+
+        for style in WallpaperStyle::ALL {
+            let (s, t) = style.registry_values();
+            assert_eq!(WallpaperStyle::from_registry_values(s, t), Some(style));
+        }
+        assert_eq!(
+            WallpaperStyle::from_registry_values(" 10 ", " 0 "),
+            Some(WallpaperStyle::Fill)
+        );
+        assert_eq!(
+            WallpaperStyle::from_registry_values("22", "1"),
+            Some(WallpaperStyle::Tile)
+        );
+        assert_eq!(WallpaperStyle::from_registry_values("22", "0"), None);
+    }
+
+    #[test]
+    fn parse_windows_rgb_handles_valid_and_invalid_inputs() {
+        use super::parse_windows_rgb;
+
+        assert_eq!(parse_windows_rgb("30 58 95"), Some([30, 58, 95]));
+        assert_eq!(parse_windows_rgb("  0   255  128 "), Some([0, 255, 128]));
+        assert_eq!(parse_windows_rgb("30 58"), None);
+        assert_eq!(parse_windows_rgb("30 58 95 1"), None);
+        assert_eq!(parse_windows_rgb("30 256 95"), None);
+        assert_eq!(parse_windows_rgb("-1 0 0"), None);
+        assert_eq!(parse_windows_rgb(""), None);
     }
 }

@@ -27,7 +27,12 @@ impl QuicklimeApp {
                 UiAction::ZoomActual => self.set_zoom_mode(ZoomMode::ActualSize),
                 UiAction::ToggleSmooth => self.toggle_smooth(),
                 UiAction::ToggleMonochrome => self.toggle_monochrome(),
-                UiAction::SetWallpaper(style) => self.set_active_as_wallpaper(style),
+                UiAction::OpenWallpaperDialog => self.open_wallpaper_dialog(),
+                UiAction::SetWallpaper(style) => self.apply_wallpaper_from_modal(style),
+                UiAction::CancelWallpaperDialog => {
+                    self.ui_state.wallpaper_modal = None;
+                    self.request_redraw();
+                }
                 UiAction::CopyImage => self.copy_active_image_to_clipboard(),
                 UiAction::PasteImage => self.paste_from_clipboard(),
                 UiAction::StartDragOut => self.request_drag_out(),

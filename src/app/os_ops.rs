@@ -19,7 +19,10 @@ use crate::source::{
     EntryId, EntryRevision, ImageSource, MemorySource, SUPPORTED_ARCHIVE_EXTENSIONS,
     SUPPORTED_IMAGE_EXTENSIONS,
 };
-use crate::ui::{DeleteConfirmState, PermanentDeleteReason, RenameState};
+use crate::ui::{
+    DeleteConfirmState, PermanentDeleteReason, RenameState, WallpaperModalState,
+    build_wallpaper_preview_image,
+};
 
 use super::edit::PendingUnsavedAction;
 use super::{AppEvent, QuicklimeApp, absolutize_path, archive_password_key, paths_match};
@@ -87,6 +90,7 @@ pub(super) struct OsOpsState {
     pub(super) drag_temp_dir: Option<PathBuf>,
     pub(super) drag_temp_seq: u64,
     pub(super) last_drag_out: Option<(PathBuf, Instant)>,
+    pub(super) last_wallpaper_style: Option<WallpaperStyle>,
 }
 
 impl OsOpsState {
@@ -99,6 +103,7 @@ impl OsOpsState {
             drag_temp_dir: None,
             drag_temp_seq: 0,
             last_drag_out: None,
+            last_wallpaper_style: None,
         }
     }
 }
@@ -110,6 +115,48 @@ impl QuicklimeApp {
 
     pub(super) fn request_drag_out(&self) {
         let _ = self.proxy.send_event(AppEvent::StartDragOut);
+    }
+
+    pub(super) fn open_wallpaper_dialog(&mut self) {
+        if self.ui_state.has_modal() {
+            return;
+        }
+        let Some((img_w, img_h, rgba)) = self.export_active_rgba() else {
+            self.ui_state
+                .show_toast("No image loaded", Duration::from_secs(2));
+            self.request_redraw();
+            return;
+        };
+        let monitor_size = self
+            .window
+            .as_ref()
+            .and_then(|w| w.current_monitor().or_else(|| w.primary_monitor()))
+            .map(|m| {
+                let sz = m.size();
+                (sz.width.max(1), sz.height.max(1))
+            })
+            .unwrap_or((1920, 1080));
+        let style = self
+            .os_ops
+            .last_wallpaper_style
+            .or_else(platform::query_desktop_wallpaper_style)
+            .unwrap_or(WallpaperStyle::Fill);
+        let bg_color = platform::query_desktop_background_color().unwrap_or([18, 22, 28]);
+        let preview_image = build_wallpaper_preview_image(img_w, img_h, rgba);
+        self.ui_state.wallpaper_modal = Some(WallpaperModalState::new(
+            style,
+            (img_w, img_h),
+            monitor_size,
+            bg_color,
+            preview_image,
+        ));
+        self.request_redraw();
+    }
+
+    pub(super) fn apply_wallpaper_from_modal(&mut self, style: WallpaperStyle) {
+        self.os_ops.last_wallpaper_style = Some(style);
+        self.ui_state.wallpaper_modal = None;
+        self.set_active_as_wallpaper(style);
     }
 
     pub(super) fn set_active_as_wallpaper(&mut self, style: WallpaperStyle) {

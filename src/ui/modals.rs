@@ -1,17 +1,21 @@
 use std::path::Path;
+use std::sync::Arc;
 
-use egui::{Color32, CornerRadius, Frame, Margin, Sense, Stroke, Vec2};
+use egui::{
+    Color32, CornerRadius, FontFamily, FontId, Frame, Margin, Pos2, Rect, Sense, Stroke, Vec2,
+};
 
 use super::crop_censor::compact_filter_pill;
 use super::icons::{Icon, icon_button};
 use super::state::{PermanentDeleteReason, UiAction, UiState};
 use super::theme::{
-    ACCENT, ACTIVE_PILL_BG, BORDER_STRONG, BORDER_SUBTLE, POPUP_BG, TEXT_MUTED, TEXT_PRIMARY,
-    TEXT_SECONDARY, WELL_BG,
+    ACCENT, ACTIVE_PILL_BG, BORDER_STRONG, BORDER_SUBTLE, ELEVATED_BG, POPUP_BG, TEXT_MUTED,
+    TEXT_PRIMARY, TEXT_SECONDARY, WELL_BG,
 };
 use crate::ops::{
     MAX_EDIT_DIMENSION, ResizeFilter, filename_stem_char_len, validate_rename_filename,
 };
+use crate::platform::WallpaperStyle;
 use crate::source::is_supported_image_extension;
 
 pub(super) fn build_password_modal(
@@ -910,4 +914,494 @@ fn integration_card(
                 add_buttons(ui);
             });
         });
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct WallpaperPreviewQuad {
+    pub(super) dest_rect: Rect,
+    pub(super) uv: Rect,
+    pub(super) repeat: bool,
+}
+
+pub(super) fn compute_wallpaper_preview_layout(
+    screen_rect: Rect,
+    image_size: (u32, u32),
+    monitor_size: (u32, u32),
+    style: WallpaperStyle,
+) -> WallpaperPreviewQuad {
+    let sw = screen_rect.width().max(1.0);
+    let sh = screen_rect.height().max(1.0);
+    let iw = image_size.0.max(1) as f32;
+    let ih = image_size.1.max(1) as f32;
+    let mw = monitor_size.0.max(1) as f32;
+    let mh = monitor_size.1.max(1) as f32;
+
+    match style {
+        WallpaperStyle::Fill => {
+            let scale = (mw / iw).max(mh / ih);
+            let u_span = (mw / (iw * scale)).clamp(0.0, 1.0);
+            let v_span = (mh / (ih * scale)).clamp(0.0, 1.0);
+            let u0 = (1.0 - u_span) * 0.5;
+            let v0 = (1.0 - v_span) * 0.5;
+            WallpaperPreviewQuad {
+                dest_rect: screen_rect,
+                uv: Rect::from_min_max(Pos2::new(u0, v0), Pos2::new(u0 + u_span, v0 + v_span)),
+                repeat: false,
+            }
+        }
+        WallpaperStyle::Fit => {
+            let scale = (mw / iw).min(mh / ih);
+            let frac_w = ((iw * scale) / mw).clamp(0.0, 1.0);
+            let frac_h = ((ih * scale) / mh).clamp(0.0, 1.0);
+            WallpaperPreviewQuad {
+                dest_rect: Rect::from_center_size(
+                    screen_rect.center(),
+                    Vec2::new(sw * frac_w, sh * frac_h),
+                ),
+                uv: Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+                repeat: false,
+            }
+        }
+        WallpaperStyle::Stretch => WallpaperPreviewQuad {
+            dest_rect: screen_rect,
+            uv: Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0)),
+            repeat: false,
+        },
+        WallpaperStyle::Tile => WallpaperPreviewQuad {
+            dest_rect: screen_rect,
+            uv: Rect::from_min_max(Pos2::ZERO, Pos2::new(mw / iw, mh / ih)),
+            repeat: true,
+        },
+        WallpaperStyle::Center => {
+            let img_w_in_preview = sw * (iw / mw);
+            let img_h_in_preview = sh * (ih / mh);
+            let img_rect = Rect::from_center_size(
+                screen_rect.center(),
+                Vec2::new(img_w_in_preview, img_h_in_preview),
+            );
+            let dest_rect = img_rect.intersect(screen_rect);
+            let u0 =
+                ((dest_rect.min.x - img_rect.min.x) / img_rect.width().max(1e-6)).clamp(0.0, 1.0);
+            let v0 =
+                ((dest_rect.min.y - img_rect.min.y) / img_rect.height().max(1e-6)).clamp(0.0, 1.0);
+            let u1 =
+                ((dest_rect.max.x - img_rect.min.x) / img_rect.width().max(1e-6)).clamp(0.0, 1.0);
+            let v1 =
+                ((dest_rect.max.y - img_rect.min.y) / img_rect.height().max(1e-6)).clamp(0.0, 1.0);
+            WallpaperPreviewQuad {
+                dest_rect,
+                uv: Rect::from_min_max(Pos2::new(u0, v0), Pos2::new(u1, v1)),
+                repeat: false,
+            }
+        }
+    }
+}
+
+pub(super) fn build_wallpaper_modal(
+    ui: &egui::Ui,
+    state: &mut UiState,
+    actions: &mut Vec<UiAction>,
+) {
+    let Some(modal) = &mut state.wallpaper_modal else {
+        return;
+    };
+
+    let screen_rect = ui.ctx().content_rect();
+    egui::Area::new(ui.scope_id().with("wallpaper_backdrop"))
+        .order(egui::Order::Middle)
+        .fade_in(false)
+        .fixed_pos(screen_rect.min)
+        .interactable(true)
+        .show(ui.ctx(), |ui| {
+            let (rect, _) = ui.allocate_exact_size(screen_rect.size(), Sense::click());
+            ui.painter()
+                .rect_filled(rect, 0.0, Color32::from_rgba_unmultiplied(0, 0, 0, 165));
+        });
+
+    let mut apply_now = false;
+    let mut cancel_now = ui.input(|i| i.key_pressed(egui::Key::Escape));
+
+    let styles = WallpaperStyle::ALL;
+    if ui.input(|i| i.key_pressed(egui::Key::ArrowLeft))
+        && let Some(idx) = styles.iter().position(|&s| s == modal.style)
+    {
+        let prev = (idx + styles.len() - 1) % styles.len();
+        modal.style = styles[prev];
+    }
+    if ui.input(|i| i.key_pressed(egui::Key::ArrowRight))
+        && let Some(idx) = styles.iter().position(|&s| s == modal.style)
+    {
+        let next = (idx + 1) % styles.len();
+        modal.style = styles[next];
+    }
+
+    let inner_w = (screen_rect.width() - 48.0).clamp(320.0, 480.0);
+    let max_preview_h = (screen_rect.height() * 0.42).clamp(110.0, 260.0);
+
+    egui::Area::new(ui.scope_id().with("wallpaper_modal"))
+        .order(egui::Order::Foreground)
+        .fade_in(false)
+        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+        .show(ui.ctx(), |ui| {
+            Frame::window(ui.style())
+                .fill(POPUP_BG)
+                .stroke(Stroke::new(1.0, BORDER_STRONG))
+                .corner_radius(CornerRadius::same(10))
+                .inner_margin(Margin::same(18))
+                .show(ui, |ui| {
+                    ui.set_width(inner_w);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new("Set as Wallpaper")
+                                .strong()
+                                .color(TEXT_PRIMARY),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if icon_button(ui, Icon::Close, Vec2::splat(22.0), false, true, "Close")
+                                .clicked()
+                            {
+                                cancel_now = true;
+                            }
+                        });
+                    });
+                    ui.separator();
+                    ui.add_space(8.0);
+
+                    let stage_w = (inner_w - 4.0).max(200.0);
+                    let mon_w = modal.monitor_size.0.max(1) as f32;
+                    let mon_h = modal.monitor_size.1.max(1) as f32;
+                    let aspect = (mon_w / mon_h).clamp(0.35, 4.0);
+                    let bezel_pad = 5.0;
+                    let avail_scr_w = (stage_w - 24.0 - bezel_pad * 2.0).max(80.0);
+                    let avail_scr_h = (max_preview_h - 18.0 - bezel_pad * 2.0).max(60.0);
+                    let (scr_w, scr_h) = if avail_scr_w / avail_scr_h > aspect {
+                        (avail_scr_h * aspect, avail_scr_h)
+                    } else {
+                        (avail_scr_w, avail_scr_w / aspect)
+                    };
+                    let stage_h = scr_h + bezel_pad * 2.0 + 18.0;
+
+                    let (stage_rect, _) =
+                        ui.allocate_exact_size(Vec2::new(stage_w, stage_h), Sense::hover());
+                    if ui.is_rect_visible(stage_rect) {
+                        let painter = ui.painter();
+                        painter.rect(
+                            stage_rect,
+                            CornerRadius::same(8),
+                            WELL_BG,
+                            Stroke::new(1.0, BORDER_SUBTLE),
+                            egui::StrokeKind::Inside,
+                        );
+
+                        let bezel_rect = Rect::from_center_size(
+                            stage_rect.center(),
+                            Vec2::new(scr_w + bezel_pad * 2.0, scr_h + bezel_pad * 2.0),
+                        );
+                        painter.rect(
+                            bezel_rect,
+                            CornerRadius::same(6),
+                            Color32::from_rgb(14, 16, 20),
+                            Stroke::new(1.5, BORDER_STRONG),
+                            egui::StrokeKind::Inside,
+                        );
+
+                        let mon_screen_rect =
+                            Rect::from_center_size(bezel_rect.center(), Vec2::new(scr_w, scr_h));
+                        let bg = modal.desktop_bg_color;
+                        painter.rect_filled(
+                            mon_screen_rect,
+                            0.0,
+                            Color32::from_rgb(bg[0], bg[1], bg[2]),
+                        );
+
+                        let quad = compute_wallpaper_preview_layout(
+                            mon_screen_rect,
+                            modal.image_size,
+                            modal.monitor_size,
+                            modal.style,
+                        );
+
+                        if let Some(img) = &modal.preview_image {
+                            let tex_id = if quad.repeat {
+                                let tex = modal.preview_tex_repeat.get_or_insert_with(|| {
+                                    ui.ctx().load_texture(
+                                        "ql_wallpaper_preview_repeat",
+                                        egui::ImageData::Color(Arc::clone(img)),
+                                        egui::TextureOptions {
+                                            wrap_mode: egui::TextureWrapMode::Repeat,
+                                            ..egui::TextureOptions::LINEAR
+                                        },
+                                    )
+                                });
+                                tex.id()
+                            } else {
+                                let tex = modal.preview_tex_clamp.get_or_insert_with(|| {
+                                    ui.ctx().load_texture(
+                                        "ql_wallpaper_preview_clamp",
+                                        egui::ImageData::Color(Arc::clone(img)),
+                                        egui::TextureOptions::LINEAR,
+                                    )
+                                });
+                                tex.id()
+                            };
+                            painter.with_clip_rect(mon_screen_rect).image(
+                                tex_id,
+                                quad.dest_rect,
+                                quad.uv,
+                                Color32::WHITE,
+                            );
+                        } else {
+                            painter.text(
+                                mon_screen_rect.center(),
+                                egui::Align2::CENTER_CENTER,
+                                "Preview unavailable",
+                                FontId::new(11.5, FontFamily::Proportional),
+                                TEXT_MUTED,
+                            );
+                        }
+
+                        // Subtle translucent Windows taskbar silhouette at bottom of monitor screen.
+                        let bar_h = (mon_screen_rect.height() * 0.065).clamp(8.0, 14.0);
+                        let bar_rect = Rect::from_min_max(
+                            Pos2::new(mon_screen_rect.min.x, mon_screen_rect.max.y - bar_h),
+                            mon_screen_rect.max,
+                        );
+                        painter.rect_filled(
+                            bar_rect,
+                            0.0,
+                            Color32::from_rgba_unmultiplied(18, 20, 26, 175),
+                        );
+                        painter.line_segment(
+                            [bar_rect.left_top(), bar_rect.right_top()],
+                            Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 22)),
+                        );
+
+                        let pill_h = (bar_h * 0.45).clamp(3.0, 6.0);
+                        let pill_w = pill_h * 1.15;
+                        let pill_gap = (pill_w * 0.7).max(2.5);
+                        let count = 4usize;
+                        let group_w = count as f32 * pill_w + (count - 1) as f32 * pill_gap;
+                        let start_x = bar_rect.center().x - group_w * 0.5;
+                        let pill_color = Color32::from_rgba_unmultiplied(210, 218, 232, 115);
+                        for idx in 0..count {
+                            let px = start_x + idx as f32 * (pill_w + pill_gap);
+                            let pill = Rect::from_center_size(
+                                Pos2::new(px + pill_w * 0.5, bar_rect.center().y),
+                                Vec2::new(pill_w, pill_h),
+                            );
+                            painter.rect_filled(pill, CornerRadius::same(1), pill_color);
+                        }
+                        let clock_w = (pill_w * 3.0).min(bar_rect.width() * 0.14);
+                        let clock_rect = Rect::from_center_size(
+                            Pos2::new(bar_rect.max.x - clock_w * 0.5 - 6.0, bar_rect.center().y),
+                            Vec2::new(clock_w, (pill_h * 0.7).max(2.0)),
+                        );
+                        painter.rect_filled(
+                            clock_rect,
+                            CornerRadius::same(1),
+                            Color32::from_rgba_unmultiplied(200, 208, 220, 85),
+                        );
+
+                        painter.rect_stroke(
+                            mon_screen_rect,
+                            0.0,
+                            Stroke::new(1.0, Color32::from_rgba_unmultiplied(255, 255, 255, 20)),
+                            egui::StrokeKind::Inside,
+                        );
+                    }
+
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            egui::RichText::new(format!(
+                                "Image: {} × {}",
+                                modal.image_size.0, modal.image_size.1
+                            ))
+                            .small()
+                            .color(TEXT_MUTED),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "Display: {} × {}",
+                                    modal.monitor_size.0, modal.monitor_size.1
+                                ))
+                                .small()
+                                .color(TEXT_MUTED),
+                            );
+                        });
+                    });
+
+                    ui.add_space(10.0);
+                    let seg_total_w = ui.available_width().max(160.0);
+                    let seg_w = ((seg_total_w - 4.0) / styles.len() as f32).max(28.0);
+                    let seg_font = FontId::new(12.0, FontFamily::Proportional);
+                    let (track_rect, _) =
+                        ui.allocate_exact_size(Vec2::new(seg_total_w, 28.0), Sense::hover());
+                    if ui.is_rect_visible(track_rect) {
+                        ui.painter().rect(
+                            track_rect,
+                            CornerRadius::same(6),
+                            WELL_BG,
+                            Stroke::new(1.0, BORDER_SUBTLE),
+                            egui::StrokeKind::Inside,
+                        );
+                    }
+                    let mut cur_x = track_rect.min.x + 2.0;
+                    for (i, style) in styles.iter().enumerate() {
+                        let seg_rect = Rect::from_min_size(
+                            Pos2::new(cur_x, track_rect.min.y + 2.0),
+                            Vec2::new(seg_w, 24.0),
+                        );
+                        cur_x += seg_w;
+                        let selected = modal.style == *style;
+                        let resp = ui.interact(
+                            seg_rect,
+                            ui.scope_id().with(("wallpaper_modal_seg", i)),
+                            Sense::click(),
+                        );
+                        if ui.is_rect_visible(seg_rect) {
+                            if selected {
+                                ui.painter().rect_filled(
+                                    seg_rect,
+                                    CornerRadius::same(4),
+                                    ACTIVE_PILL_BG,
+                                );
+                            } else if resp.hovered() {
+                                ui.painter().rect_filled(
+                                    seg_rect,
+                                    CornerRadius::same(4),
+                                    ELEVATED_BG,
+                                );
+                            }
+                            let text_color = if selected || resp.hovered() {
+                                Color32::WHITE
+                            } else {
+                                TEXT_SECONDARY
+                            };
+                            let galley = ui.painter().layout_no_wrap(
+                                style.label().to_owned(),
+                                seg_font.clone(),
+                                text_color,
+                            );
+                            ui.painter().galley(
+                                Pos2::new(
+                                    seg_rect.center().x - galley.size().x * 0.5,
+                                    seg_rect.center().y - galley.size().y * 0.5,
+                                ),
+                                galley,
+                                text_color,
+                            );
+                        }
+                        if resp.clicked() {
+                            modal.style = *style;
+                        }
+                    }
+
+                    ui.add_space(14.0);
+                    ui.horizontal(|ui| {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            let apply_btn = egui::Button::new(
+                                egui::RichText::new("Set Wallpaper")
+                                    .strong()
+                                    .color(Color32::WHITE),
+                            )
+                            .fill(ACTIVE_PILL_BG)
+                            .stroke(Stroke::new(1.0, ACCENT));
+                            if ui.add(apply_btn).clicked() {
+                                apply_now = true;
+                            }
+                            let cancel_resp = ui.button("Cancel");
+                            if cancel_resp.clicked() {
+                                cancel_now = true;
+                            } else if !cancel_resp.has_focus()
+                                && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                            {
+                                apply_now = true;
+                            }
+                        });
+                    });
+                });
+        });
+
+    if cancel_now {
+        actions.push(UiAction::CancelWallpaperDialog);
+    } else if apply_now {
+        actions.push(UiAction::SetWallpaper(modal.style));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use egui::{Pos2, Rect, Vec2};
+
+    use super::compute_wallpaper_preview_layout;
+    use crate::platform::WallpaperStyle;
+
+    fn approx(a: f32, b: f32) -> bool {
+        (a - b).abs() < 1e-4
+    }
+
+    #[test]
+    fn wallpaper_preview_layout_computes_fill_fit_stretch_tile_center() {
+        let scr = Rect::from_min_size(Pos2::new(10.0, 20.0), Vec2::new(192.0, 108.0));
+        let mon = (1920, 1080);
+
+        // Smaller 480x320 (3:2) image on 1920x1080 (16:9) display:
+        // Fill crops vertically: scale = 1920/480 = 4.0, scaled height = 1280, v_span = 1080/1280 = 0.84375.
+        let fill = compute_wallpaper_preview_layout(scr, (480, 320), mon, WallpaperStyle::Fill);
+        assert_eq!(fill.dest_rect, scr);
+        assert!(!fill.repeat);
+        assert!(approx(fill.uv.min.x, 0.0) && approx(fill.uv.max.x, 1.0));
+        assert!(approx(fill.uv.height(), 1080.0 / 1280.0));
+        assert!(approx(fill.uv.center().y, 0.5));
+
+        // Fit pillarboxes horizontally: scale = 1080/320 = 3.375, scaled width = 1620, frac_w = 1620/1920 = 0.84375.
+        let fit = compute_wallpaper_preview_layout(scr, (480, 320), mon, WallpaperStyle::Fit);
+        assert!(!fit.repeat);
+        assert!(approx(fit.dest_rect.height(), scr.height()));
+        assert!(approx(
+            fit.dest_rect.width(),
+            scr.width() * (1620.0 / 1920.0)
+        ));
+        assert!(approx(fit.dest_rect.center().x, scr.center().x));
+
+        // Stretch covers entire screen with full UV.
+        let stretch =
+            compute_wallpaper_preview_layout(scr, (480, 320), mon, WallpaperStyle::Stretch);
+        assert_eq!(stretch.dest_rect, scr);
+        assert!(!stretch.repeat);
+        assert_eq!(
+            stretch.uv,
+            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0))
+        );
+
+        // Tile repeats at actual pixel ratio.
+        let tile = compute_wallpaper_preview_layout(scr, (480, 320), mon, WallpaperStyle::Tile);
+        assert_eq!(tile.dest_rect, scr);
+        assert!(tile.repeat);
+        assert!(approx(tile.uv.max.x, 1920.0 / 480.0));
+        assert!(approx(tile.uv.max.y, 1080.0 / 320.0));
+
+        // Center with smaller image sits centered at 1:1 pixel ratio.
+        let center_small =
+            compute_wallpaper_preview_layout(scr, (480, 320), mon, WallpaperStyle::Center);
+        assert!(!center_small.repeat);
+        assert!(approx(center_small.dest_rect.width(), scr.width() * 0.25));
+        assert!(approx(
+            center_small.dest_rect.height(),
+            scr.height() * (320.0 / 1080.0)
+        ));
+        assert_eq!(
+            center_small.uv,
+            Rect::from_min_max(Pos2::ZERO, Pos2::new(1.0, 1.0))
+        );
+
+        // Center with larger 3840x2160 image clips to screen_rect with central 50% UV.
+        let center_large =
+            compute_wallpaper_preview_layout(scr, (3840, 2160), mon, WallpaperStyle::Center);
+        assert_eq!(center_large.dest_rect, scr);
+        assert!(approx(center_large.uv.min.x, 0.25) && approx(center_large.uv.max.x, 0.75));
+        assert!(approx(center_large.uv.min.y, 0.25) && approx(center_large.uv.max.y, 0.75));
+    }
 }

@@ -1,5 +1,6 @@
 use std::collections::HashSet;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use egui::{Pos2, Vec2};
@@ -27,7 +28,9 @@ pub enum UiAction {
     ZoomActual,
     ToggleSmooth,
     ToggleMonochrome,
+    OpenWallpaperDialog,
     SetWallpaper(WallpaperStyle),
+    CancelWallpaperDialog,
     CopyImage,
     PasteImage,
     StartDragOut,
@@ -243,6 +246,77 @@ pub struct UnsavedModalState {
     pub action_description: String,
 }
 
+const MAX_WALLPAPER_PREVIEW_DIM: u32 = 960;
+
+/// Modal prompt state for previewing and applying the active image as desktop wallpaper.
+#[derive(Clone)]
+pub struct WallpaperModalState {
+    pub style: WallpaperStyle,
+    pub image_size: (u32, u32),
+    pub monitor_size: (u32, u32),
+    pub desktop_bg_color: [u8; 3],
+    pub preview_image: Option<Arc<egui::ColorImage>>,
+    pub(super) preview_tex_clamp: Option<egui::TextureHandle>,
+    pub(super) preview_tex_repeat: Option<egui::TextureHandle>,
+}
+
+impl WallpaperModalState {
+    /// Creates a new Wallpaper dialog prefilled with `style`, image/monitor dimensions, and preview image.
+    pub fn new(
+        style: WallpaperStyle,
+        image_size: (u32, u32),
+        monitor_size: (u32, u32),
+        desktop_bg_color: [u8; 3],
+        preview_image: Option<Arc<egui::ColorImage>>,
+    ) -> Self {
+        Self {
+            style,
+            image_size: (image_size.0.max(1), image_size.1.max(1)),
+            monitor_size: (monitor_size.0.max(1), monitor_size.1.max(1)),
+            desktop_bg_color,
+            preview_image,
+            preview_tex_clamp: None,
+            preview_tex_repeat: None,
+        }
+    }
+}
+
+/// Builds a bounded-resolution `egui::ColorImage` suitable for the wallpaper preview widget.
+pub fn build_wallpaper_preview_image(
+    width: u32,
+    height: u32,
+    rgba: Vec<u8>,
+) -> Option<Arc<egui::ColorImage>> {
+    if width == 0 || height == 0 {
+        return None;
+    }
+    let expected_len = (width as usize)
+        .checked_mul(height as usize)?
+        .checked_mul(4)?;
+    if rgba.len() != expected_len {
+        return None;
+    }
+
+    if width <= MAX_WALLPAPER_PREVIEW_DIM && height <= MAX_WALLPAPER_PREVIEW_DIM {
+        return Some(Arc::new(egui::ColorImage::from_rgba_unmultiplied(
+            [width as usize, height as usize],
+            &rgba,
+        )));
+    }
+
+    let max_side = width.max(height) as f64;
+    let scale = f64::from(MAX_WALLPAPER_PREVIEW_DIM) / max_side;
+    let pw = ((f64::from(width) * scale).round() as u32).clamp(1, MAX_WALLPAPER_PREVIEW_DIM);
+    let ph = ((f64::from(height) * scale).round() as u32).clamp(1, MAX_WALLPAPER_PREVIEW_DIM);
+
+    let img = image::RgbaImage::from_raw(width, height, rgba)?;
+    let resized = image::imageops::resize(&img, pw, ph, image::imageops::FilterType::Triangle);
+    Some(Arc::new(egui::ColorImage::from_rgba_unmultiplied(
+        [pw as usize, ph as usize],
+        resized.as_raw(),
+    )))
+}
+
 /// Pre-flattened tree node used by the virtualized `Files` inspector drawer.
 #[derive(Debug, Clone)]
 pub enum FileTreeNode {
@@ -328,6 +402,7 @@ pub struct UiState {
     pub rename_prompt: Option<RenameState>,
     pub resize_modal: Option<ResizeModalState>,
     pub unsaved_modal: Option<UnsavedModalState>,
+    pub wallpaper_modal: Option<WallpaperModalState>,
     pub windows_integration: Option<WindowsIntegrationState>,
 }
 
@@ -399,6 +474,7 @@ impl Default for UiState {
             rename_prompt: None,
             resize_modal: None,
             unsaved_modal: None,
+            wallpaper_modal: None,
             windows_integration: None,
         }
     }
@@ -412,6 +488,7 @@ impl UiState {
             || self.rename_prompt.is_some()
             || self.resize_modal.is_some()
             || self.unsaved_modal.is_some()
+            || self.wallpaper_modal.is_some()
             || self.windows_integration.is_some()
     }
 
