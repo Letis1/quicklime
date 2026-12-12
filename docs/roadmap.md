@@ -87,3 +87,23 @@ The old phase numbers have been retired. Below is the complete flat backlog of r
   - **Playback backend on Windows:** Windows Media Foundation (`IMFMediaEngine` / Source Reader + WASAPI) vs. embedded `libmpv` or FFmpeg.
   - **Container / codec baseline:** MP4, WebM, MKV, MOV (H.264, HEVC, VP9, AV1) and reliable software fallback when hardware decoders are absent.
   - **Archive streaming & fast cancellation:** Streaming or temp-spilling archive video entries and tearing down decoders immediately during rapid wheel/keyboard navigation.
+
+---
+
+## 8. Image Analysis (Scope Widening)
+
+| Feature | Description | Priority |
+|---|---|---|
+| OCR (Text Recognition) | Recognize and copy text from the active image (full image or selected region) on demand | TBD |
+| QR Code Reading | Detect and decode QR codes in the active image to inspect, copy, or open decoded payloads (URLs, text, etc.) | TBD |
+
+- **Initial Scope:**
+  - On-demand OCR text extraction and QR code decoding from the currently displayed image (including edited/cropped views) without impacting idle or normal browsing performance.
+- **Explicit Non-Goals:**
+  - **Not** always-on background scanning on every navigation step.
+  - **Not** cloud/network OCR APIs (keep image analysis strictly local/offline).
+  - **Not** heavy document-layout reconstruction pipelines.
+- **Open Design Questions (to decide later):**
+  - **OCR backend on Windows:** `Windows.Media.Ocr` via WinRT using installed OS language packs vs. a bundled local engine.
+  - **QR / barcode library:** Pure-Rust QR decoder choice (e.g. `rqrr` / `rxing`) and potential future 1D/2D barcode support.
+  - **Result presentation:** Overlay highlights vs. modal/panel presentation of detected regions and decoded text.
