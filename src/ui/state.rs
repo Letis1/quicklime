@@ -1,0 +1,588 @@
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use egui::{Pos2, Vec2};
+
+use crate::codec::ImageMetadata;
+use crate::ops::{CensorMode, CropAspectPreset, CropHandle, CropRect, ResizeFilter};
+use crate::platform::{FileSystemMeta, WallpaperStyle, WindowsIntegrationStatus};
+use crate::render::ZoomMode;
+use crate::settings::{FILES_SIDEBAR_DEFAULT_WIDTH, INFO_PANEL_DEFAULT_WIDTH};
+use crate::source::{
+    EntryId, EntryRevision, EntrySummary, FolderSortOrder, SortDirection, SortKey,
+};
+
+/// High-level actions emitted by the UI chrome and handled by the application controller.
+#[derive(Debug, Clone)]
+pub enum UiAction {
+    OpenFileDialog,
+    PrevImage,
+    NextImage,
+    SelectEntry(usize),
+    ZoomIn,
+    ZoomOut,
+    ZoomShrinkToFit,
+    ZoomFitWindow,
+    ZoomActual,
+    ToggleSmooth,
+    ToggleMonochrome,
+    SetWallpaper(WallpaperStyle),
+    CopyImage,
+    PasteImage,
+    StartDragOut,
+    OpenRenameDialog,
+    SubmitRename(String),
+    CancelRename,
+    RevealInExplorer,
+    OpenWindowsIntegration,
+    CloseWindowsIntegration,
+    SetImageAssociations(bool),
+    SetArchiveContextMenu(bool),
+    SetFolderContextMenu(bool),
+    OpenWindowsDefaultApps,
+    DeleteImage,
+    RestoreLastDeleted,
+    ConfirmPermanentDelete,
+    CancelPermanentDelete,
+    SetSortKey(SortKey),
+    SetSortDirection(SortDirection),
+    ToggleMatchExplorerSort,
+    ToggleFullscreen,
+    ToggleFilesSidebar,
+    ToggleInfoPanel,
+    AnimTogglePlay,
+    AnimStepPrev,
+    AnimStepNext,
+    SubmitArchivePassword {
+        path: PathBuf,
+        password: String,
+        resume_entry_index: Option<usize>,
+    },
+    CancelArchivePassword,
+    ToggleCropMode,
+    ApplyCrop,
+    CropToClipboard,
+    CropToFile,
+    CancelCrop,
+    ToggleCensorMode,
+    ApplyCensor,
+    CancelCensor,
+    RotateCw,
+    RotateCcw,
+    Rotate180,
+    FlipHorizontal,
+    FlipVertical,
+    OpenResizeDialog,
+    ApplyResize {
+        width: u32,
+        height: u32,
+        filter: ResizeFilter,
+    },
+    CancelResize,
+    EditUndo,
+    EditRedo,
+    SaveImage,
+    SaveImageAs,
+    UnsavedSave,
+    UnsavedSaveAs,
+    UnsavedDiscard,
+    UnsavedCancel,
+}
+
+/// Ephemeral notification displayed inside the canvas without blocking input.
+#[derive(Debug, Clone)]
+pub struct Toast {
+    pub message: String,
+    pub expires_at: Instant,
+    pub show_undo: bool,
+}
+
+/// Reason a file deletion requires explicit permanent-delete confirmation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PermanentDeleteReason {
+    ExplicitShiftDelete,
+    RecycleBinUnavailable(String),
+}
+
+/// Modal prompt state confirming permanent deletion of an entry.
+#[derive(Debug, Clone)]
+pub struct DeleteConfirmState {
+    pub entry_id: EntryId,
+    pub expected_revision: EntryRevision,
+    pub path: PathBuf,
+    pub display_name: String,
+    pub file_size: Option<u64>,
+    pub reason: PermanentDeleteReason,
+    pub request_focus: bool,
+}
+
+/// Modal prompt state for unlocking an encrypted archive.
+#[derive(Debug, Clone)]
+pub struct PasswordPromptState {
+    pub archive_path: PathBuf,
+    pub archive_name: String,
+    pub password: String,
+    pub error_message: Option<String>,
+    pub request_focus: bool,
+    pub resume_entry_index: Option<usize>,
+}
+
+/// Modal prompt state for renaming the active disk-backed image file.
+#[derive(Debug, Clone)]
+pub struct RenameState {
+    pub entry_id: EntryId,
+    pub expected_revision: EntryRevision,
+    pub old_path: PathBuf,
+    pub old_name: String,
+    pub new_name: String,
+    pub error_message: Option<String>,
+    pub request_focus: bool,
+}
+
+/// Modal state for managing per-user Windows Shell integrations.
+#[derive(Debug, Clone)]
+pub struct WindowsIntegrationState {
+    pub status: WindowsIntegrationStatus,
+    pub status_message: Option<String>,
+    pub error_message: Option<String>,
+}
+
+/// Active pointer-drag gesture inside the interactive Crop overlay.
+#[derive(Debug, Clone, Copy)]
+pub struct CropDragState {
+    pub handle: CropHandle,
+    pub press_screen: Pos2,
+    pub start_px: [f32; 2],
+    pub start_rect: Option<CropRect>,
+    pub moved: bool,
+}
+
+/// Interactive non-occluding Crop Mode state.
+#[derive(Debug, Clone)]
+pub struct CropUiState {
+    pub rect: Option<CropRect>,
+    pub preset: CropAspectPreset,
+    pub swapped: bool,
+    pub show_thirds: bool,
+    pub drag: Option<CropDragState>,
+}
+
+impl CropUiState {
+    /// Initializes Crop Mode in draw-first state with no selection yet.
+    pub fn empty() -> Self {
+        Self {
+            rect: None,
+            preset: CropAspectPreset::Free,
+            swapped: false,
+            show_thirds: true,
+            drag: None,
+        }
+    }
+}
+
+/// Interactive non-occluding Pixelate / Blur / Black Censor Mode state.
+#[derive(Debug, Clone)]
+pub struct CensorUiState {
+    pub rect: Option<CropRect>,
+    pub mode: CensorMode,
+    pub strength: u32,
+    pub drag: Option<CropDragState>,
+}
+
+impl CensorUiState {
+    /// Initializes Censor Mode in draw-first state remembering `mode` and `strength`.
+    pub fn new(mode: CensorMode, strength: u32) -> Self {
+        Self {
+            rect: None,
+            mode,
+            strength: strength.clamp(2, 128),
+            drag: None,
+        }
+    }
+}
+
+/// Modal prompt state for resizing the active image.
+#[derive(Debug, Clone)]
+pub struct ResizeModalState {
+    pub orig_w: u32,
+    pub orig_h: u32,
+    pub width: u32,
+    pub height: u32,
+    pub percent_w: f32,
+    pub percent_h: f32,
+    pub use_percent: bool,
+    pub lock_aspect: bool,
+    pub filter: ResizeFilter,
+    pub request_focus: bool,
+}
+
+impl ResizeModalState {
+    /// Creates a new Resize dialog prefilled with the current `(width, height)`.
+    pub fn new(width: u32, height: u32) -> Self {
+        Self {
+            orig_w: width.max(1),
+            orig_h: height.max(1),
+            width: width.max(1),
+            height: height.max(1),
+            percent_w: 100.0,
+            percent_h: 100.0,
+            use_percent: false,
+            lock_aspect: true,
+            filter: ResizeFilter::Lanczos3,
+            request_focus: true,
+        }
+    }
+}
+
+/// Modal prompt state guarding navigation or close when unsaved edits exist.
+#[derive(Debug, Clone)]
+pub struct UnsavedModalState {
+    pub display_name: String,
+    pub can_save_in_place: bool,
+    pub action_description: String,
+}
+
+/// Pre-flattened tree node used by the virtualized `Files` inspector drawer.
+#[derive(Debug, Clone)]
+pub enum FileTreeNode {
+    Folder {
+        path: String,
+        name: String,
+        depth: usize,
+        image_count: usize,
+        parent: Option<usize>,
+    },
+    File {
+        entry_index: usize,
+        name: String,
+        depth: usize,
+        parent: Option<usize>,
+    },
+}
+
+/// UI-facing view state rendered by the non-occluding chrome.
+pub struct UiState {
+    pub active_path: Option<PathBuf>,
+    pub source_label: Option<String>,
+    pub active_full_label: Option<String>,
+    pub display_name: Option<String>,
+    pub source_kind: &'static str,
+    pub archive_format: Option<&'static str>,
+    pub entries: Vec<EntrySummary>,
+    pub entry_search_paths: Vec<String>,
+    pub file_tree: Vec<FileTreeNode>,
+    pub file_tree_dirty: bool,
+    pub visible_rows: Vec<usize>,
+    pub visible_rows_dirty: bool,
+    pub cached_filter: String,
+    pub expanded_folders: HashSet<String>,
+    pub file_filter: String,
+    pub entry_index: usize,
+    pub entry_count: usize,
+    pub image_dimensions: Option<(u32, u32)>,
+    pub file_size: Option<u64>,
+    pub format_name: Option<&'static str>,
+    pub fullscreen: bool,
+    pub files_sidebar_open: bool,
+    pub files_sidebar_width: f32,
+    pub info_panel_open: bool,
+    pub info_panel_width: f32,
+    pub zoom_mode: ZoomMode,
+    pub zoom_percent: f32,
+    pub smooth_scaling: bool,
+    pub monochrome: bool,
+    pub viewport_surface_size: [u32; 2],
+    pub viewport_pan_offset: [f32; 2],
+    pub edit_dirty: bool,
+    pub can_edit_undo: bool,
+    pub can_edit_redo: bool,
+    pub can_save_in_place: bool,
+    pub crop: Option<CropUiState>,
+    pub censor: Option<CensorUiState>,
+    pub opening_label: Option<String>,
+    pub loading: bool,
+    pub error_title: Option<String>,
+    pub error_message: Option<String>,
+    pub anim_frame_index: usize,
+    pub anim_frame_count: usize,
+    pub anim_playing: bool,
+    pub anim_is_multi_page: bool,
+    pub anim_seeking: bool,
+    pub anim_seek_progress: Option<f32>,
+    pub image_metadata: ImageMetadata,
+    pub fs_metadata: Option<FileSystemMeta>,
+    pub expanded_metadata_keys: HashSet<String>,
+    pub can_delete_entry: bool,
+    pub can_rename_entry: bool,
+    pub can_resort: bool,
+    pub sort_order: FolderSortOrder,
+    pub match_explorer_sort: bool,
+    pub sort_matched_explorer: bool,
+    pub undo_delete_name: Option<String>,
+    pub file_op_label: Option<&'static str>,
+    pub toast: Option<Toast>,
+    pub context_menu_pos: Option<Pos2>,
+    pub password_prompt: Option<PasswordPromptState>,
+    pub delete_confirm: Option<DeleteConfirmState>,
+    pub rename_prompt: Option<RenameState>,
+    pub resize_modal: Option<ResizeModalState>,
+    pub unsaved_modal: Option<UnsavedModalState>,
+    pub windows_integration: Option<WindowsIntegrationState>,
+}
+
+impl Default for UiState {
+    fn default() -> Self {
+        Self {
+            active_path: None,
+            source_label: None,
+            active_full_label: None,
+            display_name: None,
+            source_kind: "Folder",
+            archive_format: None,
+            entries: Vec::new(),
+            entry_search_paths: Vec::new(),
+            file_tree: Vec::new(),
+            file_tree_dirty: false,
+            visible_rows: Vec::new(),
+            visible_rows_dirty: false,
+            cached_filter: String::new(),
+            expanded_folders: HashSet::new(),
+            file_filter: String::new(),
+            entry_index: 0,
+            entry_count: 0,
+            image_dimensions: None,
+            file_size: None,
+            format_name: None,
+            fullscreen: false,
+            files_sidebar_open: false,
+            files_sidebar_width: FILES_SIDEBAR_DEFAULT_WIDTH,
+            info_panel_open: false,
+            info_panel_width: INFO_PANEL_DEFAULT_WIDTH,
+            zoom_mode: ZoomMode::ShrinkToFit,
+            zoom_percent: 100.0,
+            smooth_scaling: true,
+            monochrome: false,
+            viewport_surface_size: [0, 0],
+            viewport_pan_offset: [0.0, 0.0],
+            edit_dirty: false,
+            can_edit_undo: false,
+            can_edit_redo: false,
+            can_save_in_place: false,
+            crop: None,
+            censor: None,
+            opening_label: None,
+            loading: false,
+            error_title: None,
+            error_message: None,
+            anim_frame_index: 0,
+            anim_frame_count: 0,
+            anim_playing: false,
+            anim_is_multi_page: false,
+            anim_seeking: false,
+            anim_seek_progress: None,
+            image_metadata: ImageMetadata::default(),
+            fs_metadata: None,
+            expanded_metadata_keys: HashSet::new(),
+            can_delete_entry: false,
+            can_rename_entry: false,
+            can_resort: false,
+            sort_order: FolderSortOrder::default(),
+            match_explorer_sort: true,
+            sort_matched_explorer: false,
+            undo_delete_name: None,
+            file_op_label: None,
+            toast: None,
+            context_menu_pos: None,
+            password_prompt: None,
+            delete_confirm: None,
+            rename_prompt: None,
+            resize_modal: None,
+            unsaved_modal: None,
+            windows_integration: None,
+        }
+    }
+}
+
+impl UiState {
+    /// Returns true when a modal overlay is currently open.
+    pub fn has_modal(&self) -> bool {
+        self.password_prompt.is_some()
+            || self.delete_confirm.is_some()
+            || self.rename_prompt.is_some()
+            || self.resize_modal.is_some()
+            || self.unsaved_modal.is_some()
+            || self.windows_integration.is_some()
+    }
+
+    /// Replaces the entry list and invalidates the lazy `Files` drawer tree cache.
+    pub fn set_entries(&mut self, entries: Vec<EntrySummary>) {
+        self.entry_search_paths = entries
+            .iter()
+            .map(|e| e.display_path.to_ascii_lowercase())
+            .collect();
+        self.entries = entries;
+        self.file_tree.clear();
+        self.file_tree_dirty = true;
+        self.visible_rows.clear();
+        self.visible_rows_dirty = true;
+        self.file_filter.clear();
+        self.cached_filter.clear();
+        self.expanded_folders.clear();
+    }
+
+    /// Updates entries in-place while keeping the user's active filter and expanded folders.
+    pub fn update_entries_preserving_filter(&mut self, entries: Vec<EntrySummary>) {
+        self.entry_search_paths = entries
+            .iter()
+            .map(|e| e.display_path.to_ascii_lowercase())
+            .collect();
+        self.entries = entries;
+        self.file_tree.clear();
+        self.file_tree_dirty = true;
+        self.visible_rows.clear();
+        self.visible_rows_dirty = true;
+    }
+
+    pub(super) fn ensure_file_tree_ready(&mut self) {
+        if !self.file_tree_dirty {
+            return;
+        }
+        self.file_tree = super::files_sidebar::build_file_tree(&self.entries);
+        self.file_tree_dirty = false;
+        self.visible_rows_dirty = true;
+
+        let mut folder_paths = self.file_tree.iter().filter_map(|node| match node {
+            FileTreeNode::Folder { path, .. } => Some(path.as_str()),
+            FileTreeNode::File { .. } => None,
+        });
+        if let Some(first_folder) = folder_paths.next()
+            && folder_paths.next().is_none()
+        {
+            self.expanded_folders.insert(first_folder.to_owned());
+        }
+    }
+
+    pub(super) fn ensure_visible_rows(&mut self) {
+        self.ensure_file_tree_ready();
+        if self.file_filter != self.cached_filter {
+            self.cached_filter = self.file_filter.clone();
+            self.visible_rows_dirty = true;
+        }
+        if self.visible_rows_dirty {
+            let needle = self.cached_filter.trim().to_ascii_lowercase();
+            self.visible_rows = super::files_sidebar::compute_visible_tree_rows(
+                &self.file_tree,
+                &self.entry_search_paths,
+                &self.expanded_folders,
+                &needle,
+            );
+            self.visible_rows_dirty = false;
+        }
+    }
+
+    /// Clears all source entries and the precomputed `Files` tree.
+    pub fn clear_entries(&mut self) {
+        self.entries.clear();
+        self.entry_search_paths.clear();
+        self.file_tree.clear();
+        self.file_tree_dirty = false;
+        self.visible_rows.clear();
+        self.visible_rows_dirty = false;
+        self.expanded_folders.clear();
+        self.file_filter.clear();
+        self.cached_filter.clear();
+    }
+
+    /// Expands all parent folder nodes leading to `entry_index` so it stays visible in the tree.
+    pub fn expand_ancestors_of(&mut self, entry_index: usize) {
+        let Some(entry) = self.entries.get(entry_index) else {
+            return;
+        };
+        let mut prefix = String::new();
+        let parts: Vec<&str> = entry
+            .display_path
+            .split('/')
+            .filter(|s| !s.is_empty())
+            .collect();
+        if parts.len() <= 1 {
+            return;
+        }
+        for folder in &parts[..parts.len() - 1] {
+            if !prefix.is_empty() {
+                prefix.push('/');
+            }
+            prefix.push_str(folder);
+            if self.expanded_folders.insert(prefix.clone()) {
+                self.visible_rows_dirty = true;
+            }
+        }
+    }
+
+    /// Displays a transient toast notification for `duration`.
+    pub fn show_toast(&mut self, message: impl Into<String>, duration: Duration) {
+        self.toast = Some(Toast {
+            message: message.into(),
+            expires_at: Instant::now() + duration,
+            show_undo: false,
+        });
+    }
+
+    /// Displays a transient toast notification with an inline clickable Undo button.
+    pub fn show_undo_toast(&mut self, message: impl Into<String>, duration: Duration) {
+        self.toast = Some(Toast {
+            message: message.into(),
+            expires_at: Instant::now() + duration,
+            show_undo: true,
+        });
+    }
+
+    /// Clears an expired toast and returns the remaining lifetime if one is active.
+    pub fn prune_toast(&mut self, now: Instant) -> Option<Duration> {
+        if let Some(toast) = &self.toast {
+            if now >= toast.expires_at {
+                self.toast = None;
+                None
+            } else {
+                Some(toast.expires_at.saturating_duration_since(now))
+            }
+        } else {
+            None
+        }
+    }
+
+    pub(super) fn active_file_name(&self) -> Option<&str> {
+        self.display_name.as_deref().or_else(|| {
+            self.active_path
+                .as_deref()
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str())
+        })
+    }
+
+    pub(super) fn copyable_location(&self) -> Option<String> {
+        if self.archive_format.is_some() {
+            self.active_full_label
+                .clone()
+                .or_else(|| self.source_label.clone())
+        } else {
+            self.active_path
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .or_else(|| self.active_full_label.clone())
+                .or_else(|| self.source_label.clone())
+        }
+    }
+}
+
+/// Output collected from a single UI layout pass.
+pub struct UiFrameOutput {
+    /// Unobstructed logical-point rectangle reserved for the custom `wgpu` viewport.
+    pub central_rect: egui::Rect,
+    /// Actions triggered by toolbar, drawer, or canvas interactions.
+    pub actions: Vec<UiAction>,
+    /// True when the user double-clicked directly on the image viewport.
+    pub canvas_double_clicked: bool,
+    /// Logical drag delta while dragging the primary button inside the image viewport.
+    pub canvas_drag_delta: Vec2,
+}

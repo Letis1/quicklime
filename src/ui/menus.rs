@@ -1,0 +1,858 @@
+use std::time::Duration;
+
+use egui::{
+    Color32, CornerRadius, FontFamily, FontId, Frame, Margin, Pos2, Rect, Sense, Stroke, Vec2,
+};
+
+use super::bottom_bar::build_zoom_mode_segmented;
+use super::files_sidebar::middle_truncate_to_width;
+use super::icons::{Icon, draw_icon, icon_button};
+use super::state::{UiAction, UiState};
+use super::theme::{
+    ACCENT, ACTIVE_PILL_BG, BORDER_STRONG, BORDER_SUBTLE, ELEVATED_BG, ELEVATED_HOVER_BG,
+    MENU_WIDTH, POPUP_BG, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, WELL_BG,
+};
+use crate::platform::WallpaperStyle;
+use crate::source::{SortDirection, SortKey};
+
+fn build_edit_menu_section(
+    ui: &mut egui::Ui,
+    state: &UiState,
+    actions: &mut Vec<UiAction>,
+    close_flag: &mut bool,
+) {
+    let has_image = state.image_dimensions.is_some();
+
+    if menu_action_row(
+        ui,
+        MENU_WIDTH,
+        if state.crop.is_some() {
+            "Exit Crop Mode"
+        } else {
+            "Crop..."
+        },
+        "X",
+        has_image,
+        state.crop.is_some(),
+    )
+    .clicked()
+    {
+        actions.push(UiAction::ToggleCropMode);
+        *close_flag = true;
+    }
+    if menu_action_row(
+        ui,
+        MENU_WIDTH,
+        if state.censor.is_some() {
+            "Exit Censor Mode"
+        } else {
+            "Censor (Blur / Pixelate)..."
+        },
+        "C",
+        has_image,
+        state.censor.is_some(),
+    )
+    .clicked()
+    {
+        actions.push(UiAction::ToggleCensorMode);
+        *close_flag = true;
+    }
+
+    ui.add_space(2.0);
+    ui.horizontal(|ui| {
+        ui.add_space(22.0);
+        ui.spacing_mut().item_spacing.x = 4.0;
+        let btn = Vec2::splat(26.0);
+        if icon_button(
+            ui,
+            Icon::RotateLeft,
+            btn,
+            false,
+            has_image,
+            "Rotate 90° Left (L)",
+        )
+        .clicked()
+        {
+            actions.push(UiAction::RotateCcw);
+            *close_flag = true;
+        }
+        if icon_button(
+            ui,
+            Icon::RotateRight,
+            btn,
+            false,
+            has_image,
+            "Rotate 90° Right (R)",
+        )
+        .clicked()
+        {
+            actions.push(UiAction::RotateCw);
+            *close_flag = true;
+        }
+        if icon_button(
+            ui,
+            Icon::FlipHorizontal,
+            btn,
+            false,
+            has_image,
+            "Flip Horizontal (H)",
+        )
+        .clicked()
+        {
+            actions.push(UiAction::FlipHorizontal);
+            *close_flag = true;
+        }
+        if icon_button(
+            ui,
+            Icon::FlipVertical,
+            btn,
+            false,
+            has_image,
+            "Flip Vertical (V)",
+        )
+        .clicked()
+        {
+            actions.push(UiAction::FlipVertical);
+            *close_flag = true;
+        }
+        if icon_button(
+            ui,
+            Icon::Resize,
+            btn,
+            false,
+            has_image,
+            "Resize Image... (Ctrl+R)",
+        )
+        .clicked()
+        {
+            actions.push(UiAction::OpenResizeDialog);
+            *close_flag = true;
+        }
+    });
+    ui.add_space(2.0);
+
+    if menu_action_row(ui, MENU_WIDTH, "Rotate 180°", "", has_image, false).clicked() {
+        actions.push(UiAction::Rotate180);
+        *close_flag = true;
+    }
+    if menu_action_row(ui, MENU_WIDTH, "Resize...", "Ctrl+R", has_image, false).clicked() {
+        actions.push(UiAction::OpenResizeDialog);
+        *close_flag = true;
+    }
+    if menu_action_row(
+        ui,
+        MENU_WIDTH,
+        "Monochrome",
+        "G",
+        has_image,
+        state.monochrome,
+    )
+    .clicked()
+    {
+        actions.push(UiAction::ToggleMonochrome);
+    }
+
+    if state.can_edit_undo
+        && menu_action_row(ui, MENU_WIDTH, "Undo Edit", "Ctrl+Z", true, false).clicked()
+    {
+        actions.push(UiAction::EditUndo);
+        *close_flag = true;
+    }
+    if state.can_edit_redo
+        && menu_action_row(ui, MENU_WIDTH, "Redo Edit", "Ctrl+Y", true, false).clicked()
+    {
+        actions.push(UiAction::EditRedo);
+        *close_flag = true;
+    }
+
+    let can_save = has_image && state.can_save_in_place;
+    if menu_action_row(ui, MENU_WIDTH, "Save", "Ctrl+S", can_save, false).clicked() {
+        actions.push(UiAction::SaveImage);
+        *close_flag = true;
+    }
+    if menu_action_row(
+        ui,
+        MENU_WIDTH,
+        "Save As...",
+        "Ctrl+Shift+S",
+        has_image,
+        false,
+    )
+    .clicked()
+    {
+        actions.push(UiAction::SaveImageAs);
+        *close_flag = true;
+    }
+}
+
+pub(super) fn build_more_popover(ui: &mut egui::Ui, state: &UiState, actions: &mut Vec<UiAction>) {
+    let has_image = state.image_dimensions.is_some();
+    let can_delete_now =
+        state.can_delete_entry && state.entry_count > 0 && state.file_op_label.is_none();
+    let can_rename_now =
+        state.can_rename_entry && state.entry_count > 0 && state.file_op_label.is_none();
+    let can_reveal = state.active_path.is_some()
+        || (state.archive_format.is_some() && state.source_label.is_some());
+    let mut close_now = false;
+
+    if menu_action_row(ui, MENU_WIDTH, "Open File...", "Ctrl+O", true, false).clicked() {
+        actions.push(UiAction::OpenFileDialog);
+        close_now = true;
+    }
+    if menu_action_row(
+        ui,
+        MENU_WIDTH,
+        "Paste from Clipboard",
+        "Ctrl+V",
+        true,
+        false,
+    )
+    .clicked()
+    {
+        actions.push(UiAction::PasteImage);
+        close_now = true;
+    }
+
+    ui.separator();
+
+    build_edit_menu_section(ui, state, actions, &mut close_now);
+
+    ui.separator();
+
+    if menu_action_row(ui, MENU_WIDTH, "Copy Image", "Ctrl+C", has_image, false).clicked() {
+        actions.push(UiAction::CopyImage);
+        close_now = true;
+    }
+    if menu_action_row(
+        ui,
+        MENU_WIDTH,
+        "Reveal in Explorer",
+        "Ctrl+Shift+E",
+        can_reveal,
+        false,
+    )
+    .clicked()
+    {
+        actions.push(UiAction::RevealInExplorer);
+        close_now = true;
+    }
+    if has_image {
+        ui.separator();
+        ui.add_space(2.0);
+        ui.horizontal(|ui| {
+            ui.add_space(8.0);
+            ui.label(
+                egui::RichText::new("Set as Wallpaper")
+                    .small()
+                    .color(TEXT_MUTED),
+            );
+        });
+        ui.add_space(2.0);
+        build_wallpaper_strip(ui, MENU_WIDTH, actions, &mut close_now);
+    }
+    if menu_action_row(ui, MENU_WIDTH, "Rename...", "F2", can_rename_now, false).clicked() {
+        actions.push(UiAction::OpenRenameDialog);
+        close_now = true;
+    }
+    if menu_action_row(
+        ui,
+        MENU_WIDTH,
+        "Delete to Recycle Bin",
+        "Del",
+        can_delete_now,
+        false,
+    )
+    .clicked()
+    {
+        actions.push(UiAction::DeleteImage);
+        close_now = true;
+    }
+    if let Some(undo_name) = &state.undo_delete_name {
+        let can_undo = state.file_op_label.is_none();
+        let label = format!("Restore {undo_name}");
+        if menu_action_row(
+            ui,
+            MENU_WIDTH,
+            &label,
+            if state.can_edit_undo { "" } else { "Ctrl+Z" },
+            can_undo,
+            false,
+        )
+        .clicked()
+        {
+            actions.push(UiAction::RestoreLastDeleted);
+            close_now = true;
+        }
+    }
+
+    ui.separator();
+
+    if menu_action_row(
+        ui,
+        MENU_WIDTH,
+        "Smooth scaling",
+        "S",
+        true,
+        state.smooth_scaling,
+    )
+    .clicked()
+    {
+        actions.push(UiAction::ToggleSmooth);
+    }
+    if menu_action_row(
+        ui,
+        MENU_WIDTH,
+        "Match Explorer sort on open",
+        "",
+        true,
+        state.match_explorer_sort,
+    )
+    .clicked()
+    {
+        actions.push(UiAction::ToggleMatchExplorerSort);
+    }
+
+    if state.can_resort {
+        ui.separator();
+        ui.add_space(2.0);
+        ui.horizontal(|ui| {
+            ui.add_space(8.0);
+            ui.label(egui::RichText::new("Folder Sort").small().color(TEXT_MUTED));
+        });
+        ui.add_space(2.0);
+        build_sort_strip(ui, MENU_WIDTH, state, actions);
+    }
+
+    ui.separator();
+
+    if menu_action_row(ui, MENU_WIDTH, "Windows Integration...", "", true, false).clicked() {
+        actions.push(UiAction::OpenWindowsIntegration);
+        close_now = true;
+    }
+    ui.add_space(2.0);
+    ui.horizontal(|ui| {
+        ui.add_space(8.0);
+        ui.label(
+            egui::RichText::new(concat!("Quicklime ", env!("QUICKLIME_VERSION")))
+                .small()
+                .color(TEXT_MUTED),
+        );
+    });
+
+    if close_now {
+        ui.close();
+    }
+}
+
+pub(super) fn build_context_menu_overlay(
+    ui: &egui::Ui,
+    state: &mut UiState,
+    actions: &mut Vec<UiAction>,
+) {
+    if state.has_modal() {
+        state.context_menu_pos = None;
+        return;
+    }
+    let Some(pos) = state.context_menu_pos else {
+        return;
+    };
+
+    let mut close_menu = false;
+    if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+        close_menu = true;
+    }
+
+    let has_image = state.image_dimensions.is_some();
+    let can_delete_now =
+        state.can_delete_entry && state.entry_count > 0 && state.file_op_label.is_none();
+    let can_rename_now =
+        state.can_rename_entry && state.entry_count > 0 && state.file_op_label.is_none();
+    let can_reveal = state.active_path.is_some()
+        || (state.archive_format.is_some() && state.source_label.is_some());
+    let copy_loc = state.copyable_location();
+    let undo_name = state.undo_delete_name.clone();
+    let mut copied_path_toast = false;
+
+    let area_resp = egui::Area::new(ui.scope_id().with("viewport_context_menu"))
+        .order(egui::Order::Foreground)
+        .fade_in(false)
+        .fixed_pos(pos)
+        .constrain(true)
+        .show(ui.ctx(), |ui| {
+            Frame::NONE
+                .fill(POPUP_BG)
+                .stroke(Stroke::new(1.0, BORDER_STRONG))
+                .corner_radius(CornerRadius::same(8))
+                .shadow(ui.style().visuals.popup_shadow)
+                .inner_margin(Margin::same(6))
+                .show(ui, |ui| {
+                    ui.set_width(MENU_WIDTH);
+                    ui.set_max_width(MENU_WIDTH);
+
+                    if menu_action_row(ui, MENU_WIDTH, "Open File...", "Ctrl+O", true, false)
+                        .clicked()
+                    {
+                        actions.push(UiAction::OpenFileDialog);
+                        close_menu = true;
+                    }
+                    if menu_action_row(
+                        ui,
+                        MENU_WIDTH,
+                        "Paste from Clipboard",
+                        "Ctrl+V",
+                        true,
+                        false,
+                    )
+                    .clicked()
+                    {
+                        actions.push(UiAction::PasteImage);
+                        close_menu = true;
+                    }
+
+                    ui.separator();
+
+                    build_edit_menu_section(ui, state, actions, &mut close_menu);
+
+                    ui.separator();
+
+                    if menu_action_row(ui, MENU_WIDTH, "Copy Image", "Ctrl+C", has_image, false)
+                        .clicked()
+                    {
+                        actions.push(UiAction::CopyImage);
+                        close_menu = true;
+                    }
+                    if menu_action_row(ui, MENU_WIDTH, "Copy Path", "", copy_loc.is_some(), false)
+                        .clicked()
+                        && let Some(path) = copy_loc.clone()
+                    {
+                        ui.ctx().copy_text(path);
+                        copied_path_toast = true;
+                        close_menu = true;
+                    }
+                    if menu_action_row(
+                        ui,
+                        MENU_WIDTH,
+                        "Reveal in Explorer",
+                        "Ctrl+Shift+E",
+                        can_reveal,
+                        false,
+                    )
+                    .clicked()
+                    {
+                        actions.push(UiAction::RevealInExplorer);
+                        close_menu = true;
+                    }
+                    if has_image {
+                        ui.add_space(2.0);
+                        ui.horizontal(|ui| {
+                            ui.add_space(8.0);
+                            ui.label(
+                                egui::RichText::new("Set as Wallpaper")
+                                    .small()
+                                    .color(TEXT_MUTED),
+                            );
+                        });
+                        ui.add_space(2.0);
+                        build_wallpaper_strip(ui, MENU_WIDTH, actions, &mut close_menu);
+                    }
+
+                    ui.separator();
+
+                    if menu_action_row(ui, MENU_WIDTH, "Rename...", "F2", can_rename_now, false)
+                        .clicked()
+                    {
+                        actions.push(UiAction::OpenRenameDialog);
+                        close_menu = true;
+                    }
+                    if menu_action_row(
+                        ui,
+                        MENU_WIDTH,
+                        "Delete to Recycle Bin",
+                        "Del",
+                        can_delete_now,
+                        false,
+                    )
+                    .clicked()
+                    {
+                        actions.push(UiAction::DeleteImage);
+                        close_menu = true;
+                    }
+                    if let Some(name) = &undo_name {
+                        let can_undo = state.file_op_label.is_none();
+                        let label = format!("Restore {name}");
+                        if menu_action_row(
+                            ui,
+                            MENU_WIDTH,
+                            &label,
+                            if state.can_edit_undo { "" } else { "Ctrl+Z" },
+                            can_undo,
+                            false,
+                        )
+                        .clicked()
+                        {
+                            actions.push(UiAction::RestoreLastDeleted);
+                            close_menu = true;
+                        }
+                    }
+
+                    if has_image {
+                        ui.separator();
+                        ui.add_space(2.0);
+                        ui.horizontal(|ui| {
+                            ui.add_space(8.0);
+                            ui.label(egui::RichText::new("Zoom").small().color(TEXT_MUTED));
+                            ui.with_layout(
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    build_zoom_mode_segmented(ui, state, actions);
+                                },
+                            );
+                        });
+                        ui.add_space(2.0);
+                        if menu_action_row(
+                            ui,
+                            MENU_WIDTH,
+                            "Smooth scaling",
+                            "S",
+                            true,
+                            state.smooth_scaling,
+                        )
+                        .clicked()
+                        {
+                            actions.push(UiAction::ToggleSmooth);
+                        }
+                    }
+
+                    if state.can_resort {
+                        ui.separator();
+                        ui.add_space(2.0);
+                        ui.horizontal(|ui| {
+                            ui.add_space(8.0);
+                            ui.label(egui::RichText::new("Sort Folder").small().color(TEXT_MUTED));
+                        });
+                        ui.add_space(2.0);
+                        build_sort_strip(ui, MENU_WIDTH, state, actions);
+                        ui.add_space(2.0);
+                        if menu_action_row(
+                            ui,
+                            MENU_WIDTH,
+                            "Match Explorer sort on open",
+                            "",
+                            true,
+                            state.match_explorer_sort,
+                        )
+                        .clicked()
+                        {
+                            actions.push(UiAction::ToggleMatchExplorerSort);
+                        }
+                    }
+
+                    ui.separator();
+
+                    if menu_action_row(
+                        ui,
+                        MENU_WIDTH,
+                        "Files Sidebar",
+                        "B",
+                        true,
+                        state.files_sidebar_open,
+                    )
+                    .clicked()
+                    {
+                        actions.push(UiAction::ToggleFilesSidebar);
+                        close_menu = true;
+                    }
+                    if menu_action_row(
+                        ui,
+                        MENU_WIDTH,
+                        "Info Panel",
+                        "I",
+                        true,
+                        state.info_panel_open,
+                    )
+                    .clicked()
+                    {
+                        actions.push(UiAction::ToggleInfoPanel);
+                        close_menu = true;
+                    }
+                    if menu_action_row(ui, MENU_WIDTH, "Fullscreen", "F", true, state.fullscreen)
+                        .clicked()
+                    {
+                        actions.push(UiAction::ToggleFullscreen);
+                        close_menu = true;
+                    }
+                });
+        });
+
+    if copied_path_toast {
+        state.show_toast("Copied path to clipboard", Duration::from_secs(2));
+    }
+
+    let menu_rect = area_resp.response.rect;
+    let clicked_outside = ui.input(|i| {
+        let primary_or_middle = i.pointer.button_pressed(egui::PointerButton::Primary)
+            || i.pointer.button_pressed(egui::PointerButton::Middle);
+        if !primary_or_middle {
+            return false;
+        }
+        i.pointer
+            .interact_pos()
+            .is_none_or(|p| !menu_rect.contains(p))
+    });
+    if close_menu || clicked_outside {
+        state.context_menu_pos = None;
+    }
+}
+
+fn menu_action_row(
+    ui: &mut egui::Ui,
+    width: f32,
+    label: &str,
+    shortcut: &str,
+    enabled: bool,
+    checked: bool,
+) -> egui::Response {
+    let w = width.max(180.0);
+    let h = 26.0;
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, h), sense);
+
+    if ui.is_rect_visible(rect) {
+        if enabled && resp.hovered() {
+            ui.painter()
+                .rect_filled(rect, CornerRadius::same(5), ELEVATED_HOVER_BG);
+        }
+
+        let fg = if !enabled {
+            TEXT_MUTED.gamma_multiply(0.55)
+        } else if resp.hovered() {
+            Color32::WHITE
+        } else {
+            TEXT_PRIMARY
+        };
+        let hint_fg = if !enabled {
+            TEXT_MUTED.gamma_multiply(0.45)
+        } else {
+            TEXT_MUTED
+        };
+
+        if checked {
+            let check_rect = Rect::from_center_size(
+                Pos2::new(rect.min.x + 13.0, rect.center().y),
+                Vec2::splat(13.0),
+            );
+            draw_icon(ui, check_rect, Icon::Check, ACCENT);
+        }
+
+        let body_font = FontId::new(12.5, FontFamily::Proportional);
+        let small_font = FontId::new(11.5, FontFamily::Proportional);
+
+        let mut max_label_right = rect.max.x - 8.0;
+        if !shortcut.is_empty() {
+            let sc_galley = ui
+                .painter()
+                .layout_no_wrap(shortcut.to_owned(), small_font, hint_fg);
+            let sc_w = sc_galley.size().x;
+            ui.painter().galley(
+                Pos2::new(
+                    rect.max.x - 8.0 - sc_w,
+                    rect.center().y - sc_galley.size().y * 0.5,
+                ),
+                sc_galley,
+                hint_fg,
+            );
+            max_label_right -= sc_w + 14.0;
+        }
+
+        let label_left = rect.min.x + 26.0;
+        let label_avail = (max_label_right - label_left).max(0.0);
+        let shown = middle_truncate_to_width(ui.painter(), label, &body_font, label_avail);
+        let label_galley = ui.painter().layout_no_wrap(shown, body_font, fg);
+        ui.painter().galley(
+            Pos2::new(label_left, rect.center().y - label_galley.size().y * 0.5),
+            label_galley,
+            fg,
+        );
+    }
+
+    resp
+}
+
+pub(super) fn build_sort_strip(
+    ui: &mut egui::Ui,
+    width: f32,
+    state: &UiState,
+    actions: &mut Vec<UiAction>,
+) {
+    let keys = [
+        (SortKey::Name, "Name"),
+        (SortKey::DateModified, "Date"),
+        (SortKey::Size, "Size"),
+        (SortKey::Type, "Type"),
+    ];
+    let dir_btn_w = 24.0;
+    let gap = 4.0;
+    let total_w = width.max(160.0);
+    let track_w = (total_w - dir_btn_w - gap).max(120.0);
+    let seg_w = ((track_w - 4.0) / keys.len() as f32).max(24.0);
+    let font = FontId::new(11.5, FontFamily::Proportional);
+
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = gap;
+
+        let (track_rect, _) = ui.allocate_exact_size(Vec2::new(track_w, 24.0), Sense::hover());
+        if ui.is_rect_visible(track_rect) {
+            ui.painter().rect(
+                track_rect,
+                CornerRadius::same(6),
+                WELL_BG,
+                Stroke::new(1.0, BORDER_SUBTLE),
+                egui::StrokeKind::Inside,
+            );
+        }
+
+        let mut cur_x = track_rect.min.x + 2.0;
+        for (i, (key, label)) in keys.iter().enumerate() {
+            let seg_rect = Rect::from_min_size(
+                Pos2::new(cur_x, track_rect.min.y + 2.0),
+                Vec2::new(seg_w, 20.0),
+            );
+            cur_x += seg_w;
+
+            let selected = state.sort_order.key == *key;
+            let resp = ui.interact(
+                seg_rect,
+                ui.scope_id().with(("sort_seg", i)),
+                Sense::click(),
+            );
+            if ui.is_rect_visible(seg_rect) {
+                if selected {
+                    ui.painter()
+                        .rect_filled(seg_rect, CornerRadius::same(4), ACTIVE_PILL_BG);
+                } else if resp.hovered() {
+                    ui.painter()
+                        .rect_filled(seg_rect, CornerRadius::same(4), ELEVATED_BG);
+                }
+                let text_color = if selected {
+                    Color32::WHITE
+                } else if resp.hovered() {
+                    TEXT_PRIMARY
+                } else {
+                    TEXT_SECONDARY
+                };
+                let galley =
+                    ui.painter()
+                        .layout_no_wrap((*label).to_owned(), font.clone(), text_color);
+                ui.painter().galley(
+                    Pos2::new(
+                        seg_rect.center().x - galley.size().x * 0.5,
+                        seg_rect.center().y - galley.size().y * 0.5,
+                    ),
+                    galley,
+                    text_color,
+                );
+            }
+
+            let tip = format!("Sort by {} (click again to flip order)", key.label());
+            if resp.on_hover_text(tip).clicked() {
+                if selected {
+                    let flipped = match state.sort_order.direction {
+                        SortDirection::Ascending => SortDirection::Descending,
+                        SortDirection::Descending => SortDirection::Ascending,
+                    };
+                    actions.push(UiAction::SetSortDirection(flipped));
+                } else {
+                    actions.push(UiAction::SetSortKey(*key));
+                }
+            }
+        }
+
+        let (dir_icon, flipped_dir) = match state.sort_order.direction {
+            SortDirection::Ascending => (Icon::ArrowUp, SortDirection::Descending),
+            SortDirection::Descending => (Icon::ArrowDown, SortDirection::Ascending),
+        };
+        let mut dir_tip = format!(
+            "{} — click for {}",
+            state.sort_order.direction.label(),
+            flipped_dir.label()
+        );
+        if state.sort_matched_explorer {
+            dir_tip.push_str(" (matched Explorer)");
+        }
+        if icon_button(ui, dir_icon, Vec2::splat(dir_btn_w), false, true, &dir_tip).clicked() {
+            actions.push(UiAction::SetSortDirection(flipped_dir));
+        }
+    });
+}
+
+fn build_wallpaper_strip(
+    ui: &mut egui::Ui,
+    width: f32,
+    actions: &mut Vec<UiAction>,
+    close_flag: &mut bool,
+) {
+    let styles = WallpaperStyle::ALL;
+    let total_w = width.max(160.0);
+    let seg_w = ((total_w - 4.0) / styles.len() as f32).max(28.0);
+    let font = FontId::new(11.0, FontFamily::Proportional);
+
+    let (track_rect, _) = ui.allocate_exact_size(Vec2::new(total_w, 24.0), Sense::hover());
+    if ui.is_rect_visible(track_rect) {
+        ui.painter().rect(
+            track_rect,
+            CornerRadius::same(6),
+            WELL_BG,
+            Stroke::new(1.0, BORDER_SUBTLE),
+            egui::StrokeKind::Inside,
+        );
+    }
+
+    let mut cur_x = track_rect.min.x + 2.0;
+    for (i, style) in styles.iter().enumerate() {
+        let seg_rect = Rect::from_min_size(
+            Pos2::new(cur_x, track_rect.min.y + 2.0),
+            Vec2::new(seg_w, 20.0),
+        );
+        cur_x += seg_w;
+
+        let resp = ui.interact(
+            seg_rect,
+            ui.scope_id().with(("wallpaper_seg", i)),
+            Sense::click(),
+        );
+        if ui.is_rect_visible(seg_rect) {
+            if resp.hovered() {
+                ui.painter()
+                    .rect_filled(seg_rect, CornerRadius::same(4), ELEVATED_BG);
+            }
+            let text_color = if resp.hovered() {
+                Color32::WHITE
+            } else {
+                TEXT_SECONDARY
+            };
+            let galley =
+                ui.painter()
+                    .layout_no_wrap(style.label().to_owned(), font.clone(), text_color);
+            ui.painter().galley(
+                Pos2::new(
+                    seg_rect.center().x - galley.size().x * 0.5,
+                    seg_rect.center().y - galley.size().y * 0.5,
+                ),
+                galley,
+                text_color,
+            );
+        }
+
+        if resp
+            .on_hover_text(format!("Set desktop wallpaper ({})", style.label()))
+            .clicked()
+        {
+            actions.push(UiAction::SetWallpaper(*style));
+            *close_flag = true;
+        }
+    }
+}
