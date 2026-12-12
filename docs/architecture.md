@@ -39,11 +39,11 @@
 
 - **`source`**: Virtual `ImageSource` trait unifying `FolderSource`, `ZipSource`, `SevenZSource`, `RarSource`, and in-memory `MemorySource`, providing position-independent `EntryId`, content `EntryRevision`, `SourceCapabilities`, full-width-aware natural sorting, entry metadata, and session password handling.
 - **`codec`**:
-  - Static and animated decoding (GIF, APNG, animated WebP, JXL via `jxl-oxide`, pure-Rust AVIF via `zenavif`/`rav1d-safe`, multi-page TIFF, SVG via `resvg`, PCX, core raster formats via `image`, plus Windows WIC fallback for HEIC/RAW/legacy formats).
+  - Static and animated decoding (GIF, APNG, animated WebP, JXL via `jxl-oxide`, pure-Rust AVIF via `avif-parse`/`rav1d`/`yuv`, multi-page TIFF, SVG via `resvg`, PCX, core raster formats via `image`, plus Windows WIC fallback for HEIC/RAW/legacy formats).
   - Container metadata extraction (`kamadak-exif`, ICC v2/v4 profile descriptions, PNG/JPEG/GIF/WebP/JXL chunks).
-  - Static encoding (`encode.rs` for PNG, JPEG, lossless WebP, AVIF via `zenavif`, lossless JPEG XL via `jxl-encoder`, static GIF, TIFF, BMP, TGA, QOI) with atomic replacement (`MoveFileExW`).
+  - Static encoding (`encode.rs` for PNG, JPEG, lossless WebP, AVIF via `image`/`ravif`, lossless JPEG XL via `zune-jpegxl`, static GIF, TIFF, BMP, TGA, QOI) with atomic replacement (`MoveFileExW`).
   - Pure-Rust lossless JPEG DCT MCU engine (`jpeg_lossless.rs`) for sequential and progressive Huffman Rotate/Flip and MCU-aligned crop with EXIF Orientation normalization.
-  - Live animated Rotate/Flip and monochrome encoding (`anim_encode.rs`): lossless indexed-pixel/sub-rect transforms for GIF (`gif 0.14`), lossless RGBA8 APNG re-encoding (`png 0.18`), and lossless/lossy animated WebP re-encoding via pure-Rust `zenwebp 0.4`.
+  - Live animated Rotate/Flip and monochrome encoding (`anim_encode.rs`): lossless indexed-pixel/sub-rect transforms for GIF (`gif 0.14`), lossless RGBA8 APNG re-encoding (`png 0.18`), and lossless/lossy animated WebP re-encoding via `libwebp-sys2 0.2` (`libwebp`).
 - **`cache`**: Bounded-memory LRU cache keyed by `(SourceId, EntryId, EntryRevision)` plus a foreground-prioritized background prefetch pool with generation-token cancellation.
 - **`render`**: `wgpu` image viewport pipeline, resampling shaders, GPU monochrome preview pass for animations, apron-padded GPU texture tiling, camera/zoom/pan math (`ImageScreenMapping` for 1:1 box handle projection), and padded zoom/pan bounds during Crop/Censor Mode.
 - **`ops`**:
@@ -62,13 +62,13 @@ Built targeting `x86_64-pc-windows-msvc` with pure-Rust crates, self-contained `
 | Category | Formats | Backend |
 |---|---|---|
 | Core Raster & Animation | PNG, APNG, JPEG, GIF, BMP, TIFF (multi-page), ICO/CUR, TGA, PNM, QOI | `image 0.25`, `png 0.18`, `gif 0.14`, `tiff 0.11` |
-| JPEG XL | `.jxl` (static & animated decode, lossless encode) | `jxl-oxide 0.12`, `jxl-encoder 0.3` |
-| AVIF | `.avif`, `.avis` (pure-Rust decode & encode) | `zenavif 0.1` (`rav1d-safe`, `zenravif`) |
-| WebP | `.webp` (static & animated decode/encode) | `image` (decode), `zenwebp 0.4` (animated encode) |
-| Vector & Legacy | `.svg`, `.svgz`, `.pcx` | `resvg 0.50`, `pcx 0.2` |
+| JPEG XL | `.jxl` (static & animated decode, lossless encode) | `jxl-oxide 0.12`, `zune-jpegxl 0.5` |
+| AVIF | `.avif`, `.avis` (pure-Rust decode & encode) | `avif-parse 2.1` + `rav1d 1.1` + `yuv 0.8` (decode), `image 0.25` / `ravif` (encode) |
+| WebP | `.webp` (static & animated decode/encode) | `image` (decode & static encode), `libwebp-sys2 0.2` (animated encode) |
+| Vector & Legacy | `.svg`, `.svgz`, `.pcx` | `resvg 0.51`, `pcx 0.2` |
 | HEIC & Legacy Windows | `.heic`, `.heif`, `.wmf`, `.emf`, `.jp2`, RAW (plus AVIF fallback) | Windows WIC (`windows 0.62`) fallback |
 | Metadata | EXIF, ICC v2/v4, PNG/JPEG/GIF/WebP/JXL chunks | `kamadak-exif 0.6` + container parsers |
-| Archives & Comics | `.zip`/`.cbz`, `.7z`/`.cb7`, `.rar`/`.cbr` | `zip 9` (`aes-crypto`), `sevenz-rust2 0.26` (`aes256`), `unrar 0.5` |
+| Archives & Comics | `.zip`/`.cbz`, `.7z`/`.cb7`, `.rar`/`.cbr` | `zip 9` (`aes-crypto`), `sevenz-rust2 0.28` (`aes256`), `unrar 0.5` |
 
 - **Resource & Safety Guards:** Static images enforce a 2 GiB decoded-byte guard (including `f32` working buffers for JXL), and individual disk files / extracted archive entries allow up to 2 GiB. Animations exceeding 128 MiB of decoded RGBA frames stream from compressed memory via a bounded 128 MiB sliding RAM window without truncation, supporting instant local stepping and zero-disk background seek. Images exceeding the GPU's `max_texture_dimension_2d` (requested up to `16384`) upload an overview proxy plus apron-padded GPU texture tiles so zoomed-in viewing preserves full native pixel detail without seams, and solid-block archives spill overflowing entries from a 128 MiB RAM LRU into a bounded 2 GiB temporary disk cache cleaned up on close.
 

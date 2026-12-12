@@ -175,7 +175,8 @@ fn icon_svg(icon: Icon) -> &'static str {
 fn rasterize_icon(icon: Icon, px_size: u32) -> ColorImage {
     let svg = icon_svg(icon);
     let opt = resvg::usvg::Options::default();
-    if let Ok(tree) = resvg::usvg::Tree::from_str(svg, &opt)
+    let resolvers = resvg::usvg::Resolvers::default();
+    if let Ok(tree) = resvg::usvg::Tree::from_str(svg, &opt, &resolvers)
         && let Some(mut pixmap) = resvg::tiny_skia::Pixmap::new(px_size, px_size)
     {
         let svg_size = tree.size();

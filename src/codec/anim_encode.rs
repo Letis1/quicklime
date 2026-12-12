@@ -1,14 +1,14 @@
 use std::borrow::Cow;
+use std::ffi::{CStr, c_int};
 use std::io::Cursor;
+use std::mem::MaybeUninit;
 use std::path::Path;
+use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use image::AnimationDecoder;
 use image::metadata::LoopCount as ImageLoopCount;
-use zenwebp::decoder::LoopCount as WebpLoopCount;
-use zenwebp::mux::{AnimationConfig, AnimationEncoder};
-use zenwebp::{EncoderConfig, PixelLayout};
 
 use super::{DecodedFrame, DecodedImage};
 use crate::ops::{CropRect, Orientation, bake_monochrome_rgba, srgb_rgb_to_luma_u8};
@@ -406,6 +406,186 @@ fn detect_webp_animation_lossless(raw_bytes: &[u8]) -> bool {
     saw_vp8l
 }
 
+struct WebpPictureGuard(libwebp_sys::WebPPicture);
+
+impl WebpPictureGuard {
+    fn from_rgba(width: u32, height: u32, rgba: &[u8]) -> Result<Self, String> {
+        let w = c_int::try_from(width).map_err(|_| "WebP frame width overflow".to_owned())?;
+        let h = c_int::try_from(height).map_err(|_| "WebP frame height overflow".to_owned())?;
+        let stride = width
+            .checked_mul(4)
+            .and_then(|s| c_int::try_from(s).ok())
+            .ok_or_else(|| "WebP frame stride overflow".to_owned())?;
+        let expected_len = (width as usize)
+            .checked_mul(height as usize)
+            .and_then(|px| px.checked_mul(4))
+            .ok_or_else(|| "WebP frame buffer overflow".to_owned())?;
+        if rgba.len() < expected_len {
+            return Err("WebP frame RGBA buffer truncated".to_owned());
+        }
+
+        let mut pic = MaybeUninit::<libwebp_sys::WebPPicture>::uninit();
+        // SAFETY: `pic` is a valid uninitialized out-pointer for `WebPPictureInit`.
+        if unsafe { libwebp_sys::WebPPictureInit(pic.as_mut_ptr()) } == 0 {
+            return Err("WebPPictureInit failed (ABI version mismatch)".to_owned());
+        }
+        // SAFETY: `WebPPictureInit` succeeded and initialized all fields of `pic`.
+        let mut guard = Self(unsafe { pic.assume_init() });
+        guard.0.use_argb = 1;
+        guard.0.width = w;
+        guard.0.height = h;
+        // SAFETY: `guard.0` is initialized and `rgba` contains at least `height * stride` bytes.
+        if unsafe { libwebp_sys::WebPPictureImportRGBA(&mut guard.0, rgba.as_ptr(), stride) } == 0 {
+            return Err("WebPPictureImportRGBA failed".to_owned());
+        }
+        Ok(guard)
+    }
+}
+
+impl Drop for WebpPictureGuard {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` was initialized by `WebPPictureInit`.
+        unsafe { libwebp_sys::WebPPictureFree(&mut self.0) };
+    }
+}
+
+struct WebpDataGuard(libwebp_sys::WebPData);
+
+impl WebpDataGuard {
+    fn new() -> Self {
+        let mut data = MaybeUninit::<libwebp_sys::WebPData>::uninit();
+        // SAFETY: `data` is a valid out-pointer for `WebPDataInit`.
+        unsafe { libwebp_sys::WebPDataInit(data.as_mut_ptr()) };
+        // SAFETY: `WebPDataInit` zero-initializes the struct.
+        Self(unsafe { data.assume_init() })
+    }
+}
+
+impl Drop for WebpDataGuard {
+    fn drop(&mut self) {
+        // SAFETY: `self.0` was initialized by `WebPDataInit`.
+        unsafe { libwebp_sys::WebPDataClear(&mut self.0) };
+    }
+}
+
+struct WebpAnimEncoder {
+    ptr: *mut libwebp_sys::WebPAnimEncoder,
+    width: u32,
+    height: u32,
+}
+
+impl WebpAnimEncoder {
+    fn new(
+        width: u32,
+        height: u32,
+        loop_count: c_int,
+        minimize_size: bool,
+    ) -> Result<Self, String> {
+        let w = c_int::try_from(width).map_err(|_| "WebP canvas width overflow".to_owned())?;
+        let h = c_int::try_from(height).map_err(|_| "WebP canvas height overflow".to_owned())?;
+        let mut opts = MaybeUninit::<libwebp_sys::WebPAnimEncoderOptions>::uninit();
+        // SAFETY: `opts` is a valid out-pointer for `WebPAnimEncoderOptionsInit`.
+        if unsafe { libwebp_sys::WebPAnimEncoderOptionsInit(opts.as_mut_ptr()) } == 0 {
+            return Err("WebPAnimEncoderOptionsInit failed (ABI version mismatch)".to_owned());
+        }
+        // SAFETY: `WebPAnimEncoderOptionsInit` initialized all fields.
+        let mut opts = unsafe { opts.assume_init() };
+        opts.anim_params.loop_count = loop_count;
+        opts.minimize_size = c_int::from(minimize_size);
+
+        // SAFETY: `opts` is fully initialized.
+        let ptr = unsafe { libwebp_sys::WebPAnimEncoderNew(w, h, &opts) };
+        if ptr.is_null() {
+            return Err("WebPAnimEncoderNew returned null".to_owned());
+        }
+        Ok(Self { ptr, width, height })
+    }
+
+    fn last_error(&self) -> String {
+        // SAFETY: `self.ptr` is a live `WebPAnimEncoder` instance.
+        let err_ptr = unsafe { libwebp_sys::WebPAnimEncoderGetError(self.ptr) };
+        if err_ptr.is_null() {
+            "unknown libwebp error".to_owned()
+        } else {
+            // SAFETY: `WebPAnimEncoderGetError` returns a null-terminated static/owned C string.
+            unsafe { CStr::from_ptr(err_ptr) }
+                .to_string_lossy()
+                .into_owned()
+        }
+    }
+
+    fn add_frame(
+        &mut self,
+        rgba: &[u8],
+        timestamp_ms: u32,
+        cfg: &libwebp_sys::WebPConfig,
+    ) -> Result<(), String> {
+        let ts = c_int::try_from(timestamp_ms)
+            .map_err(|_| "WebP frame timestamp overflow".to_owned())?;
+        let mut pic = WebpPictureGuard::from_rgba(self.width, self.height, rgba)?;
+        // SAFETY: `self.ptr`, `pic.0`, and `cfg` are valid and initialized.
+        if unsafe { libwebp_sys::WebPAnimEncoderAdd(self.ptr, &mut pic.0, ts, cfg) } == 0 {
+            return Err(self.last_error());
+        }
+        Ok(())
+    }
+
+    fn finalize(self, end_timestamp_ms: u32) -> Result<Vec<u8>, String> {
+        let end_ts = c_int::try_from(end_timestamp_ms)
+            .map_err(|_| "WebP animation total duration overflow".to_owned())?;
+        // A trailing null frame tells libwebp the total duration so the final frame keeps its delay.
+        // SAFETY: `self.ptr` is live; passing null frame + null config flushes the last frame.
+        if unsafe {
+            libwebp_sys::WebPAnimEncoderAdd(self.ptr, ptr::null_mut(), end_ts, ptr::null())
+        } == 0
+        {
+            return Err(self.last_error());
+        }
+        let mut webp_data = WebpDataGuard::new();
+        // SAFETY: `self.ptr` and `webp_data.0` are valid and initialized.
+        if unsafe { libwebp_sys::WebPAnimEncoderAssemble(self.ptr, &mut webp_data.0) } == 0 {
+            return Err(self.last_error());
+        }
+        if webp_data.0.bytes.is_null() || webp_data.0.size == 0 {
+            return Err("libwebp assembled empty WebP buffer".to_owned());
+        }
+        // SAFETY: `WebPAnimEncoderAssemble` populated `bytes` with `size` readable bytes.
+        let bytes = unsafe { std::slice::from_raw_parts(webp_data.0.bytes, webp_data.0.size) };
+        Ok(bytes.to_vec())
+    }
+}
+
+impl Drop for WebpAnimEncoder {
+    fn drop(&mut self) {
+        // SAFETY: `self.ptr` was returned non-null by `WebPAnimEncoderNew`.
+        unsafe { libwebp_sys::WebPAnimEncoderDelete(self.ptr) };
+    }
+}
+
+fn webp_frame_config(lossless: bool, quality: f32) -> Result<libwebp_sys::WebPConfig, String> {
+    let mut cfg = MaybeUninit::<libwebp_sys::WebPConfig>::uninit();
+    // SAFETY: `cfg` is a valid out-pointer for `WebPConfigInit`.
+    if unsafe { libwebp_sys::WebPConfigInit(cfg.as_mut_ptr()) } == 0 {
+        return Err("WebPConfigInit failed (ABI version mismatch)".to_owned());
+    }
+    // SAFETY: `WebPConfigInit` initialized all fields of `cfg`.
+    let mut cfg = unsafe { cfg.assume_init() };
+    cfg.method = 2;
+    if lossless {
+        cfg.lossless = 1;
+        cfg.quality = 75.0;
+        cfg.exact = 1;
+    } else {
+        cfg.lossless = 0;
+        cfg.quality = quality;
+    }
+    // SAFETY: `cfg` is initialized.
+    if unsafe { libwebp_sys::WebPValidateConfig(&cfg) } == 0 {
+        return Err("WebPValidateConfig rejected encoder config".to_owned());
+    }
+    Ok(cfg)
+}
+
 fn transform_webp_animated(
     raw_bytes: &[u8],
     orientation: Orientation,
@@ -419,27 +599,14 @@ fn transform_webp_animated(
     }
 
     let loop_count = match decoder.loop_count() {
-        ImageLoopCount::Infinite => WebpLoopCount::Forever,
-        ImageLoopCount::Finite(n) => {
-            let clamped = n.get().min(u32::from(u16::MAX)) as u16;
-            WebpLoopCount::Times(
-                std::num::NonZeroU16::new(clamped).unwrap_or(std::num::NonZeroU16::MIN),
-            )
-        }
+        ImageLoopCount::Infinite => 0,
+        ImageLoopCount::Finite(n) => n.get().min(u32::from(u16::MAX)) as c_int,
     };
     let is_lossless = detect_webp_animation_lossless(raw_bytes);
-    let frame_cfg = if is_lossless {
-        EncoderConfig::new_lossless().with_method(2)
-    } else {
-        EncoderConfig::new_lossy().with_quality(88.0).with_method(2)
-    };
-    let anim_cfg = AnimationConfig {
-        loop_count,
-        ..Default::default()
-    };
+    let frame_cfg = webp_frame_config(is_lossless, 88.0)?;
 
     let frames = decoder.into_frames();
-    let mut encoder: Option<(AnimationEncoder, u32, u32)> = None;
+    let mut encoder: Option<(WebpAnimEncoder, u32)> = None;
 
     for (idx, frame_res) in frames.enumerate() {
         check_cancelled(cancel)?;
@@ -461,30 +628,24 @@ fn transform_webp_animated(
         match encoder.as_mut() {
             None => {
                 let mut enc =
-                    AnimationEncoder::new(transformed.width, transformed.height, anim_cfg.clone())
+                    WebpAnimEncoder::new(transformed.width, transformed.height, loop_count, true)
                         .map_err(|err| format!("WebP anim encoder init failed: {err}"))?;
-                enc.add_frame(&transformed.rgba, PixelLayout::Rgba8, 0, &frame_cfg)
+                enc.add_frame(&transformed.rgba, 0, &frame_cfg)
                     .map_err(|err| format!("WebP frame {idx} encode failed: {err}"))?;
-                encoder = Some((enc, delay_ms, delay_ms));
+                encoder = Some((enc, delay_ms));
             }
-            Some((enc, timestamp_ms, last_dur_ms)) => {
-                enc.add_frame(
-                    &transformed.rgba,
-                    PixelLayout::Rgba8,
-                    *timestamp_ms,
-                    &frame_cfg,
-                )
-                .map_err(|err| format!("WebP frame {idx} encode failed: {err}"))?;
+            Some((enc, timestamp_ms)) => {
+                enc.add_frame(&transformed.rgba, *timestamp_ms, &frame_cfg)
+                    .map_err(|err| format!("WebP frame {idx} encode failed: {err}"))?;
                 *timestamp_ms = timestamp_ms.saturating_add(delay_ms);
-                *last_dur_ms = delay_ms;
             }
         }
     }
 
-    let Some((enc, _, last_dur_ms)) = encoder else {
+    let Some((enc, total_ms)) = encoder else {
         return Err("WebP animation contains zero frames".to_owned());
     };
-    enc.finalize(last_dur_ms)
+    enc.finalize(total_ms)
         .map_err(|err| format!("WebP anim finalize failed: {err}"))
 }
 
@@ -580,21 +741,10 @@ mod tests {
     }
 
     fn sample_webp_anim_bytes(lossless: bool) -> Vec<u8> {
-        use zenwebp::decoder::LoopCount as WebpLoopCount;
-        use zenwebp::mux::{AnimationConfig, AnimationEncoder};
-        use zenwebp::{EncoderConfig, PixelLayout};
+        use super::{WebpAnimEncoder, webp_frame_config};
 
-        let anim_cfg = AnimationConfig {
-            loop_count: WebpLoopCount::Forever,
-            minimize_size: false,
-            ..Default::default()
-        };
-        let frame_cfg = if lossless {
-            EncoderConfig::new_lossless()
-        } else {
-            EncoderConfig::new_lossy().with_quality(95.0)
-        };
-        let mut enc = AnimationEncoder::new(4, 3, anim_cfg).expect("webp anim");
+        let frame_cfg = webp_frame_config(lossless, 95.0).expect("webp cfg");
+        let mut enc = WebpAnimEncoder::new(4, 3, 0, false).expect("webp anim");
         let f0: Vec<u8> = (0..(4 * 3))
             .flat_map(|i| {
                 let v = (i * 20) as u8;
@@ -607,11 +757,9 @@ mod tests {
         f1[2] = 10;
         f1[3] = 180;
 
-        enc.add_frame(&f0, PixelLayout::Rgba8, 0, &frame_cfg)
-            .expect("f0");
-        enc.add_frame(&f1, PixelLayout::Rgba8, 70, &frame_cfg)
-            .expect("f1");
-        enc.finalize(130).expect("finalize")
+        enc.add_frame(&f0, 0, &frame_cfg).expect("f0");
+        enc.add_frame(&f1, 70, &frame_cfg).expect("f1");
+        enc.finalize(200).expect("finalize")
     }
 
     #[test]

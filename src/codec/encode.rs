@@ -3,9 +3,14 @@ use std::io::{Cursor, Write};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use image::codecs::avif::AvifEncoder;
 use image::codecs::jpeg::JpegEncoder;
 use image::codecs::webp::WebPEncoder;
 use image::{ColorType, ImageEncoder, ImageFormat, RgbaImage};
+use zune_core::bit_depth::BitDepth;
+use zune_core::colorspace::ColorSpace;
+use zune_core::options::EncoderOptions;
+use zune_jpegxl::JxlSimpleEncoder;
 
 use crate::platform;
 
@@ -159,40 +164,34 @@ pub fn encode_rgba_to_format(
         }
         SaveFormat::Avif => {
             let all_opaque = rgba.as_chunks::<4>().0.iter().all(|px| px[3] == 255);
-            let buf = if all_opaque {
+            let q = (f32::from(jpeg_quality.clamp(1, 100)) * 0.9)
+                .round()
+                .clamp(1.0, 100.0) as u8;
+            let encoder = AvifEncoder::new_with_speed_quality(&mut out, 6, q);
+            if all_opaque {
                 let mut rgb = Vec::with_capacity((width as usize) * (height as usize) * 3);
                 for px in rgba.as_chunks::<4>().0 {
                     rgb.extend_from_slice(&px[..3]);
                 }
-                zenavif::PixelBuffer::from_vec(
-                    rgb,
-                    width,
-                    height,
-                    zenpixels::PixelDescriptor::RGB8_SRGB,
-                )
+                encoder
+                    .write_image(&rgb, width, height, ColorType::Rgb8.into())
+                    .map_err(|err| format!("failed to encode AVIF: {err}"))?;
             } else {
-                zenavif::PixelBuffer::from_vec(
-                    rgba.to_vec(),
-                    width,
-                    height,
-                    zenpixels::PixelDescriptor::RGBA8_SRGB,
-                )
+                encoder
+                    .write_image(rgba, width, height, ColorType::Rgba8.into())
+                    .map_err(|err| format!("failed to encode AVIF: {err}"))?;
             }
-            .map_err(|err| format!("failed to prepare AVIF pixel buffer: {err}"))?;
-            let q = (f32::from(jpeg_quality.clamp(1, 100)) * 0.9).clamp(1.0, 100.0);
-            let cfg = zenavif::EncoderConfig::new().quality(q).speed(6);
-            let encoded = zenavif::encode_with(
-                &buf,
-                &cfg,
-                almost_enough::StopToken::new(zenavif::Unstoppable),
-            )
-            .map_err(|err| format!("failed to encode AVIF: {err}"))?;
-            out = encoded.avif_file;
         }
         SaveFormat::Jxl => {
-            out = jxl_encoder::LosslessConfig::new()
-                .encode(rgba, width, height, jxl_encoder::PixelLayout::Rgba8)
-                .map_err(|err| format!("failed to encode JPEG XL: {err}"))?;
+            let options = EncoderOptions::new(
+                width as usize,
+                height as usize,
+                ColorSpace::RGBA,
+                BitDepth::Eight,
+            );
+            JxlSimpleEncoder::new(rgba, options)
+                .encode(&mut out)
+                .map_err(|err| format!("failed to encode JPEG XL: {err:?}"))?;
         }
         SaveFormat::Gif => {
             let w16 = u16::try_from(width)

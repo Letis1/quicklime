@@ -3,7 +3,7 @@ name = "quicklime"
 edition = "2024"
 
 [dependencies]
-almost-enough = "0.4"
+avif-parse = "2.1"
 bytemuck = { version = "1", features = ["derive"] }
 chardetng = "1"
 egui = "0.38"
@@ -12,6 +12,7 @@ egui-winit = "0.38"
 encoding_rs = "0.8"
 gif = "0.14"
 image = { version = "0.25", default-features = false, features = [
+    "avif",
     "bmp",
     "dds",
     "exr",
@@ -27,24 +28,25 @@ image = { version = "0.25", default-features = false, features = [
     "tiff",
     "webp",
 ] }
-jxl-encoder = "0.3"
 jxl-oxide = "0.12"
 kamadak-exif = "0.6"
+libwebp-sys2 = { version = "0.2", features = ["mux", "static"] }
 pcx = "0.2"
 png = "0.18"
 pollster = "1"
-resvg = "0.50"
-rfd = "0.17"
-sevenz-rust2 = { version = "0.26", features = ["aes256", "bzip2", "zstd"] }
+rav1d = { version = "1.1", default-features = false, features = ["bitdepth_8", "bitdepth_16"] }
+resvg = "0.51"
+rfd = "0.18"
+sevenz-rust2 = { version = "0.28", features = ["aes256", "bzip2", "zstd"] }
 tiff = "0.11"
 toml_edit = "0.25"
 unrar = "0.5"
 wgpu = "30"
 winit = "0.30"
-zenavif = { version = "0.1", features = ["encode"] }
-zenpixels = "0.2"
-zenwebp = "0.4"
+yuv = "0.8"
 zip = { version = "9", default-features = false, features = ["aes-crypto", "deflate", "bzip2", "zstd"] }
+zune-core = "0.5"
+zune-jpegxl = "0.5"
 
 [target.'cfg(windows)'.dependencies]
 windows-core = "0.62"
