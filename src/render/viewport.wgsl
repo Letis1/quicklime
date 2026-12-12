@@ -8,6 +8,8 @@ struct ViewportUniforms {
     tile_size: vec2<f32>,
     tile_apron: vec2<f32>,
     _pad: vec2<f32>,
+    color_tone: vec4<f32>,
+    color_balance: vec4<f32>,
 }
 
 @group(0) @binding(0)
@@ -147,6 +149,147 @@ fn sample_catmull_rom(uv: vec2<f32>) -> vec4<f32> {
     return vec4<f32>(rgb, a);
 }
 
+fn linear_to_srgb_ch(v: f32) -> f32 {
+    let clamped = clamp(v, 0.0, 1.0);
+    if clamped <= 0.0031308 {
+        return clamped * 12.92;
+    }
+    return 1.055 * pow(clamped, 1.0 / 2.4) - 0.055;
+}
+
+fn linear_to_srgb(rgb: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(
+        linear_to_srgb_ch(rgb.r),
+        linear_to_srgb_ch(rgb.g),
+        linear_to_srgb_ch(rgb.b),
+    );
+}
+
+fn srgb_to_linear_ch(s: f32) -> f32 {
+    let clamped = clamp(s, 0.0, 1.0);
+    if clamped <= 0.04045 {
+        return clamped / 12.92;
+    }
+    return pow((clamped + 0.055) / 1.055, 2.4);
+}
+
+fn srgb_to_linear(rgb: vec3<f32>) -> vec3<f32> {
+    return vec3<f32>(
+        srgb_to_linear_ch(rgb.r),
+        srgb_to_linear_ch(rgb.g),
+        srgb_to_linear_ch(rgb.b),
+    );
+}
+
+fn gamma_ch(v: f32, inv_gamma: f32) -> f32 {
+    if v <= 0.0 {
+        return 0.0;
+    }
+    if v >= 1.0 {
+        return 1.0;
+    }
+    return pow(v, inv_gamma);
+}
+
+fn rgb_to_hsl(rgb: vec3<f32>) -> vec3<f32> {
+    let max_c = max(rgb.r, max(rgb.g, rgb.b));
+    let min_c = min(rgb.r, min(rgb.g, rgb.b));
+    let l = 0.5 * (max_c + min_c);
+    let d = max_c - min_c;
+    if d <= 1e-6 {
+        return vec3<f32>(0.0, 0.0, l);
+    }
+    var s: f32;
+    if l > 0.5 {
+        s = d / max(2.0 - max_c - min_c, 1e-6);
+    } else {
+        s = d / max(max_c + min_c, 1e-6);
+    }
+    var h: f32;
+    if abs(max_c - rgb.r) <= 1e-7 {
+        h = (rgb.g - rgb.b) / d + select(0.0, 6.0, rgb.g < rgb.b);
+    } else if abs(max_c - rgb.g) <= 1e-7 {
+        h = (rgb.b - rgb.r) / d + 2.0;
+    } else {
+        h = (rgb.r - rgb.g) / d + 4.0;
+    }
+    h = fract(h / 6.0);
+    return vec3<f32>(h, clamp(s, 0.0, 1.0), clamp(l, 0.0, 1.0));
+}
+
+fn hue_to_rgb(p: f32, q: f32, t_in: f32) -> f32 {
+    let t = fract(t_in);
+    if t < 1.0 / 6.0 {
+        return p + (q - p) * 6.0 * t;
+    }
+    if t < 0.5 {
+        return q;
+    }
+    if t < 2.0 / 3.0 {
+        return p + (q - p) * (2.0 / 3.0 - t) * 6.0;
+    }
+    return p;
+}
+
+fn hsl_to_rgb(hsl: vec3<f32>) -> vec3<f32> {
+    if hsl.y <= 1e-6 {
+        return vec3<f32>(hsl.z);
+    }
+    var q: f32;
+    if hsl.z < 0.5 {
+        q = hsl.z * (1.0 + hsl.y);
+    } else {
+        q = hsl.z + hsl.y - hsl.z * hsl.y;
+    }
+    let p = 2.0 * hsl.z - q;
+    return clamp(
+        vec3<f32>(
+            hue_to_rgb(p, q, hsl.x + 1.0 / 3.0),
+            hue_to_rgb(p, q, hsl.x),
+            hue_to_rgb(p, q, hsl.x - 1.0 / 3.0),
+        ),
+        vec3<f32>(0.0),
+        vec3<f32>(1.0),
+    );
+}
+
+fn apply_color_adjustments(sample: vec4<f32>) -> vec4<f32> {
+    if sample.a <= 1e-6 {
+        return vec4<f32>(0.0, 0.0, 0.0, 0.0);
+    }
+    let straight_lin = clamp(sample.rgb / sample.a, vec3<f32>(0.0), vec3<f32>(1.0));
+    var c = linear_to_srgb(straight_lin);
+
+    c = clamp(
+        (c - vec3<f32>(0.5)) * uniforms.color_tone.y + vec3<f32>(0.5 + uniforms.color_tone.x),
+        vec3<f32>(0.0),
+        vec3<f32>(1.0),
+    );
+
+    if abs(uniforms.color_tone.z - 1.0) > 1e-5 {
+        c = vec3<f32>(
+            gamma_ch(c.r, uniforms.color_tone.z),
+            gamma_ch(c.g, uniforms.color_tone.z),
+            gamma_ch(c.b, uniforms.color_tone.z),
+        );
+    }
+
+    c = clamp(c + uniforms.color_balance.yzw, vec3<f32>(0.0), vec3<f32>(1.0));
+
+    if abs(uniforms.color_tone.w) > 1e-6 {
+        let hsl = rgb_to_hsl(c);
+        c = hsl_to_rgb(vec3<f32>(fract(hsl.x + uniforms.color_tone.w), hsl.y, hsl.z));
+    }
+
+    if abs(uniforms.color_balance.x - 1.0) > 1e-5 {
+        let luma = dot(c, vec3<f32>(0.2126, 0.7152, 0.0722));
+        c = clamp(mix(vec3<f32>(luma), c, uniforms.color_balance.x), vec3<f32>(0.0), vec3<f32>(1.0));
+    }
+
+    let out_lin = srgb_to_linear(c);
+    return vec4<f32>(out_lin * sample.a, sample.a);
+}
+
 @fragment
 fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     // Linear RGB for #16171a on an sRGB render target.
@@ -156,6 +299,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     let monochrome = (uniforms.flags & 4u) != 0u;
     let tiled_detail = (uniforms.flags & 8u) != 0u;
     let overlay_patch = (uniforms.flags & 16u) != 0u;
+    let color_adjust_enabled = (uniforms.flags & 32u) != 0u;
 
     if !has_image {
         return vec4<f32>(backdrop, 1.0);
@@ -202,6 +346,9 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         } else {
             sample = sample_bilinear_texel_premul(local_px);
         }
+        if color_adjust_enabled {
+            sample = apply_color_adjustments(sample);
+        }
         if monochrome {
             let luma = dot(sample.rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
             sample = vec4<f32>(vec3<f32>(luma), sample.a);
@@ -237,6 +384,9 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         sample = sample_bilinear_texel_premul(img_uv * vec2<f32>(tex_dims));
     }
 
+    if color_adjust_enabled {
+        sample = apply_color_adjustments(sample);
+    }
     if monochrome {
         let luma = dot(sample.rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
         sample = vec4<f32>(vec3<f32>(luma), sample.a);

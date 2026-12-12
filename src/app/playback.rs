@@ -196,6 +196,7 @@ impl QuicklimeApp {
         self.media.anim = AnimPlayback::default();
         self.ui_state.crop = None;
         self.ui_state.censor = None;
+        self.ui_state.color_adjust = None;
         self.ui_state.resize_modal = None;
         self.ui_state.wallpaper_modal = None;
         self.ui_state.image_metadata = ImageMetadata::default();
@@ -228,6 +229,7 @@ impl QuicklimeApp {
         self.edit.anim_source_bytes = img.stream.as_ref().map(|s| Arc::clone(&s.bytes));
         self.ui_state.crop = None;
         self.ui_state.censor = None;
+        self.ui_state.color_adjust = None;
         self.ui_state.resize_modal = None;
         self.ui_state.wallpaper_modal = None;
         self.sync_anim_seeking_ui();

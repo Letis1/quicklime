@@ -6,7 +6,9 @@ use std::time::{Duration, Instant};
 use egui::{Pos2, Vec2};
 
 use crate::codec::ImageMetadata;
-use crate::ops::{CensorMode, CropAspectPreset, CropHandle, CropRect, ResizeFilter};
+use crate::ops::{
+    CensorMode, ColorAdjustments, CropAspectPreset, CropHandle, CropRect, ResizeFilter,
+};
 use crate::platform::{FileSystemMeta, WallpaperStyle, WindowsIntegrationStatus};
 use crate::render::ZoomMode;
 use crate::settings::{FILES_SIDEBAR_DEFAULT_WIDTH, INFO_PANEL_DEFAULT_WIDTH};
@@ -71,6 +73,9 @@ pub enum UiAction {
     ToggleCensorMode,
     ApplyCensor,
     CancelCensor,
+    ToggleColorAdjustMode,
+    ApplyColorAdjust,
+    CancelColorAdjust,
     RotateCw,
     RotateCcw,
     Rotate180,
@@ -203,6 +208,13 @@ impl CensorUiState {
             drag: None,
         }
     }
+}
+
+/// Interactive non-occluding Color & Contrast Adjustment Mode state.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct ColorAdjustUiState {
+    pub params: ColorAdjustments,
+    pub compare_original: bool,
 }
 
 /// Modal prompt state for resizing the active image.
@@ -374,6 +386,7 @@ pub struct UiState {
     pub can_save_in_place: bool,
     pub crop: Option<CropUiState>,
     pub censor: Option<CensorUiState>,
+    pub color_adjust: Option<ColorAdjustUiState>,
     pub opening_label: Option<String>,
     pub loading: bool,
     pub error_title: Option<String>,
@@ -446,6 +459,7 @@ impl Default for UiState {
             can_save_in_place: false,
             crop: None,
             censor: None,
+            color_adjust: None,
             opening_label: None,
             loading: false,
             error_title: None,

@@ -540,7 +540,10 @@ impl ApplicationHandler<AppEvent> for QuicklimeApp {
                 if self.camera.modifiers.control_key() {
                     let factor = ZOOM_STEP_FACTOR.powf(scroll.clamp(-8.0, 8.0));
                     self.zoom_by(factor, self.camera.last_cursor_pos);
-                } else if self.ui_state.crop.is_none() && self.ui_state.censor.is_none() {
+                } else if self.ui_state.crop.is_none()
+                    && self.ui_state.censor.is_none()
+                    && self.ui_state.color_adjust.is_none()
+                {
                     let steps = accumulate_wheel_steps(&mut self.camera.wheel_nav_accum, scroll);
                     if steps != 0 {
                         self.step_entry(-steps);

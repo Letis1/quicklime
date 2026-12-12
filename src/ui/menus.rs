@@ -56,6 +56,23 @@ fn build_edit_menu_section(
         actions.push(UiAction::ToggleCensorMode);
         *close_flag = true;
     }
+    if menu_action_row(
+        ui,
+        MENU_WIDTH,
+        if state.color_adjust.is_some() {
+            "Exit Color Adjust"
+        } else {
+            "Adjust Colors..."
+        },
+        "A",
+        has_image,
+        state.color_adjust.is_some(),
+    )
+    .clicked()
+    {
+        actions.push(UiAction::ToggleColorAdjustMode);
+        *close_flag = true;
+    }
 
     ui.add_space(2.0);
     ui.horizontal(|ui| {

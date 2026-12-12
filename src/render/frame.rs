@@ -1366,6 +1366,7 @@ mod tests {
                 pan_offset: [0.0, 0.0],
                 smooth: true,
                 monochrome: false,
+                ..ViewportTransform::default()
             },
         );
         maybe_dump_png("phase4a_crop_mode", width, height, &rgba_crop);
@@ -1441,6 +1442,7 @@ mod tests {
             pan_offset: [0.0, 0.0],
             smooth: true,
             monochrome: false,
+            ..ViewportTransform::default()
         };
         let (rgba_censor, _) = render_offscreen_frame(
             width,
@@ -1619,6 +1621,7 @@ mod tests {
                 pan_offset: [0.0, 0.0],
                 smooth: true,
                 monochrome: true,
+                ..ViewportTransform::default()
             },
         );
 
@@ -1705,6 +1708,7 @@ mod tests {
                 pan_offset,
                 smooth,
                 monochrome: false,
+                ..ViewportTransform::default()
             };
             let (single_rgba, _, single_tiles) = render_offscreen_frame_with_max_dim(
                 vp_w,
@@ -1762,6 +1766,7 @@ mod tests {
                 pan_offset: [0.0, 0.0],
                 smooth: true,
                 monochrome: false,
+                ..ViewportTransform::default()
             },
             Some(64),
         );
@@ -1870,6 +1875,252 @@ mod tests {
         assert!(
             tile_amber_hits > 1000,
             "Tile mode should repeat amber border across the preview, got {tile_amber_hits} pixels"
+        );
+    }
+
+    #[test]
+    fn headless_color_adjust_gpu_matches_cpu_bake() {
+        use crate::codec::DecodedFrame;
+        use crate::ops::{ColorAdjustments, apply_color_adjustments_rgba};
+        use crate::render::ZoomMode;
+        use std::time::Duration;
+
+        let vp_w = 64u32;
+        let vp_h = 64u32;
+        let img_w = 8u32;
+        let img_h = 4u32;
+
+        // Multi-color, neutral-gray, boundary, and transparent test pattern.
+        let mut rgba_img = Vec::with_capacity((img_w * img_h * 4) as usize);
+        let swatches: [[u8; 4]; 8] = [
+            [220, 60, 45, 255],
+            [45, 195, 85, 255],
+            [50, 110, 230, 255],
+            [235, 200, 65, 255],
+            [128, 128, 128, 255],
+            [32, 32, 32, 255],
+            [240, 240, 240, 255],
+            [200, 100, 50, 0],
+        ];
+        for _y in 0..img_h {
+            for x in 0..img_w {
+                rgba_img.extend_from_slice(&swatches[x as usize]);
+            }
+        }
+        let src_frame = DecodedFrame {
+            width: img_w,
+            height: img_h,
+            rgba: rgba_img.clone(),
+            delay: Duration::ZERO,
+        };
+
+        let presets = [
+            (
+                "tone",
+                ColorAdjustments {
+                    brightness: 18.0,
+                    contrast: 28.0,
+                    gamma: 1.35,
+                    ..ColorAdjustments::IDENTITY
+                },
+            ),
+            (
+                "color",
+                ColorAdjustments {
+                    hue: 75.0,
+                    saturation: 45.0,
+                    ..ColorAdjustments::IDENTITY
+                },
+            ),
+            (
+                "rgb",
+                ColorAdjustments {
+                    red: 22.0,
+                    green: -14.0,
+                    blue: 30.0,
+                    ..ColorAdjustments::IDENTITY
+                },
+            ),
+            (
+                "combined",
+                ColorAdjustments {
+                    brightness: -8.0,
+                    contrast: 20.0,
+                    gamma: 0.85,
+                    hue: -45.0,
+                    saturation: 25.0,
+                    red: 12.0,
+                    green: 6.0,
+                    blue: -10.0,
+                },
+            ),
+        ];
+
+        for (label, adj) in presets {
+            let cpu_baked = apply_color_adjustments_rgba(&src_frame, adj).expect("cpu bake");
+
+            let mut state = UiState {
+                fullscreen: true,
+                active_path: Some(PathBuf::from("color_parity.png")),
+                image_dimensions: Some((img_w, img_h)),
+                zoom_mode: ZoomMode::ActualSize,
+                ..Default::default()
+            };
+            let (gpu_rgba, vp_rect) = render_offscreen_frame(
+                vp_w,
+                vp_h,
+                &mut state,
+                Some((img_w, img_h, &rgba_img)),
+                ViewportTransform {
+                    zoom: 1.0,
+                    pan_offset: [0.0, 0.0],
+                    smooth: true,
+                    monochrome: false,
+                    color_adjust: adj,
+                },
+            );
+            assert_eq!(vp_rect.width, vp_w);
+            assert_eq!(vp_rect.height, vp_h);
+
+            let ox = (vp_w - img_w) / 2;
+            let oy = (vp_h - img_h) / 2;
+            for y in 0..img_h {
+                for x in 0..img_w {
+                    let src_i = ((y * img_w + x) * 4) as usize;
+                    let gpu_i = (((oy + y) * vp_w + (ox + x)) * 4) as usize;
+                    let alpha = rgba_img[src_i + 3];
+                    if alpha == 0 {
+                        // Transparent texels should show checkerboard background, not source RGB.
+                        assert!(
+                            gpu_rgba[gpu_i] < 60
+                                && gpu_rgba[gpu_i + 1] < 60
+                                && gpu_rgba[gpu_i + 2] < 60,
+                            "{label}: transparent pixel leaked color at ({x},{y}): {:?}",
+                            &gpu_rgba[gpu_i..gpu_i + 4]
+                        );
+                        continue;
+                    }
+                    for ch in 0..3 {
+                        let diff = gpu_rgba[gpu_i + ch].abs_diff(cpu_baked.rgba[src_i + ch]);
+                        assert!(
+                            diff <= 1,
+                            "{label}: GPU vs CPU mismatch at ({x},{y}) ch {ch}: gpu={} cpu={}",
+                            gpu_rgba[gpu_i + ch],
+                            cpu_baked.rgba[src_i + ch]
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn headless_render_color_adjust_panel() {
+        use crate::ops::ColorAdjustments;
+        use crate::render::ZoomMode;
+        use crate::ui::ColorAdjustUiState;
+
+        let width = 1280u32;
+        let height = 800u32;
+        let img_w = 480u32;
+        let img_h = 320u32;
+
+        // Colorful gradient & badge image so color/tone adjustments are visually obvious.
+        let mut rgba_img = Vec::with_capacity((img_w * img_h * 4) as usize);
+        for y in 0..img_h {
+            for x in 0..img_w {
+                let dx = x.abs_diff(img_w / 2);
+                let dy = y.abs_diff(img_h / 2);
+                let (r, g, b) = if dx < 54 && dy < 54 {
+                    (230, 88, 72)
+                } else {
+                    (
+                        ((x * 220) / img_w + 20) as u8,
+                        ((y * 190) / img_h + 40) as u8,
+                        (((img_w - x) * 200) / img_w + 35) as u8,
+                    )
+                };
+                rgba_img.extend_from_slice(&[r, g, b, 255]);
+            }
+        }
+
+        let adj = ColorAdjustments {
+            brightness: 12.0,
+            contrast: 24.0,
+            gamma: 1.25,
+            hue: 35.0,
+            saturation: 30.0,
+            red: 15.0,
+            green: -5.0,
+            blue: 10.0,
+        };
+
+        let mut baseline_state = UiState {
+            source_label: Some(r"C:\Photos\Japan".to_owned()),
+            active_path: Some(PathBuf::from(r"C:\Photos\Japan\IMG_0421.png")),
+            display_name: Some("IMG_0421.png".to_owned()),
+            entry_index: 3,
+            entry_count: 24,
+            image_dimensions: Some((img_w, img_h)),
+            file_size: Some(842_120),
+            format_name: Some("PNG"),
+            zoom_mode: ZoomMode::ShrinkToFit,
+            zoom_percent: 100.0,
+            ..Default::default()
+        };
+        let (rgba_baseline, rect_baseline) = render_offscreen_frame(
+            width,
+            height,
+            &mut baseline_state,
+            Some((img_w, img_h, &rgba_img)),
+            ViewportTransform::default(),
+        );
+
+        let mut panel_state = UiState {
+            source_label: Some(r"C:\Photos\Japan".to_owned()),
+            active_path: Some(PathBuf::from(r"C:\Photos\Japan\IMG_0421.png")),
+            display_name: Some("IMG_0421.png".to_owned()),
+            entry_index: 3,
+            entry_count: 24,
+            image_dimensions: Some((img_w, img_h)),
+            file_size: Some(842_120),
+            format_name: Some("PNG"),
+            zoom_mode: ZoomMode::ShrinkToFit,
+            zoom_percent: 100.0,
+            color_adjust: Some(ColorAdjustUiState {
+                params: adj,
+                compare_original: false,
+            }),
+            ..Default::default()
+        };
+        let (rgba_panel, rect_panel) = render_offscreen_frame(
+            width,
+            height,
+            &mut panel_state,
+            Some((img_w, img_h, &rgba_img)),
+            ViewportTransform {
+                color_adjust: adj,
+                ..ViewportTransform::default()
+            },
+        );
+        maybe_dump_png("color_adjust_mode", width, height, &rgba_panel);
+
+        assert!(
+            rect_panel.width < rect_baseline.width && rect_panel.width >= width - 320,
+            "expected right Color & Contrast panel to reserve space outside central_rect, got {rect_panel:?} vs {rect_baseline:?}"
+        );
+
+        // Center image pixel in viewport should reflect the live GPU color adjustment.
+        let cx_base = rect_baseline.x + rect_baseline.width / 2;
+        let cy_base = rect_baseline.y + rect_baseline.height / 2;
+        let cx_panel = rect_panel.x + rect_panel.width / 2;
+        let cy_panel = rect_panel.y + rect_panel.height / 2;
+        let idx_base = ((cy_base * width + cx_base) * 4) as usize;
+        let idx_panel = ((cy_panel * width + cx_panel) * 4) as usize;
+        assert_ne!(
+            &rgba_panel[idx_panel..idx_panel + 3],
+            &rgba_baseline[idx_base..idx_base + 3],
+            "expected live GPU color adjustments to alter center viewport pixel"
         );
     }
 }

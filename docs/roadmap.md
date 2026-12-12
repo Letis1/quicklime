@@ -10,7 +10,7 @@ The old phase numbers have been retired. Below is the complete flat backlog of r
 |---|---|---|
 | Quick Preset Filters | Negative (Invert), Sepia, Auto-Contrast / Auto-Levels | P1 |
 | Blur, Sharpen & Edge Filters | Gaussian Blur, Sharpen / Unsharp Mask, Edge Detect / Emboss | P1 |
-| Color & Tone Sliders | Real-time Brightness, Contrast, Gamma, Saturation, Hue, RGB channel balance, and Levels | P1 |
+| Levels Adjustment | Input/output black, midtone, and white point Levels control *(Brightness, Contrast, Gamma, Hue, Saturation, and RGB balance completed)* | P1 |
 
 ---
 

@@ -137,11 +137,7 @@ impl QuicklimeApp {
                     self.sync_settings_from_runtime();
                     self.request_redraw();
                 }
-                UiAction::ToggleInfoPanel => {
-                    self.ui_state.info_panel_open = !self.ui_state.info_panel_open;
-                    self.sync_settings_from_runtime();
-                    self.request_redraw();
-                }
+                UiAction::ToggleInfoPanel => self.toggle_info_panel(),
                 UiAction::AnimTogglePlay => self.toggle_anim_play(),
                 UiAction::AnimStepPrev => self.step_anim_frame(-1),
                 UiAction::AnimStepNext => self.step_anim_frame(1),
@@ -187,6 +183,9 @@ impl QuicklimeApp {
                 UiAction::ToggleCensorMode => self.enter_censor_mode(),
                 UiAction::ApplyCensor => self.apply_censor(),
                 UiAction::CancelCensor => self.cancel_censor_mode(),
+                UiAction::ToggleColorAdjustMode => self.enter_color_adjust_mode(),
+                UiAction::ApplyColorAdjust => self.apply_color_adjust(),
+                UiAction::CancelColorAdjust => self.cancel_color_adjust_mode(),
                 UiAction::RotateCw => {
                     self.apply_orientation_edit("Rotated 90° Right", CropTransform::RotateCw);
                 }
@@ -249,6 +248,7 @@ impl QuicklimeApp {
                     self.clear_anim_edit_state();
                     self.ui_state.crop = None;
                     self.ui_state.censor = None;
+                    self.ui_state.color_adjust = None;
                     self.sync_edit_ui_state();
                     self.update_window_title();
                     if let Some(action) = self.edit.pending_unsaved_action.take() {
@@ -342,6 +342,35 @@ impl QuicklimeApp {
                 }
                 _ => {}
             }
+        } else if self.ui_state.color_adjust.is_some() {
+            match code {
+                KeyCode::Enter | KeyCode::NumpadEnter if !key_event.repeat => {
+                    self.apply_color_adjust();
+                    return true;
+                }
+                KeyCode::Escape if !key_event.repeat => {
+                    if self.ui_state.context_menu_pos.is_some() {
+                        self.ui_state.context_menu_pos = None;
+                        self.request_redraw();
+                    } else {
+                        self.cancel_color_adjust_mode();
+                    }
+                    return true;
+                }
+                KeyCode::ArrowLeft
+                | KeyCode::ArrowRight
+                | KeyCode::Space
+                | KeyCode::PageUp
+                | KeyCode::PageDown
+                | KeyCode::Home
+                | KeyCode::End
+                | KeyCode::Backspace
+                | KeyCode::Delete
+                | KeyCode::F2 => {
+                    return false;
+                }
+                _ => {}
+            }
         } else if self.ui_state.censor.is_some() {
             match code {
                 KeyCode::Enter | KeyCode::NumpadEnter if !key_event.repeat => {
@@ -395,6 +424,35 @@ impl QuicklimeApp {
                 | KeyCode::PageDown
                 | KeyCode::Home
                 | KeyCode::End
+                | KeyCode::F2 => {
+                    return false;
+                }
+                _ => {}
+            }
+        } else if self.ui_state.color_adjust.is_some() {
+            match code {
+                KeyCode::Enter | KeyCode::NumpadEnter if !key_event.repeat => {
+                    self.apply_color_adjust();
+                    return true;
+                }
+                KeyCode::Escape if !key_event.repeat => {
+                    if self.ui_state.context_menu_pos.is_some() {
+                        self.ui_state.context_menu_pos = None;
+                        self.request_redraw();
+                    } else {
+                        self.cancel_color_adjust_mode();
+                    }
+                    return true;
+                }
+                KeyCode::ArrowLeft
+                | KeyCode::ArrowRight
+                | KeyCode::Space
+                | KeyCode::PageUp
+                | KeyCode::PageDown
+                | KeyCode::Home
+                | KeyCode::End
+                | KeyCode::Backspace
+                | KeyCode::Delete
                 | KeyCode::F2 => {
                     return false;
                 }
@@ -527,6 +585,10 @@ impl QuicklimeApp {
                 self.enter_censor_mode();
                 true
             }
+            'a' if !key_event.repeat && !ctrl && !alt && !shift => {
+                self.enter_color_adjust_mode();
+                true
+            }
             'r' if !key_event.repeat && ctrl && !alt => {
                 self.open_resize_dialog();
                 true
@@ -562,9 +624,7 @@ impl QuicklimeApp {
                 true
             }
             'i' if !key_event.repeat && !ctrl && !alt && !self.ui_state.fullscreen => {
-                self.ui_state.info_panel_open = !self.ui_state.info_panel_open;
-                self.sync_settings_from_runtime();
-                self.request_redraw();
+                self.toggle_info_panel();
                 true
             }
             'c' if !key_event.repeat && ctrl && !alt => {
@@ -599,6 +659,19 @@ impl QuicklimeApp {
             }
             _ => false,
         }
+    }
+
+    fn toggle_info_panel(&mut self) {
+        if self.ui_state.info_panel_open {
+            self.ui_state.info_panel_open = false;
+        } else {
+            if self.ui_state.color_adjust.take().is_some() {
+                self.sync_camera_transform();
+            }
+            self.ui_state.info_panel_open = true;
+        }
+        self.sync_settings_from_runtime();
+        self.request_redraw();
     }
 }
 

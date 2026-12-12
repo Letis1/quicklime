@@ -2,6 +2,7 @@ use std::time::Duration;
 
 use winit::keyboard::ModifiersState;
 
+use crate::ops::ColorAdjustments;
 use crate::render::{
     CROP_VIEWPORT_PADDING_LOGICAL, MAX_ZOOM, MIN_ZOOM, ViewportRect, ViewportTransform, ZoomMode,
     clamp_pan_padded, compute_effective_zoom_padded, zoom_around_cursor,
@@ -52,12 +53,19 @@ impl QuicklimeApp {
     pub(super) fn sync_camera_transform(&mut self) {
         self.ui_state.smooth_scaling = self.camera.smooth_scaling;
         self.ui_state.monochrome = self.edit.monochrome;
+        let color_adjust = self
+            .ui_state
+            .color_adjust
+            .as_ref()
+            .filter(|c| !c.compare_original)
+            .map_or(ColorAdjustments::IDENTITY, |c| c.params.clamped());
         let Some(img) = &self.media.active_image else {
             self.camera.transform = ViewportTransform {
                 zoom: 1.0,
                 pan_offset: [0.0, 0.0],
                 smooth: self.camera.smooth_scaling,
                 monochrome: self.edit.monochrome,
+                color_adjust,
             };
             self.ui_state.zoom_mode = self.camera.zoom_mode;
             self.ui_state.zoom_percent = 100.0;
@@ -89,6 +97,7 @@ impl QuicklimeApp {
             pan_offset: self.camera.pan_offset,
             smooth: self.camera.smooth_scaling,
             monochrome: self.edit.monochrome,
+            color_adjust,
         };
         self.ui_state.zoom_mode = self.camera.zoom_mode;
         self.ui_state.zoom_percent = zoom * 100.0;

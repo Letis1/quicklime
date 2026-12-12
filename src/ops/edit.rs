@@ -49,6 +49,295 @@ pub fn bake_monochrome_rgba(rgba: &mut [u8]) {
     }
 }
 
+/// Real-time sRGB color, tone, and RGB channel balance adjustments.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ColorAdjustments {
+    pub brightness: f32,
+    pub contrast: f32,
+    pub gamma: f32,
+    pub hue: f32,
+    pub saturation: f32,
+    pub red: f32,
+    pub green: f32,
+    pub blue: f32,
+}
+
+impl ColorAdjustments {
+    pub const IDENTITY: Self = Self {
+        brightness: 0.0,
+        contrast: 0.0,
+        gamma: 1.0,
+        hue: 0.0,
+        saturation: 0.0,
+        red: 0.0,
+        green: 0.0,
+        blue: 0.0,
+    };
+
+    /// Returns true when all adjustments are within floating-point tolerance of neutral.
+    pub fn is_identity(self) -> bool {
+        let a = self.clamped();
+        a.brightness.abs() < 1e-4
+            && a.contrast.abs() < 1e-4
+            && (a.gamma - 1.0).abs() < 1e-4
+            && a.hue.abs() < 1e-4
+            && a.saturation.abs() < 1e-4
+            && a.red.abs() < 1e-4
+            && a.green.abs() < 1e-4
+            && a.blue.abs() < 1e-4
+    }
+
+    /// Clamps each parameter to its valid UI range and sanitizes non-finite inputs to neutral.
+    pub fn clamped(self) -> Self {
+        let sanitize = |v: f32, min: f32, max: f32, fallback: f32| -> f32 {
+            if v.is_finite() {
+                v.clamp(min, max)
+            } else {
+                fallback
+            }
+        };
+        Self {
+            brightness: sanitize(self.brightness, -100.0, 100.0, 0.0),
+            contrast: sanitize(self.contrast, -100.0, 100.0, 0.0),
+            gamma: sanitize(self.gamma, 0.20, 5.00, 1.0),
+            hue: sanitize(self.hue, -180.0, 180.0, 0.0),
+            saturation: sanitize(self.saturation, -100.0, 100.0, 0.0),
+            red: sanitize(self.red, -100.0, 100.0, 0.0),
+            green: sanitize(self.green, -100.0, 100.0, 0.0),
+            blue: sanitize(self.blue, -100.0, 100.0, 0.0),
+        }
+    }
+
+    /// Converts UI contrast `[-100, 100]` to a slope multiplier centered at `0.5`.
+    pub fn contrast_factor(contrast: f32) -> f32 {
+        let c = if contrast.is_finite() {
+            (contrast / 100.0).clamp(-1.0, 0.96)
+        } else {
+            0.0
+        };
+        if c.abs() < 1e-6 {
+            1.0
+        } else {
+            ((c + 1.0) * std::f32::consts::FRAC_PI_4).tan()
+        }
+    }
+
+    /// Packs clamped adjustments into `(color_tone, color_balance)` uniform vectors for the GPU shader.
+    pub fn to_shader_uniforms(self) -> ([f32; 4], [f32; 4]) {
+        let a = self.clamped();
+        let color_tone = [
+            a.brightness / 100.0,
+            Self::contrast_factor(a.contrast),
+            1.0 / a.gamma,
+            a.hue / 360.0,
+        ];
+        let color_balance = [
+            1.0 + a.saturation / 100.0,
+            a.red / 100.0,
+            a.green / 100.0,
+            a.blue / 100.0,
+        ];
+        (color_tone, color_balance)
+    }
+}
+
+impl Default for ColorAdjustments {
+    fn default() -> Self {
+        Self::IDENTITY
+    }
+}
+
+fn rgb_to_hsl(rgb: [f32; 3]) -> [f32; 3] {
+    let [r, g, b] = rgb;
+    let max_c = r.max(g).max(b);
+    let min_c = r.min(g).min(b);
+    let l = 0.5 * (max_c + min_c);
+    let d = max_c - min_c;
+    if d <= 1e-6 {
+        return [0.0, 0.0, l];
+    }
+    let s = if l > 0.5 {
+        d / (2.0 - max_c - min_c).max(1e-6)
+    } else {
+        d / (max_c + min_c).max(1e-6)
+    };
+    let mut h = if (max_c - r).abs() <= 1e-7 {
+        (g - b) / d + if g < b { 6.0 } else { 0.0 }
+    } else if (max_c - g).abs() <= 1e-7 {
+        (b - r) / d + 2.0
+    } else {
+        (r - g) / d + 4.0
+    };
+    h /= 6.0;
+    [h.rem_euclid(1.0), s.clamp(0.0, 1.0), l.clamp(0.0, 1.0)]
+}
+
+fn hue_to_rgb(p: f32, q: f32, t: f32) -> f32 {
+    let t = t.rem_euclid(1.0);
+    if t < 1.0 / 6.0 {
+        p + (q - p) * 6.0 * t
+    } else if t < 0.5 {
+        q
+    } else if t < 2.0 / 3.0 {
+        p + (q - p) * (2.0 / 3.0 - t) * 6.0
+    } else {
+        p
+    }
+}
+
+fn hsl_to_rgb(hsl: [f32; 3]) -> [f32; 3] {
+    let [h, s, l] = hsl;
+    if s <= 1e-6 {
+        return [l, l, l];
+    }
+    let q = if l < 0.5 {
+        l * (1.0 + s)
+    } else {
+        l + s - l * s
+    };
+    let p = 2.0 * l - q;
+    [
+        hue_to_rgb(p, q, h + 1.0 / 3.0).clamp(0.0, 1.0),
+        hue_to_rgb(p, q, h).clamp(0.0, 1.0),
+        hue_to_rgb(p, q, h - 1.0 / 3.0).clamp(0.0, 1.0),
+    ]
+}
+
+fn apply_tone_and_channel_shift(
+    v: f32,
+    brightness: f32,
+    contrast_factor: f32,
+    inv_gamma: f32,
+    shift: f32,
+) -> f32 {
+    let mut c = ((v - 0.5) * contrast_factor + 0.5 + brightness).clamp(0.0, 1.0);
+    if (inv_gamma - 1.0).abs() > 1e-5 {
+        c = if c <= 0.0 {
+            0.0
+        } else if c >= 1.0 {
+            1.0
+        } else {
+            c.powf(inv_gamma)
+        };
+    }
+    (c + shift).clamp(0.0, 1.0)
+}
+
+fn build_channel_luts(adj: ColorAdjustments) -> [[f32; 256]; 3] {
+    let (tone, balance) = adj.to_shader_uniforms();
+    let brightness = tone[0];
+    let contrast_factor = tone[1];
+    let inv_gamma = tone[2];
+    let shifts = [balance[1], balance[2], balance[3]];
+    std::array::from_fn(|ch| {
+        let shift = shifts[ch];
+        std::array::from_fn(|i| {
+            apply_tone_and_channel_shift(
+                i as f32 / 255.0,
+                brightness,
+                contrast_factor,
+                inv_gamma,
+                shift,
+            )
+        })
+    })
+}
+
+fn apply_hue_and_sat(mut rgb: [f32; 3], hue_shift: f32, sat_factor: f32) -> [f32; 3] {
+    if hue_shift.abs() > 1e-6 {
+        let mut hsl = rgb_to_hsl(rgb);
+        hsl[0] = (hsl[0] + hue_shift).rem_euclid(1.0);
+        rgb = hsl_to_rgb(hsl);
+    }
+    if (sat_factor - 1.0).abs() > 1e-5 {
+        let luma = 0.2126 * rgb[0] + 0.7152 * rgb[1] + 0.0722 * rgb[2];
+        for c in &mut rgb {
+            *c = (luma + (*c - luma) * sat_factor).clamp(0.0, 1.0);
+        }
+    }
+    rgb
+}
+
+/// Applies `adj` to a single straight sRGB pixel matching the GPU viewport shader.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn apply_color_adjustments_rgb(r: u8, g: u8, b: u8, adj: ColorAdjustments) -> [u8; 3] {
+    if adj.is_identity() {
+        return [r, g, b];
+    }
+    let (tone, balance) = adj.to_shader_uniforms();
+    let rgb = [
+        apply_tone_and_channel_shift(r as f32 / 255.0, tone[0], tone[1], tone[2], balance[1]),
+        apply_tone_and_channel_shift(g as f32 / 255.0, tone[0], tone[1], tone[2], balance[2]),
+        apply_tone_and_channel_shift(b as f32 / 255.0, tone[0], tone[1], tone[2], balance[3]),
+    ];
+    let out = apply_hue_and_sat(rgb, tone[3], balance[0]);
+    [
+        (out[0] * 255.0 + 0.5).clamp(0.0, 255.0) as u8,
+        (out[1] * 255.0 + 0.5).clamp(0.0, 255.0) as u8,
+        (out[2] * 255.0 + 0.5).clamp(0.0, 255.0) as u8,
+    ]
+}
+
+/// Bakes `adj` in-place into tightly packed RGBA8 pixels while preserving alpha.
+pub fn bake_color_adjustments_rgba_in_place(rgba: &mut [u8], adj: ColorAdjustments) {
+    if adj.is_identity() {
+        return;
+    }
+    let luts = build_channel_luts(adj);
+    let (tone, balance) = adj.to_shader_uniforms();
+    let hue_shift = tone[3];
+    let sat_factor = balance[0];
+
+    if hue_shift.abs() <= 1e-6 && (sat_factor - 1.0).abs() <= 1e-5 {
+        let lut_u8: [[u8; 256]; 3] = std::array::from_fn(|ch| {
+            std::array::from_fn(|i| (luts[ch][i] * 255.0 + 0.5).clamp(0.0, 255.0) as u8)
+        });
+        for px in rgba.as_chunks_mut::<4>().0 {
+            if px[3] == 0 {
+                continue;
+            }
+            px[0] = lut_u8[0][px[0] as usize];
+            px[1] = lut_u8[1][px[1] as usize];
+            px[2] = lut_u8[2][px[2] as usize];
+        }
+        return;
+    }
+
+    for px in rgba.as_chunks_mut::<4>().0 {
+        if px[3] == 0 {
+            continue;
+        }
+        let rgb = [
+            luts[0][px[0] as usize],
+            luts[1][px[1] as usize],
+            luts[2][px[2] as usize],
+        ];
+        let out = apply_hue_and_sat(rgb, hue_shift, sat_factor);
+        px[0] = (out[0] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+        px[1] = (out[1] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+        px[2] = (out[2] * 255.0 + 0.5).clamp(0.0, 255.0) as u8;
+    }
+}
+
+/// Applies `adj` across `frame`, preserving dimensions, frame delay, and alpha.
+pub fn apply_color_adjustments_rgba(
+    frame: &DecodedFrame,
+    adj: ColorAdjustments,
+) -> Result<DecodedFrame, String> {
+    validate_rgba_frame(frame)?;
+    if adj.is_identity() {
+        return Ok(frame.clone());
+    }
+    let mut out = frame.rgba.clone();
+    bake_color_adjustments_rgba_in_place(&mut out, adj);
+    Ok(DecodedFrame {
+        width: frame.width,
+        height: frame.height,
+        rgba: out,
+        delay: frame.delay,
+    })
+}
+
 /// Maximum pixel dimension permitted for single-frame resize operations.
 pub const MAX_EDIT_DIMENSION: u32 = 16_384;
 
@@ -1554,11 +1843,12 @@ mod tests {
     use std::time::Duration;
 
     use super::{
-        AnimEditSession, CensorMode, CropHandle, CropRect, CropTransform, EditSession, Orientation,
-        ResizeFilter, apply_crop_drag, bake_monochrome_rgba, blur_rgba_region, censor_rgba_region,
-        crop_rgba, fit_crop_to_aspect, flip_horizontal, flip_vertical, nudge_crop_rect,
-        pixelate_rgba_region, render_censor_preview_rgba, resize_rgba, rotate_90_ccw, rotate_90_cw,
-        rotate_180, srgb_rgb_to_luma_u8,
+        AnimEditSession, CensorMode, ColorAdjustments, CropHandle, CropRect, CropTransform,
+        EditSession, Orientation, ResizeFilter, apply_color_adjustments_rgb,
+        apply_color_adjustments_rgba, apply_crop_drag, bake_monochrome_rgba, blur_rgba_region,
+        censor_rgba_region, crop_rgba, fit_crop_to_aspect, flip_horizontal, flip_vertical,
+        nudge_crop_rect, pixelate_rgba_region, render_censor_preview_rgba, resize_rgba,
+        rotate_90_ccw, rotate_90_cw, rotate_180, srgb_rgb_to_luma_u8,
     };
     use crate::codec::DecodedFrame;
 
@@ -2139,5 +2429,182 @@ mod tests {
         assert_eq!(dh, 4);
         assert_eq!(down_rgba.len(), (dw * dh * 4) as usize);
         assert!(down_rgba.as_chunks::<4>().0.iter().all(|px| px[3] == 255));
+    }
+
+    #[test]
+    fn color_adjustments_cover_tone_hue_sat_rgb_and_alpha_invariants() {
+        let frame = DecodedFrame {
+            width: 3,
+            height: 2,
+            rgba: vec![
+                200, 40, 20, 255, // red-dominant
+                128, 128, 128, 200, // neutral gray with partial alpha
+                40, 180, 90, 255, // green-dominant
+                0, 0, 0, 255, // pure black
+                255, 255, 255, 255, // pure white
+                220, 110, 55, 0, // fully transparent (must stay untouched)
+            ],
+            delay: Duration::from_millis(50),
+        };
+
+        // Identity preserves all pixels bit-for-bit.
+        assert!(ColorAdjustments::IDENTITY.is_identity());
+        let id = apply_color_adjustments_rgba(&frame, ColorAdjustments::IDENTITY).expect("id");
+        assert_eq!(id.rgba, frame.rgba);
+
+        // Brightness shifts channels uniformly and matches R=G=B equal shifts.
+        let bright = apply_color_adjustments_rgb(
+            100,
+            120,
+            140,
+            ColorAdjustments {
+                brightness: 20.0,
+                ..ColorAdjustments::IDENTITY
+            },
+        );
+        let rgb_equal = apply_color_adjustments_rgb(
+            100,
+            120,
+            140,
+            ColorAdjustments {
+                red: 20.0,
+                green: 20.0,
+                blue: 20.0,
+                ..ColorAdjustments::IDENTITY
+            },
+        );
+        assert_eq!(bright, rgb_equal);
+        assert!(bright[0] > 100 && bright[1] > 120 && bright[2] > 140);
+
+        // Contrast -100 collapses everything to mid-gray 128; +50 expands away from 128.
+        let flat = apply_color_adjustments_rgb(
+            20,
+            128,
+            230,
+            ColorAdjustments {
+                contrast: -100.0,
+                ..ColorAdjustments::IDENTITY
+            },
+        );
+        assert_eq!(flat, [128, 128, 128]);
+        let punchy = apply_color_adjustments_rgb(
+            80,
+            128,
+            180,
+            ColorAdjustments {
+                contrast: 50.0,
+                ..ColorAdjustments::IDENTITY
+            },
+        );
+        assert!(punchy[0] < 80);
+        // 128/255 (~0.502) sits just above 0.5, so positive contrast nudges it to 129.
+        assert!((i16::from(punchy[1]) - 128).abs() <= 1);
+        assert!(punchy[2] > 180);
+
+        // Gamma preserves 0 and 255 endpoints while lifting (>1) or darkening (<1) midtones.
+        let g_high = ColorAdjustments {
+            gamma: 2.0,
+            ..ColorAdjustments::IDENTITY
+        };
+        let g_low = ColorAdjustments {
+            gamma: 0.5,
+            ..ColorAdjustments::IDENTITY
+        };
+        assert_eq!(apply_color_adjustments_rgb(0, 255, 0, g_high), [0, 255, 0]);
+        assert!(apply_color_adjustments_rgb(128, 128, 128, g_high)[0] > 128);
+        assert!(apply_color_adjustments_rgb(128, 128, 128, g_low)[0] < 128);
+
+        // Hue +120 rotates pure red to pure green; -120 rotates red to pure blue; gray is invariant.
+        assert_eq!(
+            apply_color_adjustments_rgb(
+                255,
+                0,
+                0,
+                ColorAdjustments {
+                    hue: 120.0,
+                    ..ColorAdjustments::IDENTITY
+                }
+            ),
+            [0, 255, 0]
+        );
+        assert_eq!(
+            apply_color_adjustments_rgb(
+                255,
+                0,
+                0,
+                ColorAdjustments {
+                    hue: -120.0,
+                    ..ColorAdjustments::IDENTITY
+                }
+            ),
+            [0, 0, 255]
+        );
+        assert_eq!(
+            apply_color_adjustments_rgb(
+                140,
+                140,
+                140,
+                ColorAdjustments {
+                    hue: 95.0,
+                    saturation: 80.0,
+                    ..ColorAdjustments::IDENTITY
+                }
+            ),
+            [140, 140, 140]
+        );
+
+        // Saturation -100 desaturates to Rec.709 luma; +100 boosts saturation.
+        let desat = apply_color_adjustments_rgb(
+            200,
+            50,
+            50,
+            ColorAdjustments {
+                saturation: -100.0,
+                ..ColorAdjustments::IDENTITY
+            },
+        );
+        assert_eq!(desat[0], desat[1]);
+        assert_eq!(desat[1], desat[2]);
+        let sat = apply_color_adjustments_rgb(
+            200,
+            100,
+            100,
+            ColorAdjustments {
+                saturation: 100.0,
+                ..ColorAdjustments::IDENTITY
+            },
+        );
+        assert!(sat[0] > 200 && sat[1] < 100 && sat[2] < 100);
+
+        // R/G/B isolation and alpha preservation across full frame.
+        let red_only = apply_color_adjustments_rgb(
+            100,
+            100,
+            100,
+            ColorAdjustments {
+                red: 25.0,
+                ..ColorAdjustments::IDENTITY
+            },
+        );
+        assert!(red_only[0] > 150 && red_only[1] == 100 && red_only[2] == 100);
+
+        let full_adj = apply_color_adjustments_rgba(
+            &frame,
+            ColorAdjustments {
+                brightness: 10.0,
+                contrast: 15.0,
+                gamma: 1.2,
+                hue: 30.0,
+                saturation: 20.0,
+                red: 5.0,
+                green: -5.0,
+                blue: 10.0,
+            },
+        )
+        .expect("full color adjust");
+        assert_eq!(full_adj.delay, Duration::from_millis(50));
+        // Partial alpha at pixel 1 preserved, transparent pixel 5 completely untouched.
+        assert_eq!(full_adj.rgba[7], 200);
+        assert_eq!(&full_adj.rgba[20..24], &[220, 110, 55, 0]);
     }
 }

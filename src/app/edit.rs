@@ -10,12 +10,15 @@ use crate::codec::{
 };
 use crate::ops::{
     AnimEditSession, CensorMode, CropRect, CropTransform, EditSession, Orientation, ResizeFilter,
-    bake_monochrome_rgba, censor_rgba_region, crop_rgba, flip_horizontal, flip_vertical,
-    render_censor_preview_rgba, resize_rgba, rotate_90_ccw, rotate_90_cw, rotate_180,
+    apply_color_adjustments_rgba, bake_color_adjustments_rgba_in_place, bake_monochrome_rgba,
+    censor_rgba_region, crop_rgba, flip_horizontal, flip_vertical, render_censor_preview_rgba,
+    resize_rgba, rotate_90_ccw, rotate_90_cw, rotate_180,
 };
 use crate::platform;
 use crate::source::normalized_path_id;
-use crate::ui::{CensorUiState, CropUiState, ResizeModalState, UnsavedModalState};
+use crate::ui::{
+    CensorUiState, ColorAdjustUiState, CropUiState, ResizeModalState, UnsavedModalState,
+};
 
 use super::{AppEvent, QuicklimeApp};
 
@@ -471,6 +474,7 @@ impl QuicklimeApp {
             self.edit.last_censor_mode = censor.mode;
             self.edit.last_censor_strength = censor.strength;
         }
+        self.ui_state.color_adjust = None;
         self.media.anim.playing = false;
         self.ui_state.anim_playing = false;
         self.ui_state.crop = Some(CropUiState::empty());
@@ -567,6 +571,7 @@ impl QuicklimeApp {
             return;
         }
         self.ui_state.crop = None;
+        self.ui_state.color_adjust = None;
         self.media.anim.playing = false;
         self.ui_state.anim_playing = false;
         self.ui_state.censor = Some(CensorUiState::new(
@@ -609,6 +614,49 @@ impl QuicklimeApp {
         };
         self.apply_pixel_transform(&label, PixelEditKind::Lossy, |frame| {
             censor_rgba_region(frame, rect, mode, strength)
+        });
+    }
+
+    pub(super) fn enter_color_adjust_mode(&mut self) {
+        if self.ui_state.color_adjust.is_some() {
+            self.cancel_color_adjust_mode();
+            return;
+        }
+        if self.ui_state.image_dimensions.is_none() {
+            return;
+        }
+        self.ui_state.crop = None;
+        if let Some(censor) = self.ui_state.censor.take() {
+            self.edit.last_censor_mode = censor.mode;
+            self.edit.last_censor_strength = censor.strength;
+        }
+        if self.ui_state.info_panel_open {
+            self.ui_state.info_panel_open = false;
+            self.sync_settings_from_runtime();
+        }
+        self.ui_state.color_adjust = Some(ColorAdjustUiState::default());
+        self.sync_camera_transform();
+        self.request_redraw();
+    }
+
+    pub(super) fn cancel_color_adjust_mode(&mut self) {
+        self.ui_state.color_adjust = None;
+        self.sync_camera_transform();
+        self.request_redraw();
+    }
+
+    pub(super) fn apply_color_adjust(&mut self) {
+        let Some(state) = self.ui_state.color_adjust.take() else {
+            return;
+        };
+        let params = state.params.clamped();
+        if params.is_identity() {
+            self.sync_camera_transform();
+            self.request_redraw();
+            return;
+        }
+        self.apply_pixel_transform("Adjusted colors", PixelEditKind::Lossy, |frame| {
+            apply_color_adjustments_rgba(frame, params)
         });
     }
 
@@ -712,6 +760,7 @@ impl QuicklimeApp {
             self.edit.last_censor_mode = censor.mode;
             self.edit.last_censor_strength = censor.strength;
         }
+        self.ui_state.color_adjust = None;
         self.ui_state.resize_modal = Some(ResizeModalState::new(w, h));
         self.request_redraw();
     }
@@ -1180,6 +1229,14 @@ impl QuicklimeApp {
     }
 
     pub(super) fn save_active_image(&mut self, force_save_as: bool) -> bool {
+        if self
+            .ui_state
+            .color_adjust
+            .as_ref()
+            .is_some_and(|c| !c.params.is_identity())
+        {
+            self.apply_color_adjust();
+        }
         if self.edit.session.is_none()
             && let Some((anim_fmt, _)) = self.edit.anim_edit
         {
@@ -1497,6 +1554,7 @@ impl QuicklimeApp {
         if !self.edit.has_unsaved_edits() {
             self.ui_state.crop = None;
             self.ui_state.censor = None;
+            self.ui_state.color_adjust = None;
             return true;
         }
 
@@ -1600,6 +1658,14 @@ impl QuicklimeApp {
                 .or_else(|| img.frames.first())?;
             (frame.width, frame.height, frame.rgba.clone())
         };
+        if let Some(adj) = self
+            .ui_state
+            .color_adjust
+            .as_ref()
+            .filter(|c| !c.compare_original && !c.params.is_identity())
+        {
+            bake_color_adjustments_rgba_in_place(&mut rgba, adj.params);
+        }
         if self.edit.monochrome {
             bake_monochrome_rgba(&mut rgba);
         }

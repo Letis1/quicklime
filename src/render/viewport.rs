@@ -2,6 +2,8 @@ use std::borrow::Cow;
 
 use bytemuck::{Pod, Zeroable};
 
+use crate::ops::ColorAdjustments;
+
 pub const MIN_ZOOM: f32 = 0.02;
 pub const MAX_ZOOM: f32 = 64.0;
 /// Logical inset margin around the image in Crop Mode so corner/edge handles stay clear of bars.
@@ -42,6 +44,7 @@ pub struct ViewportTransform {
     pub pan_offset: [f32; 2],
     pub smooth: bool,
     pub monochrome: bool,
+    pub color_adjust: ColorAdjustments,
 }
 
 impl Default for ViewportTransform {
@@ -51,6 +54,7 @@ impl Default for ViewportTransform {
             pan_offset: [0.0, 0.0],
             smooth: true,
             monochrome: false,
+            color_adjust: ColorAdjustments::IDENTITY,
         }
     }
 }
@@ -335,12 +339,14 @@ struct ViewportUniforms {
     image_size: [f32; 2],
     pan_offset: [f32; 2],
     zoom: f32,
-    /// Bit 0 = has_image, Bit 1 = smooth scaling, Bit 2 = monochrome Rec.709 luma, Bit 3 = tiled detail, Bit 4 = overlay patch.
+    /// Bit 0 = has_image, Bit 1 = smooth scaling, Bit 2 = monochrome Rec.709 luma, Bit 3 = tiled detail, Bit 4 = overlay patch, Bit 5 = color adjustments.
     flags: u32,
     tile_origin: [f32; 2],
     tile_size: [f32; 2],
     tile_apron: [f32; 2],
     _pad: [f32; 2],
+    color_tone: [f32; 4],
+    color_balance: [f32; 4],
 }
 
 struct GpuTile {
@@ -902,9 +908,12 @@ impl ViewportRenderer {
             return;
         }
 
+        let color_adjust_active = !transform.color_adjust.is_identity();
+        let (color_tone, color_balance) = transform.color_adjust.to_shader_uniforms();
         let base_flags = u32::from(self.has_image)
             | (u32::from(transform.smooth) << 1)
-            | (u32::from(transform.monochrome) << 2);
+            | (u32::from(transform.monochrome) << 2)
+            | (u32::from(color_adjust_active) << 5);
 
         let overview_uniforms = ViewportUniforms {
             viewport_size: [rect.width as f32, rect.height as f32],
@@ -916,6 +925,8 @@ impl ViewportRenderer {
             tile_size: [self.image_size[0] as f32, self.image_size[1] as f32],
             tile_apron: [0.0, 0.0],
             _pad: [0.0, 0.0],
+            color_tone,
+            color_balance,
         };
         queue.write_buffer(
             &self.uniform_buffer,
@@ -967,6 +978,8 @@ impl ViewportRenderer {
                         tile_size: [tile.size[0] as f32, tile.size[1] as f32],
                         tile_apron: [tile.apron[0] as f32, tile.apron[1] as f32],
                         _pad: [0.0, 0.0],
+                        color_tone,
+                        color_balance,
                     };
                     queue.write_buffer(&tile.uniform_buffer, 0, bytemuck::bytes_of(&tile_uniforms));
                     let scissor = [
@@ -1002,6 +1015,8 @@ impl ViewportRenderer {
                         tile_size: [patch.size[0] as f32, patch.size[1] as f32],
                         tile_apron: [0.0, 0.0],
                         _pad: [0.0, 0.0],
+                        color_tone,
+                        color_balance,
                     };
                     queue.write_buffer(
                         &patch.uniform_buffer,

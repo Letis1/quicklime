@@ -28,7 +28,7 @@ pub(super) fn build_top_bar(
             }
 
             let bar_rect = ui.max_rect();
-            let wide_labels = bar_rect.width() >= 760.0;
+            let wide_labels = bar_rect.width() >= 860.0;
             let btn_h = 28.0;
             let icon_btn = Vec2::splat(btn_h);
 
@@ -182,6 +182,20 @@ pub(super) fn build_top_bar(
                         .clicked()
                         {
                             actions.push(UiAction::ToggleCensorMode);
+                        }
+
+                        if pill_toggle_button(
+                            ui,
+                            Icon::Sliders,
+                            wide_labels.then_some("Color"),
+                            btn_h,
+                            state.color_adjust.is_some(),
+                            has_image_top,
+                            "Adjust color & contrast (A)",
+                        )
+                        .clicked()
+                        {
+                            actions.push(UiAction::ToggleColorAdjustMode);
                         }
                     })
                     .response
