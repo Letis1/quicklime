@@ -1,0 +1,1320 @@
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use crate::cache::{CacheKey, SourceId, cache_key_for};
+use crate::codec::{
+    DEFAULT_JPEG_QUALITY, DecodedFrame, DecodedImage, ImageMetadata, LoopCount, SaveFormat,
+    encode_rgba_to_format, write_file_atomic,
+};
+use crate::ops::{
+    DeletedFileRecord, FileUndoStack, dirs_match, next_index_after_delete, validate_rename_filename,
+};
+use crate::platform::{
+    self, ClipboardContent, DragOutOutcome, RecycleOutcome, RestoreError, WallpaperStyle,
+};
+use crate::settings;
+use crate::source::{
+    EntryId, EntryRevision, ImageSource, MemorySource, SUPPORTED_ARCHIVE_EXTENSIONS,
+    SUPPORTED_IMAGE_EXTENSIONS,
+};
+use crate::ui::{DeleteConfirmState, PermanentDeleteReason, RenameState};
+
+use super::edit::PendingUnsavedAction;
+use super::{AppEvent, QuicklimeApp, absolutize_path, archive_password_key, paths_match};
+
+pub(crate) struct FileOpOutcome {
+    op_id: u64,
+    source_id: SourceId,
+    folder_dir: PathBuf,
+    kind: FileOpResultKind,
+}
+
+pub(crate) enum FileOpResultKind {
+    Recycle {
+        entry_id: EntryId,
+        revision: EntryRevision,
+        path: PathBuf,
+        display_name: String,
+        file_size: Option<u64>,
+        result: Result<RecycleOutcome, String>,
+    },
+    PermanentDelete {
+        entry_id: EntryId,
+        display_name: String,
+        result: Result<(), String>,
+    },
+    Restore {
+        record: DeletedFileRecord,
+        result: Result<PathBuf, RestoreError>,
+    },
+    Rename {
+        old_id: EntryId,
+        old_key: CacheKey,
+        new_name: String,
+        result: Result<PathBuf, String>,
+    },
+}
+
+pub(crate) struct ClipboardEncodedResult {
+    seq: u64,
+    width: u32,
+    height: u32,
+    toast_override: Option<String>,
+    payload: Result<(Vec<u8>, Vec<u8>), String>,
+}
+
+pub(super) enum DragOutFile {
+    Existing(PathBuf),
+    Staged { file: PathBuf, stage_dir: PathBuf },
+    CachedAnim(PathBuf),
+}
+
+impl DragOutFile {
+    pub(super) fn path(&self) -> &Path {
+        match self {
+            Self::Existing(path) | Self::Staged { file: path, .. } | Self::CachedAnim(path) => path,
+        }
+    }
+}
+
+pub(super) struct OsOpsState {
+    pub(super) copy_seq: Arc<AtomicU64>,
+    pub(super) file_undo_stack: FileUndoStack,
+    pub(super) next_file_op_id: u64,
+    pub(super) active_file_op_id: Option<u64>,
+    pub(super) drag_temp_dir: Option<PathBuf>,
+    pub(super) drag_temp_seq: u64,
+    pub(super) last_drag_out: Option<(PathBuf, Instant)>,
+}
+
+impl OsOpsState {
+    pub(super) fn new() -> Self {
+        Self {
+            copy_seq: Arc::new(AtomicU64::new(0)),
+            file_undo_stack: FileUndoStack::default(),
+            next_file_op_id: 0,
+            active_file_op_id: None,
+            drag_temp_dir: None,
+            drag_temp_seq: 0,
+            last_drag_out: None,
+        }
+    }
+}
+
+impl QuicklimeApp {
+    pub(super) fn request_open_file_dialog(&self) {
+        let _ = self.proxy.send_event(AppEvent::OpenFileDialog);
+    }
+
+    pub(super) fn request_drag_out(&self) {
+        let _ = self.proxy.send_event(AppEvent::StartDragOut);
+    }
+
+    pub(super) fn set_active_as_wallpaper(&mut self, style: WallpaperStyle) {
+        let Some((width, height, rgba)) = self.export_active_rgba() else {
+            self.ui_state
+                .show_toast("No image loaded", Duration::from_secs(2));
+            self.request_redraw();
+            return;
+        };
+        let Some(dest) = settings::default_wallpaper_path() else {
+            self.ui_state.show_toast(
+                "Wallpaper failed: unable to resolve settings folder",
+                Duration::from_secs(3),
+            );
+            self.request_redraw();
+            return;
+        };
+
+        self.ui_state.show_toast(
+            format!("Setting wallpaper ({})...", style.label()),
+            Duration::from_secs(2),
+        );
+        self.request_redraw();
+
+        let proxy = self.proxy.clone();
+        if let Err(err) = std::thread::Builder::new()
+            .name("quicklime-wallpaper".to_owned())
+            .spawn(move || {
+                let outcome = (|| -> Result<WallpaperStyle, String> {
+                    if let Some(parent) = dest.parent() {
+                        std::fs::create_dir_all(parent)
+                            .map_err(|e| format!("failed to create wallpaper directory: {e}"))?;
+                    }
+                    let encoded = encode_rgba_to_format(
+                        width,
+                        height,
+                        &rgba,
+                        SaveFormat::Png,
+                        DEFAULT_JPEG_QUALITY,
+                    )?;
+                    write_file_atomic(&dest, &encoded)?;
+                    platform::set_desktop_wallpaper(&dest, style)?;
+                    Ok(style)
+                })();
+                let _ = proxy.send_event(AppEvent::WallpaperFinished(outcome));
+            })
+        {
+            self.ui_state
+                .show_toast(format!("Wallpaper failed: {err}"), Duration::from_secs(3));
+            self.request_redraw();
+        }
+    }
+
+    pub(super) fn handle_wallpaper_finished(&mut self, outcome: Result<WallpaperStyle, String>) {
+        match outcome {
+            Ok(style) => {
+                self.ui_state.show_toast(
+                    format!("Wallpaper set ({})", style.label()),
+                    Duration::from_secs(2),
+                );
+            }
+            Err(err) => {
+                self.ui_state
+                    .show_toast(format!("Wallpaper failed: {err}"), Duration::from_secs(3));
+            }
+        }
+        self.request_redraw();
+    }
+
+    pub(super) fn copy_active_image_to_clipboard(&mut self) {
+        let Some((width, height, rgba)) = self.export_active_rgba() else {
+            self.ui_state
+                .show_toast("No image loaded to copy", Duration::from_secs(2));
+            self.request_redraw();
+            return;
+        };
+        self.copy_rgba_to_clipboard(width, height, rgba, None);
+    }
+
+    pub(super) fn copy_rgba_to_clipboard(
+        &mut self,
+        width: u32,
+        height: u32,
+        rgba: Vec<u8>,
+        toast_override: Option<String>,
+    ) {
+        let seq = self.os_ops.copy_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        let latest_seq = Arc::clone(&self.os_ops.copy_seq);
+        let proxy = self.proxy.clone();
+        if let Err(err) = std::thread::Builder::new()
+            .name("quicklime-clipboard-encode".to_owned())
+            .spawn(move || {
+                if latest_seq.load(Ordering::SeqCst) != seq {
+                    return;
+                }
+                let encoded = (|| -> Result<(Vec<u8>, Vec<u8>), String> {
+                    let png_bytes = platform::encode_rgba_to_png(width, height, &rgba)?;
+                    let dib_bytes = platform::rgba_to_dib24(width, height, &rgba)?;
+                    Ok((png_bytes, dib_bytes))
+                })();
+                if latest_seq.load(Ordering::SeqCst) == seq {
+                    let _ = proxy.send_event(AppEvent::ClipboardEncoded(Box::new(
+                        ClipboardEncodedResult {
+                            seq,
+                            width,
+                            height,
+                            toast_override,
+                            payload: encoded,
+                        },
+                    )));
+                }
+            })
+        {
+            self.ui_state
+                .show_toast(format!("Copy failed: {err}"), Duration::from_secs(3));
+            self.request_redraw();
+        }
+    }
+
+    pub(super) fn handle_clipboard_encoded(&mut self, result: ClipboardEncodedResult) {
+        if result.seq != self.os_ops.copy_seq.load(Ordering::SeqCst) {
+            return;
+        }
+        match result.payload.and_then(|(png_bytes, dib_bytes)| {
+            platform::publish_encoded_to_clipboard(self.owner_hwnd(), &png_bytes, &dib_bytes)
+        }) {
+            Ok(()) => self.ui_state.show_toast(
+                result.toast_override.unwrap_or_else(|| {
+                    format!("Copied {}×{} to clipboard", result.width, result.height)
+                }),
+                Duration::from_secs(2),
+            ),
+            Err(err) => self
+                .ui_state
+                .show_toast(format!("Copy failed: {err}"), Duration::from_secs(3)),
+        }
+        self.request_redraw();
+    }
+
+    pub(super) fn paste_from_clipboard(&mut self) {
+        if !self.guard_unsaved(PendingUnsavedAction::PasteImage) {
+            return;
+        }
+        self.paste_from_clipboard_immediate();
+    }
+
+    pub(super) fn paste_from_clipboard_immediate(&mut self) {
+        match platform::read_from_clipboard() {
+            Ok(Some(ClipboardContent::Files(paths))) => {
+                if let Some(path) = paths.into_iter().find(|p| p.exists()) {
+                    self.open_path_immediate(path);
+                } else {
+                    self.ui_state.show_toast(
+                        "Clipboard file path no longer exists",
+                        Duration::from_secs(3),
+                    );
+                    self.request_redraw();
+                }
+            }
+            Ok(Some(ClipboardContent::Png(bytes))) => {
+                let source: Arc<dyn ImageSource> = Arc::new(MemorySource::from_encoded(
+                    "Clipboard",
+                    "clipboard.png",
+                    Some("png".to_string()),
+                    bytes,
+                ));
+                self.source.open_generation += 1;
+                self.ui_state.opening_label = None;
+                self.apply_opened_source(
+                    source,
+                    None,
+                    false,
+                    "Clipboard".to_owned(),
+                    None,
+                    None,
+                    0,
+                    "Clipboard image is empty.",
+                );
+                self.ui_state.source_kind = "Clipboard";
+                self.ui_state
+                    .show_toast("Pasted image from clipboard", Duration::from_secs(2));
+            }
+            Ok(Some(ClipboardContent::Rgba {
+                width,
+                height,
+                rgba,
+            })) => {
+                let decoded = Arc::new(DecodedImage {
+                    frames: vec![DecodedFrame {
+                        width,
+                        height,
+                        rgba: rgba.clone(),
+                        delay: Duration::from_millis(100),
+                    }],
+                    format_name: "Clipboard",
+                    loop_count: LoopCount::Infinite,
+                    is_multi_page: false,
+                    truncated_frames: false,
+                    metadata: ImageMetadata::default(),
+                    stream: None,
+                });
+                let source: Arc<dyn ImageSource> = Arc::new(MemorySource::from_rgba_buffer(
+                    "Clipboard",
+                    "clipboard.png",
+                    width,
+                    height,
+                    rgba,
+                ));
+                let next_id = SourceId(self.source.source_id.0 + 1);
+                if let Some(key) = cache_key_for(source.as_ref(), next_id, 0) {
+                    self.cache.insert(key, decoded);
+                }
+                self.source.open_generation += 1;
+                self.ui_state.opening_label = None;
+                self.apply_opened_source(
+                    source,
+                    None,
+                    false,
+                    "Clipboard".to_owned(),
+                    None,
+                    None,
+                    0,
+                    "Clipboard image is empty.",
+                );
+                self.ui_state.source_kind = "Clipboard";
+                self.ui_state.show_toast(
+                    format!("Pasted {width}×{height} from clipboard"),
+                    Duration::from_secs(2),
+                );
+            }
+            Ok(None) => {
+                self.ui_state.show_toast(
+                    "Clipboard has no supported image or file",
+                    Duration::from_secs(2),
+                );
+                self.request_redraw();
+            }
+            Err(err) => {
+                self.ui_state
+                    .show_toast(format!("Paste failed: {err}"), Duration::from_secs(3));
+                self.request_redraw();
+            }
+        }
+    }
+
+    pub(super) fn ensure_drag_temp_dir(&mut self) -> Result<PathBuf, String> {
+        if let Some(dir) = &self.os_ops.drag_temp_dir
+            && dir.is_dir()
+        {
+            return Ok(dir.clone());
+        }
+        let temp_root = std::env::temp_dir();
+        let pid = std::process::id();
+        let base_nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        for attempt in 0..16u128 {
+            let dir = temp_root.join(format!("quicklime_drag_{pid}_{}", base_nanos + attempt));
+            match std::fs::create_dir(&dir) {
+                Ok(()) => {
+                    self.os_ops.drag_temp_dir = Some(dir.clone());
+                    return Ok(dir);
+                }
+                Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(err) => return Err(format!("failed to create drag temp directory: {err}")),
+            }
+        }
+        Err("failed to allocate unique drag temp directory".to_string())
+    }
+
+    pub(super) fn allocate_drag_stage_path(
+        &mut self,
+        filename: &str,
+    ) -> Result<(PathBuf, PathBuf), String> {
+        let root = self.ensure_drag_temp_dir()?;
+        self.os_ops.drag_temp_seq += 1;
+        let sub = root.join(self.os_ops.drag_temp_seq.to_string());
+        std::fs::create_dir_all(&sub)
+            .map_err(|err| format!("failed to create drag stage subdirectory: {err}"))?;
+        Ok((sub.join(filename), sub))
+    }
+
+    pub(super) fn prepare_drag_out_file(&mut self) -> Result<DragOutFile, String> {
+        if self.edit.session.is_none()
+            && self
+                .edit
+                .anim_edit
+                .as_ref()
+                .is_some_and(|(_, s)| !s.current().is_identity() || self.edit.monochrome)
+        {
+            let (_, staged_file) = self.resolve_edited_anim_staged()?;
+            return Ok(DragOutFile::CachedAnim(staged_file));
+        }
+
+        let is_edited = self.edit.has_unsaved_edits();
+        if !is_edited && let Some(source) = &self.source.source {
+            if let Some(path) = source.entry_path(self.source.active_index)
+                && path.is_file()
+            {
+                return Ok(DragOutFile::Existing(path));
+            }
+
+            let raw_name = source
+                .entry_meta(self.source.active_index)
+                .map(|m| m.display_name)
+                .unwrap_or_else(|| "quicklime_image.png".to_string());
+            let filename = platform::sanitize_drag_filename(&raw_name, "quicklime_image.png");
+            if let Ok(bytes) = source.read_bytes(self.source.active_index) {
+                let (staged, stage_dir) = self.allocate_drag_stage_path(&filename)?;
+                std::fs::write(&staged, bytes)
+                    .map_err(|err| format!("failed to stage drag-out file: {err}"))?;
+                return Ok(DragOutFile::Staged {
+                    file: staged,
+                    stage_dir,
+                });
+            }
+        }
+
+        let (width, height, rgba) = self
+            .export_active_rgba()
+            .ok_or_else(|| "no decoded image available to drag out".to_string())?;
+        let png_bytes = platform::encode_rgba_to_png(width, height, &rgba)?;
+        let stage_name = self
+            .ui_state
+            .display_name
+            .as_deref()
+            .and_then(|n| Path::new(n).file_stem()?.to_str())
+            .map(|stem| {
+                platform::sanitize_drag_filename(&format!("{stem}.png"), "quicklime_image.png")
+            })
+            .unwrap_or_else(|| "quicklime_image.png".to_owned());
+        let (staged, stage_dir) = self.allocate_drag_stage_path(&stage_name)?;
+        std::fs::write(&staged, png_bytes)
+            .map_err(|err| format!("failed to stage drag-out PNG: {err}"))?;
+        Ok(DragOutFile::Staged {
+            file: staged,
+            stage_dir,
+        })
+    }
+
+    pub(super) fn run_drag_out(&mut self) {
+        match self.prepare_drag_out_file() {
+            Ok(drag_file) => {
+                let path = drag_file.path().to_path_buf();
+                self.os_ops.last_drag_out = Some((path.clone(), Instant::now()));
+                match platform::start_file_drag_out(&path) {
+                    Ok(DragOutOutcome::Copied) => {
+                        self.os_ops.last_drag_out = Some((path, Instant::now()));
+                        self.ui_state
+                            .show_toast("Dropped image copy", Duration::from_secs(2));
+                    }
+                    Ok(DragOutOutcome::Cancelled) => {
+                        self.os_ops.last_drag_out = None;
+                        if let DragOutFile::Staged { stage_dir, .. } = drag_file {
+                            let _ = std::fs::remove_dir_all(stage_dir);
+                        }
+                    }
+                    Err(err) => {
+                        self.os_ops.last_drag_out = None;
+                        if let DragOutFile::Staged { stage_dir, .. } = drag_file {
+                            let _ = std::fs::remove_dir_all(stage_dir);
+                        }
+                        self.ui_state
+                            .show_toast(format!("Drag out failed: {err}"), Duration::from_secs(3));
+                    }
+                }
+            }
+            Err(err) => {
+                self.ui_state
+                    .show_toast(format!("Drag out failed: {err}"), Duration::from_secs(3));
+            }
+        }
+
+        // OLE DoDragDrop swallows WM_LBUTTONUP inside its modal loop; release egui drag capture.
+        if let Some(egui_state) = &mut self.egui_state {
+            let pos = self
+                .camera
+                .last_cursor_pos
+                .and_then(|[x, y]| {
+                    self.window.as_ref().map(|w| {
+                        let scale = w.scale_factor() as f32;
+                        egui::pos2(x / scale, y / scale)
+                    })
+                })
+                .unwrap_or(egui::Pos2::ZERO);
+            let input = egui_state.egui_input_mut();
+            input.events.push(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            });
+            input.events.push(egui::Event::PointerGone);
+        }
+        self.request_redraw();
+    }
+
+    pub(super) fn open_file_dialog(&mut self) {
+        let all_supported: Vec<&str> = SUPPORTED_IMAGE_EXTENSIONS
+            .iter()
+            .chain(SUPPORTED_ARCHIVE_EXTENSIONS.iter())
+            .copied()
+            .collect();
+        let mut dialog = rfd::FileDialog::new()
+            .set_title("Open Image or Archive")
+            .add_filter("Images & Archives", &all_supported)
+            .add_filter("Supported Images", SUPPORTED_IMAGE_EXTENSIONS)
+            .add_filter("Archives (ZIP, 7z, RAR)", SUPPORTED_ARCHIVE_EXTENSIONS)
+            .add_filter("All Files", &["*"]);
+        if let Some(window) = &self.window {
+            dialog = dialog.set_parent(window.as_ref());
+        }
+        if let Some(path) = dialog.pick_file() {
+            self.open_path(path);
+        }
+    }
+
+    pub(super) fn has_file_op_in_flight(&self) -> bool {
+        self.os_ops.active_file_op_id.is_some()
+    }
+
+    pub(super) fn sync_undo_ui_state(&mut self) {
+        self.ui_state.undo_delete_name = self
+            .os_ops
+            .file_undo_stack
+            .peek()
+            .map(|record| record.display_name.clone());
+    }
+
+    pub(super) fn spawn_file_op_worker(
+        &mut self,
+        status_label: &'static str,
+        folder_dir: PathBuf,
+        task: impl FnOnce(SourceId) -> FileOpResultKind + Send + 'static,
+        on_panic: impl FnOnce() -> FileOpResultKind + Send + 'static,
+    ) -> Result<(), String> {
+        self.os_ops.next_file_op_id += 1;
+        let op_id = self.os_ops.next_file_op_id;
+        let source_id = self.source.source_id;
+        let proxy = self.proxy.clone();
+        self.os_ops.active_file_op_id = Some(op_id);
+        self.ui_state.file_op_label = Some(status_label);
+        self.request_redraw();
+
+        let spawn_res = std::thread::Builder::new()
+            .name("quicklime-file-op".to_owned())
+            .spawn(move || {
+                let kind = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    task(source_id)
+                })) {
+                    Ok(res) => res,
+                    Err(_) => on_panic(),
+                };
+                let _ = proxy.send_event(AppEvent::FileOpFinished(Box::new(FileOpOutcome {
+                    op_id,
+                    source_id,
+                    folder_dir,
+                    kind,
+                })));
+            });
+
+        if let Err(err) = spawn_res {
+            self.os_ops.active_file_op_id = None;
+            self.ui_state.file_op_label = None;
+            let msg = format!("File operation failed: {err}");
+            self.ui_state.show_toast(&msg, Duration::from_secs(3));
+            self.request_redraw();
+            return Err(msg);
+        }
+        Ok(())
+    }
+
+    pub(super) fn request_delete_active(&mut self, permanent: bool) {
+        if self.has_file_op_in_flight()
+            || self.ui_state.has_modal()
+            || self.ui_state.opening_label.is_some()
+            || self.ui_state.loading
+        {
+            return;
+        }
+        let Some(source) = &self.source.source else {
+            return;
+        };
+        if source.archive_format().is_some() {
+            self.ui_state.show_toast(
+                "Deleting images inside an archive is not supported",
+                Duration::from_secs(3),
+            );
+            self.request_redraw();
+            return;
+        }
+        if !source.capabilities().can_delete_entry {
+            self.ui_state.show_toast(
+                "Clipboard images are not backed by a file on disk",
+                Duration::from_secs(3),
+            );
+            self.request_redraw();
+            return;
+        }
+        if source.is_empty() {
+            return;
+        }
+
+        let Some(folder) = &self.source.active_folder else {
+            return;
+        };
+        let folder_dir = folder.dir_path().to_path_buf();
+        let index = self.source.active_index.min(folder.len().saturating_sub(1));
+        let Some(entry_id) = folder.entry_id(index) else {
+            return;
+        };
+        let Some(path) = folder.entry_path(index) else {
+            return;
+        };
+        let revision = folder.entry_revision(index);
+        let meta = folder.entry_meta(index);
+        let display_name = meta
+            .as_ref()
+            .map(|m| m.display_name.clone())
+            .unwrap_or_else(|| path.display().to_string());
+        let file_size = meta.and_then(|m| m.byte_size);
+
+        if permanent {
+            self.ui_state.delete_confirm = Some(DeleteConfirmState {
+                entry_id,
+                expected_revision: revision,
+                path,
+                display_name,
+                file_size,
+                reason: PermanentDeleteReason::ExplicitShiftDelete,
+                request_focus: true,
+            });
+            self.request_redraw();
+            return;
+        }
+
+        let panic_id = entry_id.clone();
+        let panic_path = path.clone();
+        let panic_name = display_name.clone();
+        let _ = self.spawn_file_op_worker(
+            "Deleting...",
+            folder_dir,
+            move |_| {
+                let result = platform::move_to_recycle_bin(&path);
+                FileOpResultKind::Recycle {
+                    entry_id,
+                    revision,
+                    path,
+                    display_name,
+                    file_size,
+                    result,
+                }
+            },
+            move || FileOpResultKind::Recycle {
+                entry_id: panic_id,
+                revision,
+                path: panic_path,
+                display_name: panic_name,
+                file_size,
+                result: Err("unexpected internal error during Recycle Bin delete".to_owned()),
+            },
+        );
+    }
+
+    pub(super) fn confirm_permanent_delete(&mut self) {
+        let Some(confirm) = self.ui_state.delete_confirm.take() else {
+            return;
+        };
+        if self.has_file_op_in_flight() {
+            return;
+        }
+        let Some(folder) = &self.source.active_folder else {
+            self.request_redraw();
+            return;
+        };
+        if folder.index_of(&confirm.entry_id).is_none() {
+            self.ui_state.show_toast(
+                format!("{} is no longer in the active folder", confirm.display_name),
+                Duration::from_secs(3),
+            );
+            self.request_redraw();
+            return;
+        }
+
+        let folder_dir = folder.dir_path().to_path_buf();
+        let entry_id = confirm.entry_id;
+        let expected_revision = confirm.expected_revision;
+        let path = confirm.path;
+        let display_name = confirm.display_name;
+        let panic_id = entry_id.clone();
+        let panic_name = display_name.clone();
+        let _ = self.spawn_file_op_worker(
+            "Deleting...",
+            folder_dir,
+            move |_| {
+                let result = delete_permanently_if_revision_matches(&path, expected_revision);
+                FileOpResultKind::PermanentDelete {
+                    entry_id,
+                    display_name,
+                    result,
+                }
+            },
+            move || FileOpResultKind::PermanentDelete {
+                entry_id: panic_id,
+                display_name: panic_name,
+                result: Err("unexpected internal error during permanent delete".to_owned()),
+            },
+        );
+    }
+
+    pub(super) fn request_restore_last_deleted(&mut self) {
+        if self.has_file_op_in_flight()
+            || self.ui_state.has_modal()
+            || self.ui_state.opening_label.is_some()
+        {
+            return;
+        }
+        let Some(folder) = &self.source.active_folder else {
+            return;
+        };
+        let folder_dir = folder.dir_path().to_path_buf();
+        let Some(record) = self.os_ops.file_undo_stack.pop() else {
+            self.ui_state
+                .show_toast("Nothing to restore", Duration::from_secs(2));
+            self.request_redraw();
+            return;
+        };
+        self.sync_undo_ui_state();
+
+        let fallback_spawn = record.clone();
+        let fallback_panic = record.clone();
+        if self
+            .spawn_file_op_worker(
+                "Restoring...",
+                folder_dir,
+                move |_| {
+                    let result = platform::restore_from_recycle_bin(&record.recycled);
+                    FileOpResultKind::Restore { record, result }
+                },
+                move || FileOpResultKind::Restore {
+                    record: fallback_panic,
+                    result: Err(RestoreError::Other(
+                        "unexpected internal error during restore".to_owned(),
+                    )),
+                },
+            )
+            .is_err()
+        {
+            self.os_ops.file_undo_stack.push(fallback_spawn);
+            self.sync_undo_ui_state();
+        }
+    }
+
+    pub(super) fn request_open_rename_modal(&mut self) {
+        if self.has_file_op_in_flight()
+            || self.ui_state.has_modal()
+            || self.ui_state.opening_label.is_some()
+            || self.ui_state.loading
+        {
+            return;
+        }
+        let Some(source) = &self.source.source else {
+            return;
+        };
+        if source.archive_format().is_some() {
+            self.ui_state.show_toast(
+                "Renaming images inside an archive is not supported",
+                Duration::from_secs(3),
+            );
+            self.request_redraw();
+            return;
+        }
+        if !source.capabilities().can_rename_entry {
+            self.ui_state.show_toast(
+                "Clipboard images are not backed by a file on disk",
+                Duration::from_secs(3),
+            );
+            self.request_redraw();
+            return;
+        }
+        let Some(folder) = &self.source.active_folder else {
+            return;
+        };
+        if folder.is_empty() {
+            return;
+        }
+        let index = self.source.active_index.min(folder.len().saturating_sub(1));
+        let Some(entry_id) = folder.entry_id(index) else {
+            return;
+        };
+        let Some(old_path) = folder.entry_path(index) else {
+            return;
+        };
+        let expected_revision = folder.entry_revision(index);
+        let old_name = folder
+            .entry_meta(index)
+            .map(|m| m.display_name)
+            .or_else(|| {
+                old_path
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .map(str::to_owned)
+            })
+            .unwrap_or_default();
+
+        self.ui_state.rename_prompt = Some(RenameState {
+            entry_id,
+            expected_revision,
+            old_path,
+            new_name: old_name.clone(),
+            old_name,
+            error_message: None,
+            request_focus: true,
+        });
+        self.request_redraw();
+    }
+
+    pub(super) fn submit_rename(&mut self, raw_new_name: String) {
+        if self.has_file_op_in_flight() {
+            return;
+        }
+        let Some(rename) = self.ui_state.rename_prompt.as_ref().cloned() else {
+            return;
+        };
+        let validated = match validate_rename_filename(&raw_new_name) {
+            Ok(name) => name,
+            Err(err) => {
+                if let Some(rp) = &mut self.ui_state.rename_prompt {
+                    rp.error_message = Some(err);
+                    rp.request_focus = true;
+                }
+                self.request_redraw();
+                return;
+            }
+        };
+
+        if validated == rename.old_name {
+            self.ui_state.rename_prompt = None;
+            self.request_redraw();
+            return;
+        }
+
+        let Some(parent) = rename.old_path.parent() else {
+            if let Some(rp) = &mut self.ui_state.rename_prompt {
+                rp.error_message = Some("Cannot determine parent folder.".to_owned());
+            }
+            self.request_redraw();
+            return;
+        };
+        let new_path = parent.join(&validated);
+
+        let is_case_only_windows =
+            cfg!(windows) && rename.old_name.eq_ignore_ascii_case(&validated);
+        if !is_case_only_windows && std::fs::symlink_metadata(&new_path).is_ok() {
+            if let Some(rp) = &mut self.ui_state.rename_prompt {
+                rp.error_message = Some(format!("A file named \"{validated}\" already exists."));
+                rp.request_focus = true;
+            }
+            self.request_redraw();
+            return;
+        }
+
+        let Some(folder) = &self.source.active_folder else {
+            self.ui_state.rename_prompt = None;
+            self.request_redraw();
+            return;
+        };
+        let folder_dir = folder.dir_path().to_path_buf();
+        let old_id = rename.entry_id;
+        let old_key = CacheKey {
+            source_id: self.source.source_id,
+            entry_id: old_id.clone(),
+            revision: rename.expected_revision,
+        };
+        let expected_rev = rename.expected_revision;
+        let old_path = rename.old_path;
+        let new_name_worker = validated.clone();
+        let panic_id = old_id.clone();
+        let panic_key = old_key.clone();
+        let panic_name = validated;
+
+        let _ = self.spawn_file_op_worker(
+            "Renaming...",
+            folder_dir,
+            move |_| {
+                let result = rename_file_if_revision_matches(&old_path, expected_rev, &new_path)
+                    .map(|()| new_path);
+                FileOpResultKind::Rename {
+                    old_id,
+                    old_key,
+                    new_name: new_name_worker,
+                    result,
+                }
+            },
+            move || FileOpResultKind::Rename {
+                old_id: panic_id,
+                old_key: panic_key,
+                new_name: panic_name,
+                result: Err("unexpected internal error during rename".to_owned()),
+            },
+        );
+    }
+
+    pub(super) fn reveal_active_in_explorer(&mut self) {
+        let target = self
+            .ui_state
+            .active_path
+            .as_deref()
+            .or(self.source.active_archive_path.as_deref());
+        let Some(path) = target else {
+            self.ui_state
+                .show_toast("No file on disk to reveal", Duration::from_secs(2));
+            self.request_redraw();
+            return;
+        };
+        if let Err(err) = platform::reveal_in_explorer(path) {
+            self.ui_state.show_toast(err, Duration::from_secs(3));
+            self.request_redraw();
+        }
+    }
+
+    pub(super) fn update_windows_integration_feedback(
+        &mut self,
+        res: Result<(), String>,
+        success_msg: &'static str,
+    ) {
+        let status = platform::query_windows_integration_status();
+        if let Some(integ) = &mut self.ui_state.windows_integration {
+            integ.status = status;
+            match res {
+                Ok(()) => {
+                    integ.status_message = Some(success_msg.to_owned());
+                    integ.error_message = None;
+                }
+                Err(err) => {
+                    integ.error_message = Some(err);
+                    integ.status_message = None;
+                }
+            }
+        }
+        self.request_redraw();
+    }
+
+    pub(super) fn handle_file_op_finished(&mut self, outcome: FileOpOutcome) {
+        if self.os_ops.active_file_op_id == Some(outcome.op_id) {
+            self.os_ops.active_file_op_id = None;
+            self.ui_state.file_op_label = None;
+        }
+        let same_source = outcome.source_id == self.source.source_id;
+        let same_folder = self
+            .source
+            .active_folder
+            .as_ref()
+            .is_some_and(|f| dirs_match(f.dir_path(), &outcome.folder_dir));
+        if same_source || same_folder {
+            self.apply_file_op_outcome(outcome, same_source);
+        }
+
+        if self.source.folder_rescan_pending && !self.has_file_op_in_flight() {
+            self.start_folder_rescan_if_ready();
+        }
+        self.request_redraw();
+    }
+
+    fn apply_file_op_outcome(&mut self, outcome: FileOpOutcome, same_source: bool) {
+        match outcome.kind {
+            FileOpResultKind::Recycle {
+                entry_id,
+                revision,
+                path,
+                display_name,
+                file_size,
+                result,
+            } => match result {
+                Ok(RecycleOutcome::Recycled(recycled)) => {
+                    self.os_ops.file_undo_stack.push(DeletedFileRecord {
+                        entry_id: entry_id.clone(),
+                        display_name: display_name.clone(),
+                        recycled,
+                    });
+                    self.sync_undo_ui_state();
+                    self.reconcile_entry_removed(&entry_id, &path);
+                    self.ui_state.show_undo_toast(
+                        format!("Moved {display_name} to Recycle Bin"),
+                        Duration::from_secs(4),
+                    );
+                }
+                Ok(RecycleOutcome::RecycledWithoutRestoreId) => {
+                    self.reconcile_entry_removed(&entry_id, &path);
+                    self.ui_state.show_toast(
+                        format!(
+                            "Moved {display_name} to Recycle Bin (restore from Windows Recycle Bin)"
+                        ),
+                        Duration::from_secs(4),
+                    );
+                }
+                Ok(RecycleOutcome::NotRecyclable(reason)) => {
+                    if same_source && !self.ui_state.has_modal() {
+                        self.ui_state.delete_confirm = Some(DeleteConfirmState {
+                            entry_id,
+                            expected_revision: revision,
+                            path,
+                            display_name,
+                            file_size,
+                            reason: PermanentDeleteReason::RecycleBinUnavailable(reason),
+                            request_focus: true,
+                        });
+                    } else {
+                        self.ui_state.show_toast(
+                            format!("{display_name} was not deleted: {reason}"),
+                            Duration::from_secs(3),
+                        );
+                    }
+                }
+                Err(err) => {
+                    self.ui_state
+                        .show_toast(format!("Delete failed: {err}"), Duration::from_secs(3));
+                }
+            },
+            FileOpResultKind::PermanentDelete {
+                entry_id,
+                display_name,
+                result,
+            } => match result {
+                Ok(()) => {
+                    let dummy_path = match &entry_id {
+                        EntryId::FilePath(p) => p.as_path(),
+                        _ => std::path::Path::new(""),
+                    };
+                    let resolved_id = self
+                        .source
+                        .active_folder
+                        .as_ref()
+                        .and_then(|f| f.entry_id_matching_path(&entry_id, dummy_path))
+                        .unwrap_or_else(|| entry_id.clone());
+                    self.cache.remove_entry(self.source.source_id, &resolved_id);
+                    self.reconcile_entry_removed(&resolved_id, dummy_path);
+                    self.ui_state.show_toast(
+                        format!("Permanently deleted {display_name}"),
+                        Duration::from_secs(3),
+                    );
+                }
+                Err(err) => {
+                    self.ui_state.show_toast(
+                        format!("Permanent delete failed: {err}"),
+                        Duration::from_secs(3),
+                    );
+                }
+            },
+            FileOpResultKind::Restore { record, result } => match result {
+                Ok(restored_path) => {
+                    let Some(folder) = self.source.active_folder.clone() else {
+                        return;
+                    };
+                    match folder.with_restored_file(&restored_path) {
+                        Ok((updated, restored_index)) => {
+                            let updated_arc = Arc::new(updated);
+                            let source: Arc<dyn ImageSource> = updated_arc.clone();
+                            self.source.active_folder = Some(updated_arc);
+                            self.ui_state
+                                .update_entries_preserving_filter(source.entry_summaries());
+                            self.source.source = Some(source);
+                            self.select_entry(restored_index);
+                            self.ui_state.show_toast(
+                                format!("Restored {}", record.display_name),
+                                Duration::from_secs(2),
+                            );
+                        }
+                        Err(err) => {
+                            self.ui_state.show_toast(
+                                format!("Restored file could not be loaded: {err}"),
+                                Duration::from_secs(3),
+                            );
+                        }
+                    }
+                }
+                Err(RestoreError::NotFoundInRecycleBin(msg)) => {
+                    self.ui_state.show_toast(
+                        format!("Cannot restore {}: {msg}", record.display_name),
+                        Duration::from_secs(3),
+                    );
+                }
+                Err(RestoreError::Collision(msg)) | Err(RestoreError::Other(msg)) => {
+                    let display_name = record.display_name.clone();
+                    self.os_ops.file_undo_stack.push(record);
+                    self.sync_undo_ui_state();
+                    self.ui_state.show_toast(
+                        format!("Cannot restore {display_name}: {msg}"),
+                        Duration::from_secs(3),
+                    );
+                }
+            },
+            FileOpResultKind::Rename {
+                old_id,
+                old_key,
+                new_name,
+                result,
+            } => match result {
+                Ok(new_path) => {
+                    self.ui_state.rename_prompt = None;
+                    let Some(folder) = self.source.active_folder.clone() else {
+                        return;
+                    };
+                    let old_len = folder.len();
+                    let old_idx = folder.index_of(&old_id).unwrap_or(self.source.active_index);
+                    match folder.with_renamed_file(&old_id, &new_path) {
+                        Ok((updated, maybe_new_idx)) => {
+                            let updated_arc = Arc::new(updated);
+                            let source: Arc<dyn ImageSource> = updated_arc.clone();
+                            self.source.active_folder = Some(updated_arc.clone());
+                            self.ui_state
+                                .update_entries_preserving_filter(source.entry_summaries());
+                            self.source.source = Some(source);
+
+                            if let Some(new_idx) = maybe_new_idx {
+                                if let Some(new_key) = cache_key_for(
+                                    updated_arc.as_ref(),
+                                    self.source.source_id,
+                                    new_idx,
+                                ) {
+                                    self.cache.rename_entry(&old_key, new_key);
+                                }
+                                self.select_entry(new_idx);
+                            } else {
+                                self.cache.remove_entry(self.source.source_id, &old_id);
+                                if let Some(next_idx) = next_index_after_delete(old_idx, old_len) {
+                                    self.select_entry(next_idx);
+                                } else {
+                                    self.enter_empty_folder_state();
+                                }
+                            }
+                            self.ui_state.show_toast(
+                                format!("Renamed to {new_name}"),
+                                Duration::from_secs(2),
+                            );
+                        }
+                        Err(err) => {
+                            self.ui_state.show_toast(
+                                format!("Renamed file could not be reloaded: {err}"),
+                                Duration::from_secs(3),
+                            );
+                        }
+                    }
+                }
+                Err(err) => {
+                    if let Some(rp) = &mut self.ui_state.rename_prompt {
+                        rp.error_message = Some(err);
+                        rp.request_focus = true;
+                    } else {
+                        self.ui_state
+                            .show_toast(format!("Rename failed: {err}"), Duration::from_secs(3));
+                    }
+                }
+            },
+        }
+    }
+}
+
+fn rename_file_if_revision_matches(
+    old_path: &Path,
+    expected: EntryRevision,
+    new_path: &Path,
+) -> Result<(), String> {
+    let sym = std::fs::symlink_metadata(old_path)
+        .map_err(|err| format!("failed to inspect {}: {err}", old_path.display()))?;
+    if sym.is_dir() || std::fs::metadata(old_path).is_ok_and(|m| m.is_dir()) {
+        return Err(format!(
+            "refusing to rename directory: {}",
+            old_path.display()
+        ));
+    }
+    let meta = std::fs::metadata(old_path).unwrap_or(sym);
+    let current = EntryRevision {
+        byte_size: meta.len(),
+        modified: meta.modified().ok(),
+    };
+    if current != expected {
+        return Err("file changed on disk while rename was open; cancelled".to_owned());
+    }
+    platform::rename_file_no_replace(old_path, new_path)
+}
+
+fn delete_permanently_if_revision_matches(
+    path: &Path,
+    expected: EntryRevision,
+) -> Result<(), String> {
+    let meta = std::fs::symlink_metadata(path)
+        .map_err(|err| format!("failed to inspect {}: {err}", path.display()))?;
+    if meta.is_dir() || std::fs::metadata(path).is_ok_and(|m| m.is_dir()) {
+        return Err(format!("refusing to delete directory: {}", path.display()));
+    }
+    if !meta.is_file() && !meta.file_type().is_symlink() {
+        return Err(format!("file does not exist: {}", path.display()));
+    }
+    let current = EntryRevision {
+        byte_size: meta.len(),
+        modified: meta.modified().ok(),
+    };
+    if current != expected {
+        return Err(
+            "file changed on disk while confirmation was open; permanent delete cancelled"
+                .to_owned(),
+        );
+    }
+    platform::delete_permanently(path)
+}
+
+pub(super) fn should_ignore_self_drop(
+    dropped: &Path,
+    last_drag_out: Option<&(PathBuf, Instant)>,
+    drag_temp_dir: Option<&Path>,
+    now: Instant,
+) -> bool {
+    if let Some(root) = drag_temp_dir {
+        let norm_dropped = archive_password_key(&absolutize_path(dropped));
+        let norm_root = archive_password_key(&absolutize_path(root));
+        if norm_dropped.starts_with(norm_root) {
+            return true;
+        }
+    }
+
+    if let Some((dragged, at)) = last_drag_out
+        && now.saturating_duration_since(*at) < Duration::from_millis(500)
+        && paths_match(dropped, dragged)
+    {
+        return true;
+    }
+
+    false
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+    use std::time::{Duration, Instant};
+
+    use super::should_ignore_self_drop;
+
+    #[test]
+    fn self_drop_guard_suppresses_immediate_matching_and_staged_drops() {
+        let now = Instant::now();
+        let dragged = PathBuf::from(r"C:\Pictures\Page01.png");
+        let recent = (dragged.clone(), now);
+
+        assert!(should_ignore_self_drop(
+            &PathBuf::from(r"c:\pictures\page01.png"),
+            Some(&recent),
+            None,
+            now + Duration::from_millis(100),
+        ));
+        assert!(!should_ignore_self_drop(
+            &dragged,
+            Some(&recent),
+            None,
+            now + Duration::from_millis(600),
+        ));
+        assert!(!should_ignore_self_drop(
+            &PathBuf::from(r"C:\Pictures\Other.png"),
+            Some(&recent),
+            None,
+            now + Duration::from_millis(50),
+        ));
+
+        let stage_root = PathBuf::from(r"C:\Temp\quicklime_drag_123");
+        assert!(should_ignore_self_drop(
+            &PathBuf::from(r"c:\temp\quicklime_drag_123\1\page.png"),
+            None,
+            Some(&stage_root),
+            now + Duration::from_secs(10),
+        ));
+    }
+
+    #[test]
+    fn permanent_delete_aborts_if_file_changed_while_modal_open() {
+        let unique = format!(
+            "quicklime_perm_rev_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        let dir = std::env::temp_dir().join(unique);
+        std::fs::create_dir_all(&dir).expect("create temp dir");
+        let file = dir.join("target.png");
+        std::fs::write(&file, b"original-bytes").expect("write original");
+        let meta = std::fs::metadata(&file).expect("stat original");
+        let expected = crate::source::EntryRevision {
+            byte_size: meta.len(),
+            modified: meta.modified().ok(),
+        };
+
+        std::fs::write(&file, b"replaced-with-newer-contents").expect("replace file");
+        let res = super::delete_permanently_if_revision_matches(&file, expected);
+        assert!(res.is_err(), "modified file must not be deleted");
+        assert!(file.exists(), "replacement file must remain on disk");
+
+        let dir_res = super::delete_permanently_if_revision_matches(
+            &dir,
+            crate::source::EntryRevision::default(),
+        );
+        assert!(dir_res.is_err(), "directory paths must be rejected");
+        assert!(dir.is_dir(), "directory must remain intact");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}
