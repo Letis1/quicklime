@@ -518,11 +518,14 @@ fn classify_fs_read_error(path: &Path, err: &std::io::Error) -> SourceError {
     }
 }
 
-pub(crate) fn read_bytes_with_limit(path: &Path, max_bytes: u64) -> Result<Vec<u8>, SourceError> {
+pub(crate) fn read_bytes_and_revision_with_limit(
+    path: &Path,
+    max_bytes: u64,
+) -> Result<(Vec<u8>, EntryRevision), SourceError> {
     let mut delays_ms = [40u64, 80, 160].into_iter();
 
     loop {
-        let attempt_res = (|| -> std::io::Result<Result<Vec<u8>, SourceError>> {
+        let attempt_res = (|| -> std::io::Result<Result<(Vec<u8>, EntryRevision), SourceError>> {
             let file = std::fs::File::open(path)?;
             let meta = file.metadata()?;
             if meta.len() > max_bytes {
@@ -533,6 +536,7 @@ pub(crate) fn read_bytes_with_limit(path: &Path, max_bytes: u64) -> Result<Vec<u
                     max_bytes / (1024 * 1024)
                 ))));
             }
+            let modified = meta.modified().ok();
             let cap = (meta.len() as usize).min(max_bytes as usize);
             let mut buf = Vec::with_capacity(cap);
             file.take(max_bytes.saturating_add(1))
@@ -544,7 +548,11 @@ pub(crate) fn read_bytes_with_limit(path: &Path, max_bytes: u64) -> Result<Vec<u
                     max_bytes / (1024 * 1024)
                 ))));
             }
-            Ok(Ok(buf))
+            let revision = EntryRevision {
+                byte_size: buf.len() as u64,
+                modified,
+            };
+            Ok(Ok((buf, revision)))
         })();
 
         match attempt_res {
@@ -560,6 +568,10 @@ pub(crate) fn read_bytes_with_limit(path: &Path, max_bytes: u64) -> Result<Vec<u
             }
         }
     }
+}
+
+pub(crate) fn read_bytes_with_limit(path: &Path, max_bytes: u64) -> Result<Vec<u8>, SourceError> {
+    read_bytes_and_revision_with_limit(path, max_bytes).map(|(bytes, _)| bytes)
 }
 
 fn names_match(a: &OsStr, b: &OsStr) -> bool {

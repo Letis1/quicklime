@@ -607,6 +607,65 @@ struct OverlayPatch {
     bind_group: wgpu::BindGroup,
 }
 
+struct TileUploadSpec {
+    tx: u32,
+    ty: u32,
+    tile_w: u32,
+    tile_h: u32,
+    apron_l: u32,
+    apron_t: u32,
+    copy_x0: u32,
+    copy_y0: u32,
+    copy_w: u32,
+    copy_h: u32,
+    mips: u32,
+    est_vram: usize,
+}
+
+fn compute_tile_upload_spec(
+    tiled: &TiledImageState,
+    img_w: u32,
+    img_h: u32,
+    gx: u32,
+    gy: u32,
+    lod: u32,
+) -> TileUploadSpec {
+    let tx = gx * tiled.tile_step;
+    let ty = gy * tiled.tile_step;
+    let tile_w = (img_w - tx).min(tiled.tile_step);
+    let tile_h = (img_h - ty).min(tiled.tile_step);
+    let apron_t = ty.min(tiled.apron);
+    let apron_b = (img_h - (ty + tile_h)).min(tiled.apron);
+    let apron_l = tx.min(tiled.apron);
+    let apron_r = (img_w - (tx + tile_w)).min(tiled.apron);
+    let copy_x0 = tx - apron_l;
+    let copy_y0 = ty - apron_t;
+    let copy_w = apron_l + tile_w + apron_r;
+    let copy_h = apron_t + tile_h + apron_b;
+
+    let est_tex_w = copy_w.div_ceil(lod).max(1);
+    let est_tex_h = copy_h.div_ceil(lod).max(1);
+    let est_base = (est_tex_w as usize) * (est_tex_h as usize) * 4;
+    let max_mips = tiled.max_tile_mips.saturating_sub(lod.ilog2()).max(1);
+    let mips = (est_tex_w.min(est_tex_h).ilog2() + 1).min(max_mips);
+    let est_vram = est_base + if mips > 1 { est_base / 3 } else { 0 };
+
+    TileUploadSpec {
+        tx,
+        ty,
+        tile_w,
+        tile_h,
+        apron_l,
+        apron_t,
+        copy_x0,
+        copy_y0,
+        copy_w,
+        copy_h,
+        mips,
+        est_vram,
+    }
+}
+
 /// Renders the active image inside the unobstructed central viewport rectangle.
 pub struct ViewportRenderer {
     pipeline: wgpu::RenderPipeline,
@@ -626,6 +685,8 @@ pub struct ViewportRenderer {
     overview_scale: f32,
     #[cfg(test)]
     max_texture_dim_override: Option<u32>,
+    #[cfg(test)]
+    tile_vram_budget_override: Option<usize>,
 }
 
 impl ViewportRenderer {
@@ -811,12 +872,19 @@ impl ViewportRenderer {
             overview_scale: 1.0,
             #[cfg(test)]
             max_texture_dim_override: None,
+            #[cfg(test)]
+            tile_vram_budget_override: None,
         }
     }
 
     #[cfg(test)]
     pub fn set_max_texture_dim_override(&mut self, limit: Option<u32>) {
         self.max_texture_dim_override = limit;
+    }
+
+    #[cfg(test)]
+    pub fn set_tile_vram_budget_override(&mut self, budget: Option<usize>) {
+        self.tile_vram_budget_override = budget;
     }
 
     #[cfg(test)]
@@ -829,6 +897,23 @@ impl ViewportRenderer {
     #[cfg(test)]
     pub fn loaded_tile_count(&self) -> usize {
         self.tiled.as_ref().map_or(0, |t| t.loaded.len())
+    }
+
+    #[cfg(test)]
+    pub fn loaded_tile_bytes(&self) -> usize {
+        self.tiled.as_ref().map_or(0, |t| t.loaded_bytes)
+    }
+
+    fn effective_tile_vram_budget(&self) -> usize {
+        #[cfg(test)]
+        {
+            self.tile_vram_budget_override
+                .unwrap_or(TILE_CACHE_VRAM_BUDGET_BYTES)
+        }
+        #[cfg(not(test))]
+        {
+            TILE_CACHE_VRAM_BUDGET_BYTES
+        }
     }
 
     fn effective_max_dim(&self, device: &wgpu::Device) -> u32 {
@@ -1339,20 +1424,10 @@ impl ViewportRenderer {
                 (raw_tl_x, raw_tl_y)
             };
 
+            let vram_budget = self.effective_tile_vram_budget();
             if use_tiles && let Some(tiled) = &mut self.tiled {
                 let img_w = self.image_size[0];
                 let img_h = self.image_size[1];
-                let lod = if tiled.apron >= 16 && tiled.tile_step >= 1024 {
-                    if transform.zoom >= 0.5 {
-                        1
-                    } else if transform.zoom >= 0.25 {
-                        2
-                    } else {
-                        4
-                    }
-                } else {
-                    1
-                };
 
                 let img_vis_min_x = ((0.0 - tl_x) / transform.zoom).max(0.0);
                 let img_vis_max_x = ((vp_w - tl_x) / transform.zoom).min(img_w as f32);
@@ -1364,6 +1439,13 @@ impl ViewportRenderer {
                 let mut uploaded_bytes = 0usize;
                 let mut uploaded_count = 0usize;
 
+                struct VisibleTile {
+                    gx: u32,
+                    gy: u32,
+                    scissor: [u32; 4],
+                    dist_sq: f32,
+                }
+                let mut visible = Vec::new();
                 if img_vis_max_x > img_vis_min_x && img_vis_max_y > img_vis_min_y {
                     let gx0 = ((img_vis_min_x.floor() as u32) / tiled.tile_step).min(tiled.cols);
                     let gx1 =
@@ -1371,6 +1453,8 @@ impl ViewportRenderer {
                     let gy0 = ((img_vis_min_y.floor() as u32) / tiled.tile_step).min(tiled.rows);
                     let gy1 =
                         ((img_vis_max_y.ceil() as u32).div_ceil(tiled.tile_step)).min(tiled.rows);
+                    let vp_cx = vp_w * 0.5;
+                    let vp_cy = vp_h * 0.5;
 
                     for gy in gy0..gy1 {
                         let ty = gy * tiled.tile_step;
@@ -1382,6 +1466,7 @@ impl ViewportRenderer {
                         if sc_y1 <= sc_y0 {
                             continue;
                         }
+                        let tile_cy = (s_min_y + s_max_y) * 0.5 - vp_cy;
 
                         for gx in gx0..gx1 {
                             let tx = gx * tiled.tile_step;
@@ -1393,138 +1478,194 @@ impl ViewportRenderer {
                             if sc_x1 <= sc_x0 {
                                 continue;
                             }
-
-                            let key = (gx, gy, lod);
-                            if !tiled.loaded.contains_key(&key) {
-                                let apron_t = ty.min(tiled.apron);
-                                let apron_b = (img_h - (ty + tile_h)).min(tiled.apron);
-                                let apron_l = tx.min(tiled.apron);
-                                let apron_r = (img_w - (tx + tile_w)).min(tiled.apron);
-                                let copy_x0 = tx - apron_l;
-                                let copy_y0 = ty - apron_t;
-                                let copy_w = apron_l + tile_w + apron_r;
-                                let copy_h = apron_t + tile_h + apron_b;
-
-                                let est_tex_w = copy_w.div_ceil(lod).max(1);
-                                let est_tex_h = copy_h.div_ceil(lod).max(1);
-                                let est_base = (est_tex_w as usize) * (est_tex_h as usize) * 4;
-                                let max_mips =
-                                    tiled.max_tile_mips.saturating_sub(lod.ilog2()).max(1);
-                                let mips = (est_tex_w.min(est_tex_h).ilog2() + 1).min(max_mips);
-                                let est_vram = est_base + if mips > 1 { est_base / 3 } else { 0 };
-
-                                if uploaded_count > 0
-                                    && uploaded_bytes.saturating_add(est_vram)
-                                        > TILE_UPLOAD_BUDGET_PER_FRAME_BYTES
-                                {
-                                    needs_more_tiles = true;
-                                    continue;
-                                }
-
-                                let (tex_w, tex_h, tile_rgba) = extract_tile_rgba(
-                                    img_w,
-                                    img_h,
-                                    &tiled.source.rgba,
-                                    copy_x0,
-                                    copy_y0,
-                                    copy_w,
-                                    copy_h,
-                                    lod,
-                                );
-                                let tile_tex = Self::alloc_rgba_texture(
-                                    device,
-                                    "viewport_tile_texture",
-                                    tex_w,
-                                    tex_h,
-                                    mips,
-                                );
-                                Self::write_mip_level(
-                                    queue, &tile_tex, 0, tex_w, tex_h, &tile_rgba,
-                                );
-                                if mips > 1 {
-                                    Self::generate_mips(
-                                        &self.mipmap_pipeline,
-                                        &self.mipmap_bind_group_layout,
-                                        device,
-                                        encoder,
-                                        &tile_tex,
-                                        mips,
-                                    );
-                                }
-                                let tile_view =
-                                    tile_tex.create_view(&wgpu::TextureViewDescriptor::default());
-                                let tile_uniform = device.create_buffer(&wgpu::BufferDescriptor {
-                                    label: Some("viewport_tile_uniforms"),
-                                    size: std::mem::size_of::<ViewportUniforms>() as u64,
-                                    usage: wgpu::BufferUsages::UNIFORM
-                                        | wgpu::BufferUsages::COPY_DST,
-                                    mapped_at_creation: false,
-                                });
-                                let tile_bg = Self::create_bind_group(
-                                    device,
-                                    &self.bind_group_layout,
-                                    &tile_uniform,
-                                    &tile_view,
-                                    &self.linear_sampler,
-                                    &self.nearest_sampler,
-                                );
-
-                                tiled.loaded.insert(
-                                    key,
-                                    CachedGpuTile {
-                                        origin: [tx, ty],
-                                        size: [tile_w, tile_h],
-                                        apron: [apron_l, apron_t],
-                                        lod,
-                                        vram_bytes: est_vram,
-                                        last_used_frame: current_frame,
-                                        _texture: tile_tex,
-                                        uniform_buffer: tile_uniform,
-                                        bind_group: tile_bg,
-                                    },
-                                );
-                                tiled.loaded_bytes += est_vram;
-                                uploaded_bytes += est_vram;
-                                uploaded_count += 1;
-                            }
-
-                            if let Some(tile) = tiled.loaded.get_mut(&key) {
-                                tile.last_used_frame = current_frame;
-                                let tile_uniforms = ViewportUniforms {
-                                    viewport_size: [vp_w, vp_h],
-                                    image_size: [
-                                        self.image_size[0] as f32,
-                                        self.image_size[1] as f32,
-                                    ],
-                                    pan_offset: transform.pan_offset,
-                                    zoom: transform.zoom,
-                                    flags: base_flags | 8u32,
-                                    tile_origin: [tile.origin[0] as f32, tile.origin[1] as f32],
-                                    tile_size: [tile.size[0] as f32, tile.size[1] as f32],
-                                    tile_apron: [tile.apron[0] as f32, tile.apron[1] as f32],
-                                    tile_lod: tile.lod as f32,
-                                    _pad: 0.0,
-                                    color_tone,
-                                    color_balance,
-                                };
-                                queue.write_buffer(
-                                    &tile.uniform_buffer,
-                                    0,
-                                    bytemuck::bytes_of(&tile_uniforms),
-                                );
-                                let scissor = [
+                            let tile_cx = (s_min_x + s_max_x) * 0.5 - vp_cx;
+                            visible.push(VisibleTile {
+                                gx,
+                                gy,
+                                scissor: [
                                     rect.x + sc_x0 as u32,
                                     rect.y + sc_y0 as u32,
                                     (sc_x1 as u32 - sc_x0 as u32).max(1),
                                     (sc_y1 as u32 - sc_y0 as u32).max(1),
-                                ];
-                                visible_tiles.push((key, scissor));
-                            }
+                                ],
+                                dist_sq: tile_cx * tile_cx + tile_cy * tile_cy,
+                            });
                         }
                     }
                 }
+                visible.sort_by(|a, b| a.dist_sq.total_cmp(&b.dist_sq));
 
-                while tiled.loaded_bytes > TILE_CACHE_VRAM_BUDGET_BYTES {
+                // Nearest-neighbor mode always samples full-resolution LOD 1 tiles to avoid box-averaged pixels.
+                let mut lod = if transform.smooth && tiled.apron >= 16 && tiled.tile_step >= 1024 {
+                    if transform.zoom >= 0.5 {
+                        1
+                    } else if transform.zoom >= 0.25 {
+                        2
+                    } else {
+                        4
+                    }
+                } else {
+                    1
+                };
+                if transform.smooth
+                    && tiled.apron >= 16
+                    && tiled.tile_step >= 1024
+                    && !visible.is_empty()
+                {
+                    while lod * 2 <= tiled.apron / 2 {
+                        let visible_vram = visible
+                            .iter()
+                            .map(|v| {
+                                compute_tile_upload_spec(tiled, img_w, img_h, v.gx, v.gy, lod)
+                                    .est_vram
+                            })
+                            .fold(0usize, |acc, b| acc.saturating_add(b));
+                        if visible_vram <= vram_budget {
+                            break;
+                        }
+                        lod *= 2;
+                    }
+                }
+
+                for v in &visible {
+                    let key = (v.gx, v.gy, lod);
+                    if let Some(tile) = tiled.loaded.get_mut(&key) {
+                        tile.last_used_frame = current_frame;
+                    }
+                }
+
+                for v in &visible {
+                    let key = (v.gx, v.gy, lod);
+                    if !tiled.loaded.contains_key(&key) {
+                        let spec = compute_tile_upload_spec(tiled, img_w, img_h, v.gx, v.gy, lod);
+                        if spec.est_vram > vram_budget {
+                            continue;
+                        }
+                        if uploaded_count > 0
+                            && uploaded_bytes.saturating_add(spec.est_vram)
+                                > TILE_UPLOAD_BUDGET_PER_FRAME_BYTES
+                        {
+                            let pinned_bytes: usize = tiled
+                                .loaded
+                                .values()
+                                .filter(|t| t.last_used_frame == current_frame)
+                                .map(|t| t.vram_bytes)
+                                .sum();
+                            if pinned_bytes.saturating_add(spec.est_vram) <= vram_budget {
+                                needs_more_tiles = true;
+                            }
+                            continue;
+                        }
+
+                        while tiled.loaded_bytes.saturating_add(spec.est_vram) > vram_budget {
+                            let victim = tiled
+                                .loaded
+                                .iter()
+                                .filter(|(_, tile)| tile.last_used_frame < current_frame)
+                                .min_by_key(|(_, tile)| tile.last_used_frame)
+                                .map(|(&k, _)| k);
+                            let Some(victim_key) = victim else {
+                                break;
+                            };
+                            if let Some(removed) = tiled.loaded.remove(&victim_key) {
+                                tiled.loaded_bytes =
+                                    tiled.loaded_bytes.saturating_sub(removed.vram_bytes);
+                            }
+                        }
+                        if tiled.loaded_bytes.saturating_add(spec.est_vram) > vram_budget {
+                            continue;
+                        }
+
+                        let (tex_w, tex_h, tile_rgba) = extract_tile_rgba(
+                            img_w,
+                            img_h,
+                            &tiled.source.rgba,
+                            spec.copy_x0,
+                            spec.copy_y0,
+                            spec.copy_w,
+                            spec.copy_h,
+                            lod,
+                        );
+                        let tile_tex = Self::alloc_rgba_texture(
+                            device,
+                            "viewport_tile_texture",
+                            tex_w,
+                            tex_h,
+                            spec.mips,
+                        );
+                        Self::write_mip_level(queue, &tile_tex, 0, tex_w, tex_h, &tile_rgba);
+                        if spec.mips > 1 {
+                            Self::generate_mips(
+                                &self.mipmap_pipeline,
+                                &self.mipmap_bind_group_layout,
+                                device,
+                                encoder,
+                                &tile_tex,
+                                spec.mips,
+                            );
+                        }
+                        let tile_view =
+                            tile_tex.create_view(&wgpu::TextureViewDescriptor::default());
+                        let tile_uniform = device.create_buffer(&wgpu::BufferDescriptor {
+                            label: Some("viewport_tile_uniforms"),
+                            size: std::mem::size_of::<ViewportUniforms>() as u64,
+                            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                            mapped_at_creation: false,
+                        });
+                        let tile_bg = Self::create_bind_group(
+                            device,
+                            &self.bind_group_layout,
+                            &tile_uniform,
+                            &tile_view,
+                            &self.linear_sampler,
+                            &self.nearest_sampler,
+                        );
+
+                        tiled.loaded.insert(
+                            key,
+                            CachedGpuTile {
+                                origin: [spec.tx, spec.ty],
+                                size: [spec.tile_w, spec.tile_h],
+                                apron: [spec.apron_l, spec.apron_t],
+                                lod,
+                                vram_bytes: spec.est_vram,
+                                last_used_frame: current_frame,
+                                _texture: tile_tex,
+                                uniform_buffer: tile_uniform,
+                                bind_group: tile_bg,
+                            },
+                        );
+                        tiled.loaded_bytes += spec.est_vram;
+                        uploaded_bytes += spec.est_vram;
+                        uploaded_count += 1;
+                    }
+
+                    if let Some(tile) = tiled.loaded.get_mut(&key) {
+                        tile.last_used_frame = current_frame;
+                        let tile_uniforms = ViewportUniforms {
+                            viewport_size: [vp_w, vp_h],
+                            image_size: [self.image_size[0] as f32, self.image_size[1] as f32],
+                            pan_offset: transform.pan_offset,
+                            zoom: transform.zoom,
+                            flags: base_flags | 8u32,
+                            tile_origin: [tile.origin[0] as f32, tile.origin[1] as f32],
+                            tile_size: [tile.size[0] as f32, tile.size[1] as f32],
+                            tile_apron: [tile.apron[0] as f32, tile.apron[1] as f32],
+                            tile_lod: tile.lod as f32,
+                            _pad: 0.0,
+                            color_tone,
+                            color_balance,
+                        };
+                        queue.write_buffer(
+                            &tile.uniform_buffer,
+                            0,
+                            bytemuck::bytes_of(&tile_uniforms),
+                        );
+                        visible_tiles.push((key, v.scissor));
+                    }
+                }
+
+                while tiled.loaded_bytes > vram_budget {
                     let victim = tiled
                         .loaded
                         .iter()

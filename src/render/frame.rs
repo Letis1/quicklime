@@ -2218,6 +2218,353 @@ mod tests {
     }
 
     #[test]
+    fn headless_tiled_nearest_neighbor_below_half_zoom_preserves_crisp_pixels() {
+        use crate::render::ZoomMode;
+
+        let vp_w = 320u32;
+        let vp_h = 240u32;
+        let img_w = 3072u32;
+        let img_h = 1024u32;
+
+        let mut rgba_img = Vec::with_capacity((img_w * img_h * 4) as usize);
+        for y in 0..img_h {
+            for x in 0..img_w {
+                if ((x ^ y) & 1) == 0 {
+                    rgba_img.extend_from_slice(&[0, 0, 0, 255]);
+                } else {
+                    rgba_img.extend_from_slice(&[255, 255, 255, 255]);
+                }
+            }
+        }
+
+        let xform = ViewportTransform {
+            zoom: 0.40,
+            pan_offset: [0.0, 0.0],
+            smooth: false,
+            monochrome: false,
+            ..ViewportTransform::default()
+        };
+        let mut single_state = UiState {
+            fullscreen: true,
+            active_path: Some(PathBuf::from("nearest_single.png")),
+            image_dimensions: Some((img_w, img_h)),
+            zoom_mode: ZoomMode::Manual(0.40),
+            smooth_scaling: false,
+            ..Default::default()
+        };
+        let mut tiled_state = UiState {
+            fullscreen: true,
+            active_path: Some(PathBuf::from("nearest_tiled.png")),
+            image_dimensions: Some((img_w, img_h)),
+            zoom_mode: ZoomMode::Manual(0.40),
+            smooth_scaling: false,
+            ..Default::default()
+        };
+
+        let (single_rgba, _, single_tiles) = render_offscreen_frame_with_max_dim(
+            vp_w,
+            vp_h,
+            &mut single_state,
+            Some((img_w, img_h, &rgba_img)),
+            xform,
+            None,
+        );
+        let (tiled_rgba, _, tiled_tiles) = render_offscreen_frame_with_max_dim(
+            vp_w,
+            vp_h,
+            &mut tiled_state,
+            Some((img_w, img_h, &rgba_img)),
+            xform,
+            Some(1056),
+        );
+        assert_eq!(single_tiles, 0);
+        assert_eq!(tiled_tiles, 3);
+
+        let max_diff = single_rgba
+            .iter()
+            .zip(tiled_rgba.iter())
+            .map(|(&a, &b)| a.abs_diff(b))
+            .max()
+            .unwrap_or(0);
+        assert!(
+            max_diff <= 1,
+            "nearest-neighbor tiled output below 50% zoom diverged from single texture: max_diff={max_diff}"
+        );
+
+        let mut black_count = 0usize;
+        let mut white_count = 0usize;
+        for px in tiled_rgba.as_chunks::<4>().0 {
+            if px[0] == 0 && px[1] == 0 && px[2] == 0 {
+                black_count += 1;
+            } else if px[0] == 255 && px[1] == 255 && px[2] == 255 {
+                white_count += 1;
+            } else {
+                panic!("found non-binary averaged pixel in nearest-neighbor output: {px:?}");
+            }
+        }
+        assert!(black_count > 0 && white_count > 0);
+        maybe_dump_png("tiled_nearest_below_half", vp_w, vp_h, &tiled_rgba);
+    }
+
+    #[test]
+    fn headless_tiled_vram_budget_is_never_exceeded() {
+        use crate::render::ZoomMode;
+
+        let (device, queue) = create_headless_device();
+        let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+        let egui_ctx = egui::Context::default();
+        ui::apply_theme(&egui_ctx);
+
+        let render_pass_loop = |renderer: &mut FrameRenderer,
+                                target_view: &wgpu::TextureView,
+                                vp_w: u32,
+                                vp_h: u32,
+                                ui_state: &mut UiState,
+                                xform: ViewportTransform|
+         -> usize {
+            let mut passes = 0usize;
+            loop {
+                passes += 1;
+                let raw_input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::Vec2::new(vp_w as f32, vp_h as f32),
+                    )),
+                    ..Default::default()
+                };
+                let mut frame_output = None;
+                let full_output = egui_ctx.run_ui(raw_input, |ui| {
+                    frame_output = Some(ui::build_ui(ui, ui_state));
+                });
+                let ui_output = frame_output.expect("egui UI closure always executes");
+                let ppp = full_output.pixels_per_point;
+                let to_free =
+                    renderer.apply_texture_updates(&device, &queue, full_output.textures_delta);
+                let paint_jobs = egui_ctx.tessellate(full_output.shapes, ppp);
+                let (_, needs_more) = renderer.render_into_view(
+                    &device,
+                    &queue,
+                    target_view,
+                    [vp_w, vp_h],
+                    ppp,
+                    ui_output.central_rect,
+                    xform,
+                    &paint_jobs,
+                );
+                renderer.free_textures(&to_free);
+                if !needs_more || passes >= 8 {
+                    assert!(!needs_more, "tile upload loop did not terminate");
+                    break;
+                }
+            }
+            passes
+        };
+
+        // Part A: tight budget smaller than all 8 visible tiles stays strictly within budget.
+        let vp_w = 320u32;
+        let vp_h = 240u32;
+        let target_a = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("vram_budget_a"),
+            size: wgpu::Extent3d {
+                width: vp_w,
+                height: vp_h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view_a = target_a.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let img_w = 160u32;
+        let img_h = 96u32;
+        let rgba_a: Vec<u8> = (0..(img_w * img_h))
+            .flat_map(|i| [(i % 251) as u8, ((i / 160) * 2) as u8, 180, 255])
+            .collect();
+
+        let tight_budget = 50_000usize;
+        let mut renderer_a = FrameRenderer::new(&device, &queue, format);
+        renderer_a
+            .viewport_mut()
+            .set_max_texture_dim_override(Some(64));
+        renderer_a
+            .viewport_mut()
+            .set_tile_vram_budget_override(Some(tight_budget));
+        renderer_a
+            .viewport_mut()
+            .set_image(&device, &queue, img_w, img_h, &rgba_a)
+            .expect("upload part A image");
+
+        let mut state_a = UiState {
+            fullscreen: true,
+            active_path: Some(PathBuf::from("vram_budget_a.png")),
+            image_dimensions: Some((img_w, img_h)),
+            zoom_mode: ZoomMode::Manual(1.0),
+            smooth_scaling: false,
+            ..Default::default()
+        };
+        let passes_a = render_pass_loop(
+            &mut renderer_a,
+            &view_a,
+            vp_w,
+            vp_h,
+            &mut state_a,
+            ViewportTransform {
+                zoom: 1.0,
+                pan_offset: [0.0, 0.0],
+                smooth: false,
+                monochrome: false,
+                ..ViewportTransform::default()
+            },
+        );
+        assert!(passes_a <= 4);
+        assert!(renderer_a.viewport().loaded_tile_bytes() <= tight_budget);
+        assert!(renderer_a.viewport().loaded_tile_count() > 0);
+        assert!(renderer_a.viewport().loaded_tile_count() < 8);
+
+        state_a.viewport_pan_offset = [40.0, 20.0];
+        render_pass_loop(
+            &mut renderer_a,
+            &view_a,
+            vp_w,
+            vp_h,
+            &mut state_a,
+            ViewportTransform {
+                zoom: 1.0,
+                pan_offset: [40.0, 20.0],
+                smooth: false,
+                monochrome: false,
+                ..ViewportTransform::default()
+            },
+        );
+        assert!(renderer_a.viewport().loaded_tile_bytes() <= tight_budget);
+
+        // Part B: smooth-mode LOD escalation fits all 3 visible tiles inside an 8 MiB budget.
+        let vp_b_w = 1600u32;
+        let vp_b_h = 560u32;
+        let target_b = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("vram_budget_b"),
+            size: wgpu::Extent3d {
+                width: vp_b_w,
+                height: vp_b_h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let view_b = target_b.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let big_w = 3072u32;
+        let big_h = 1024u32;
+        let mut rgba_b = Vec::with_capacity((big_w * big_h * 4) as usize);
+        for y in 0..big_h {
+            for x in 0..big_w {
+                rgba_b.extend_from_slice(&[
+                    ((x * 255) / big_w) as u8,
+                    ((y * 255) / big_h) as u8,
+                    160,
+                    255,
+                ]);
+            }
+        }
+
+        let lod_budget = 8 * 1024 * 1024;
+        let mut renderer_b = FrameRenderer::new(&device, &queue, format);
+        renderer_b
+            .viewport_mut()
+            .set_max_texture_dim_override(Some(1056));
+        renderer_b
+            .viewport_mut()
+            .set_tile_vram_budget_override(Some(lod_budget));
+        renderer_b
+            .viewport_mut()
+            .set_image(&device, &queue, big_w, big_h, &rgba_b)
+            .expect("upload part B image");
+
+        let mut state_b = UiState {
+            fullscreen: true,
+            active_path: Some(PathBuf::from("vram_budget_b.png")),
+            image_dimensions: Some((big_w, big_h)),
+            zoom_mode: ZoomMode::Manual(0.55),
+            smooth_scaling: true,
+            ..Default::default()
+        };
+        render_pass_loop(
+            &mut renderer_b,
+            &view_b,
+            vp_b_w,
+            vp_b_h,
+            &mut state_b,
+            ViewportTransform {
+                zoom: 0.55,
+                pan_offset: [0.0, 0.0],
+                smooth: true,
+                monochrome: false,
+                ..ViewportTransform::default()
+            },
+        );
+        assert_eq!(renderer_b.viewport().loaded_tile_count(), 3);
+        assert!(renderer_b.viewport().loaded_tile_bytes() <= lod_budget);
+
+        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let padded_row = (vp_b_w * 4).div_ceil(align) * align;
+        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("vram_budget_readback"),
+            size: u64::from(padded_row) * u64::from(vp_b_h),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("vram_budget_copy"),
+        });
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &target_b,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &readback,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded_row),
+                    rows_per_image: Some(vp_b_h),
+                },
+            },
+            wgpu::Extent3d {
+                width: vp_b_w,
+                height: vp_b_h,
+                depth_or_array_layers: 1,
+            },
+        );
+        queue.submit(std::iter::once(encoder.finish()));
+        let slice = readback.slice(..);
+        let (tx, rx) = std::sync::mpsc::channel();
+        slice.map_async(wgpu::MapMode::Read, move |res| {
+            let _ = tx.send(res);
+        });
+        let _ = device.poll(wgpu::PollType::wait_indefinitely());
+        rx.recv().expect("map").expect("map ok");
+        let mapped = slice.get_mapped_range().expect("mapped range");
+        let mut rgba_out = Vec::with_capacity((vp_b_w * vp_b_h * 4) as usize);
+        for row in 0..vp_b_h as usize {
+            let start = row * padded_row as usize;
+            rgba_out.extend_from_slice(&mapped[start..start + (vp_b_w * 4) as usize]);
+        }
+        drop(mapped);
+        readback.unmap();
+        maybe_dump_png("tiled_vram_budget", vp_b_w, vp_b_h, &rgba_out);
+    }
+
+    #[test]
     #[ignore = "requires QUICKLIME_LARGE_TEST_PATH pointing to a large image on disk"]
     fn headless_large_jpeg_bench_and_render() {
         use std::sync::Arc;

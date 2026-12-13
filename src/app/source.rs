@@ -327,22 +327,21 @@ impl QuicklimeApp {
         let warning = source.open_warning();
         let is_empty = source.is_empty();
         self.apply_startup_fast_decode_if_ready();
-        if let Some((fast_path, fast_size, fast_img)) = self.startup.fast_opened_image.take()
+        if let Some((fast_path, fast_rev, fast_img)) = self.startup.fast_opened_image.take()
             && !is_empty
             && let Some(entry_path) = source.entry_path(start_index)
             && normalized_path_id(&entry_path) == normalized_path_id(&fast_path)
             && source
                 .entry_meta(start_index)
-                .is_some_and(|m| m.byte_size == Some(fast_size))
+                .and_then(|m| m.byte_size)
+                .is_some()
+            && source.entry_revision(start_index) == fast_rev
             && let Some(key) = cache_key_for(source.as_ref(), self.source.source_id, start_index)
         {
             self.cache.insert(key, fast_img);
         }
-        let skip_active_decode = !is_empty
-            && source
-                .entry_path(start_index)
-                .zip(source.entry_meta(start_index).and_then(|m| m.byte_size))
-                .is_some_and(|(p, sz)| self.startup_fast_decode_matches(&p, sz));
+        let skip_active_decode =
+            !is_empty && self.startup_fast_decode_matches_entry(source.as_ref(), start_index);
         self.source.source = Some(source);
 
         if is_empty {
@@ -533,8 +532,7 @@ impl QuicklimeApp {
             self.ui_state.expand_ancestors_of(index);
             self.ui_state.loading = false;
             self.refresh_fs_metadata();
-            self.cache
-                .request_and_prefetch(&source, self.source.source_id, index);
+            self.request_or_prefetch_active(&source, index);
             self.update_window_title();
             self.request_redraw();
             return;
@@ -614,6 +612,18 @@ impl QuicklimeApp {
         self.select_entry_immediate(next);
     }
 
+    fn request_or_prefetch_active(&mut self, source: &Arc<dyn ImageSource>, index: usize) {
+        if self.media.active_image.is_some()
+            || self.startup_fast_decode_matches_entry(source.as_ref(), index)
+        {
+            self.cache
+                .prefetch_neighbors_only(source, self.source.source_id, index);
+        } else {
+            self.cache
+                .request_and_prefetch(source, self.source.source_id, index);
+        }
+    }
+
     pub(super) fn active_cache_key(&self) -> Option<crate::cache::CacheKey> {
         let source = self.source.source.as_deref()?;
         cache_key_for(source, self.source.source_id, self.source.active_index)
@@ -631,20 +641,22 @@ impl QuicklimeApp {
             }
             if res.cancelled {
                 if self.media.active_image.is_none()
-                    && let Some(source) = &self.source.source
+                    && let Some(source) = self.source.source.clone()
                 {
-                    self.cache.request_and_prefetch(
-                        source,
-                        self.source.source_id,
-                        self.source.active_index,
-                    );
+                    self.request_or_prefetch_active(&source, self.source.active_index);
+                }
+                continue;
+            }
+            let is_reload = self.source.pending_reload_notice_key.as_ref() == Some(&res.key);
+            if self.edit.has_unsaved_edits() || (self.media.active_image.is_some() && !is_reload) {
+                if is_reload {
+                    self.source.pending_reload_notice_key = None;
                 }
                 continue;
             }
             match res.result {
                 Ok(img) => {
-                    let is_reload =
-                        self.source.pending_reload_notice_key.take().as_ref() == Some(&res.key);
+                    self.source.pending_reload_notice_key = None;
                     self.source.pending_write_retry_key = None;
                     self.activate_decoded_image(img);
                     if is_reload {
@@ -804,8 +816,7 @@ impl QuicklimeApp {
             self.ui_state.entry_index = new_idx;
             self.ui_state.entry_count = resorted.len();
             self.ui_state.expand_ancestors_of(new_idx);
-            self.cache
-                .request_and_prefetch(&source, self.source.source_id, new_idx);
+            self.request_or_prefetch_active(&source, new_idx);
             self.update_window_title();
         }
 
@@ -987,8 +998,7 @@ impl QuicklimeApp {
                         }
                     }
                 } else {
-                    self.cache
-                        .request_and_prefetch(&source, self.source.source_id, new_idx);
+                    self.request_or_prefetch_active(&source, new_idx);
                 }
             } else {
                 self.source.pending_reload_notice_key = None;
