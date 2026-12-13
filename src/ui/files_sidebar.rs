@@ -120,16 +120,24 @@ pub(super) fn build_files_sidebar(
         .inner_margin(Margin::symmetric(8, 4))
         .show(ui, |ui| {
             ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
+                const SEARCH_GAP: f32 = 6.0;
+                const CLEAR_BTN_SIZE: f32 = 18.0;
+
+                ui.spacing_mut().item_spacing.x = SEARCH_GAP;
                 let (search_rect, _) = ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
                 draw_icon(ui, search_rect, Icon::Search, TEXT_MUTED);
 
                 let has_filter = !state.file_filter.is_empty();
-                let clear_reserve = if has_filter { 22.0 } else { 0.0 };
-                let edit_width = (ui.available_width() - clear_reserve).max(60.0);
+                let clear_reserve = if has_filter {
+                    CLEAR_BTN_SIZE + SEARCH_GAP
+                } else {
+                    0.0
+                };
+                let edit_width = (ui.available_width() - clear_reserve).max(0.0);
                 ui.add_sized(
-                    [edit_width, 18.0],
+                    [edit_width, CLEAR_BTN_SIZE],
                     egui::TextEdit::singleline(&mut state.file_filter)
+                        .desired_width(f32::INFINITY)
                         .frame(Frame::NONE)
                         .hint_text("Filter files..."),
                 );
@@ -137,7 +145,7 @@ pub(super) fn build_files_sidebar(
                     && icon_button(
                         ui,
                         Icon::Close,
-                        Vec2::splat(18.0),
+                        Vec2::splat(CLEAR_BTN_SIZE),
                         false,
                         true,
                         "Clear filter",
@@ -175,11 +183,12 @@ pub(super) fn build_files_sidebar(
 
     ui.scope(|ui| {
         ui.spacing_mut().item_spacing.y = 2.0;
+        let max_row_width = ui.available_width();
         egui::ScrollArea::vertical()
             .id_salt("files_tree_scroll")
             .auto_shrink([false, false])
             .show_rows(ui, row_height, state.visible_rows.len(), |ui, row_range| {
-                let row_width = ui.available_width();
+                let row_width = ui.available_width().min(max_row_width);
 
                 for row in row_range {
                     let node_idx = state.visible_rows[row];
@@ -201,64 +210,64 @@ pub(super) fn build_files_sidebar(
                                 ui.painter().rect_filled(rect, 5.0, ELEVATED_BG);
                             }
 
-                            let indent = (*depth as f32) * 14.0;
+                            let indent =
+                                ((*depth as f32) * 14.0).min((rect.width() - 80.0).max(0.0));
                             let content_rect = Rect::from_min_max(
                                 Pos2::new((rect.min.x + 6.0 + indent).min(rect.max.x), rect.min.y),
                                 Pos2::new((rect.max.x - 6.0).max(rect.min.x), rect.max.y),
                             );
                             let count_str = format!("{image_count}");
 
-                            ui.scope_builder(egui::UiBuilder::new().max_rect(content_rect), |ui| {
-                                ui.with_layout(
-                                    egui::Layout::left_to_right(egui::Align::Center),
-                                    |ui| {
-                                        ui.spacing_mut().item_spacing.x = 5.0;
-                                        let (chev_rect, _) = ui
-                                            .allocate_exact_size(Vec2::splat(11.0), Sense::hover());
-                                        draw_icon(
-                                            ui,
-                                            chev_rect,
-                                            if is_expanded {
-                                                Icon::TreeExpanded
-                                            } else {
-                                                Icon::TreeCollapsed
-                                            },
-                                            TEXT_MUTED,
-                                        );
+                            let mut row_ui =
+                                ui.new_child(egui::UiBuilder::new().max_rect(content_rect));
+                            row_ui.shrink_clip_rect(content_rect);
+                            row_ui.with_layout(
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    ui.spacing_mut().item_spacing.x = 5.0;
+                                    let (chev_rect, _) =
+                                        ui.allocate_exact_size(Vec2::splat(11.0), Sense::hover());
+                                    draw_icon(
+                                        ui,
+                                        chev_rect,
+                                        if is_expanded {
+                                            Icon::TreeExpanded
+                                        } else {
+                                            Icon::TreeCollapsed
+                                        },
+                                        TEXT_MUTED,
+                                    );
 
-                                        let (folder_rect, _) = ui
-                                            .allocate_exact_size(Vec2::splat(14.0), Sense::hover());
-                                        draw_icon(ui, folder_rect, Icon::Folder, TEXT_SECONDARY);
+                                    let (folder_rect, _) =
+                                        ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
+                                    draw_icon(ui, folder_rect, Icon::Folder, TEXT_SECONDARY);
 
-                                        ui.with_layout(
-                                            egui::Layout::right_to_left(egui::Align::Center),
-                                            |ui| {
-                                                ui.label(
-                                                    egui::RichText::new(&count_str)
-                                                        .small()
-                                                        .color(TEXT_MUTED),
-                                                );
-                                                ui.with_layout(
-                                                    egui::Layout::left_to_right(
-                                                        egui::Align::Center,
-                                                    ),
-                                                    |ui| {
-                                                        ui.add(
-                                                            egui::Label::new(
-                                                                egui::RichText::new(name)
-                                                                    .strong()
-                                                                    .color(TEXT_PRIMARY),
-                                                            )
-                                                            .truncate()
-                                                            .selectable(false),
-                                                        );
-                                                    },
-                                                );
-                                            },
-                                        );
-                                    },
-                                );
-                            });
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            ui.label(
+                                                egui::RichText::new(&count_str)
+                                                    .small()
+                                                    .color(TEXT_MUTED),
+                                            );
+                                            ui.with_layout(
+                                                egui::Layout::left_to_right(egui::Align::Center),
+                                                |ui| {
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            egui::RichText::new(name)
+                                                                .strong()
+                                                                .color(TEXT_PRIMARY),
+                                                        )
+                                                        .truncate()
+                                                        .selectable(false),
+                                                    );
+                                                },
+                                            );
+                                        },
+                                    );
+                                },
+                            );
 
                             let resp = resp.on_hover_text(format!("{path} ({image_count} images)"));
                             if resp.clicked() && needle.is_empty() {
@@ -292,7 +301,8 @@ pub(super) fn build_files_sidebar(
                                 );
                             }
 
-                            let indent = (*depth as f32) * 14.0;
+                            let indent =
+                                ((*depth as f32) * 14.0).min((rect.width() - 80.0).max(0.0));
                             let text_rect = Rect::from_min_max(
                                 Pos2::new((rect.min.x + 10.0 + indent).min(rect.max.x), rect.min.y),
                                 Pos2::new((rect.max.x - 6.0).max(rect.min.x), rect.max.y),
@@ -302,20 +312,21 @@ pub(super) fn build_files_sidebar(
                             } else {
                                 TEXT_PRIMARY
                             };
-                            ui.scope_builder(egui::UiBuilder::new().max_rect(text_rect), |ui| {
-                                ui.with_layout(
-                                    egui::Layout::left_to_right(egui::Align::Center),
-                                    |ui| {
-                                        ui.add(
-                                            egui::Label::new(
-                                                egui::RichText::new(name).color(text_color),
-                                            )
-                                            .truncate()
-                                            .selectable(false),
-                                        );
-                                    },
-                                );
-                            });
+                            let mut row_ui =
+                                ui.new_child(egui::UiBuilder::new().max_rect(text_rect));
+                            row_ui.shrink_clip_rect(text_rect);
+                            row_ui.with_layout(
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    ui.add(
+                                        egui::Label::new(
+                                            egui::RichText::new(name).color(text_color),
+                                        )
+                                        .truncate()
+                                        .selectable(false),
+                                    );
+                                },
+                            );
 
                             let index_pos = *entry_index + 1;
                             let total = state.entries.len();
@@ -558,5 +569,159 @@ fn flatten_temp_folder(
             parent: parent_node,
         });
         flatten_temp_folder(arena, sub_id, depth + 1, Some(folder_node_idx), out);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn run_ui_frames(state: &mut UiState, ppp: f32, frames: usize) -> (f32, f32, f32, f32) {
+        let ctx = egui::Context::default();
+        crate::ui::apply_theme(&ctx);
+
+        let mut frame1_sidebar = 0.0;
+        let mut frame1_info = 0.0;
+        for frame in 0..frames {
+            let mut raw_input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::vec2(1280.0, 800.0),
+                )),
+                ..Default::default()
+            };
+            if let Some(vp) = raw_input.viewports.get_mut(&egui::ViewportId::ROOT) {
+                vp.native_pixels_per_point = Some(ppp);
+            }
+
+            let mut full_output = ctx.run_ui(raw_input, |ui| {
+                assert!(
+                    (ui.pixels_per_point() - ppp).abs() < 1e-4,
+                    "expected pixels_per_point {ppp}, got {}",
+                    ui.pixels_per_point()
+                );
+                crate::ui::build_ui(ui, state);
+            });
+            full_output.textures_delta.clear();
+
+            if frame == 0 {
+                frame1_sidebar = state.files_sidebar_width;
+                frame1_info = state.info_panel_width;
+            }
+        }
+        (
+            frame1_sidebar,
+            state.files_sidebar_width,
+            frame1_info,
+            state.info_panel_width,
+        )
+    }
+
+    fn sample_entries() -> Vec<EntrySummary> {
+        (0..25)
+            .map(|i| EntrySummary {
+                display_path: format!("img_{i:03}_very_long_filename_sample.png"),
+                byte_size: Some(120_000),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn files_sidebar_width_stays_stable_across_frames() {
+        let mut failures = Vec::new();
+
+        // 1. Active filter at 1.0x DPI
+        {
+            let mut state = UiState {
+                source_label: Some(r"C:\Photos\Vacation".to_owned()),
+                files_sidebar_open: true,
+                files_sidebar_width: 260.0,
+                can_resort: true,
+                ..Default::default()
+            };
+            state.set_entries(sample_entries());
+            state.file_filter = "img".to_owned();
+            let (f1, f30, _, _) = run_ui_frames(&mut state, 1.0, 30);
+            if (f30 - f1).abs() >= 0.01 || (f30 - 260.0).abs() >= 0.01 {
+                failures.push(format!("active filter drifted: frame1={f1}, frame30={f30}"));
+            }
+        }
+
+        // 2. Empty filter across DPI scales
+        for ppp in [1.0, 1.25, 1.5, 1.75, 2.0] {
+            let mut state = UiState {
+                source_label: Some(r"C:\Photos\Vacation".to_owned()),
+                files_sidebar_open: true,
+                files_sidebar_width: 260.0,
+                can_resort: true,
+                ..Default::default()
+            };
+            state.set_entries(sample_entries());
+            let (f1, f30, _, _) = run_ui_frames(&mut state, ppp, 30);
+            if (f30 - f1).abs() >= 0.01 || (f30 - 260.0).abs() >= 0.01 {
+                failures.push(format!(
+                    "empty filter drifted at ppp={ppp}: frame1={f1}, frame30={f30}"
+                ));
+            }
+        }
+
+        // 3. Deeply nested archive folders (depth up to 14, all expanded) at min & default widths
+        for initial_w in [200.0, 260.0] {
+            let mut state = UiState {
+                source_label: Some(r"C:\Archives\Nested.cbz".to_owned()),
+                archive_format: Some("ZIP"),
+                files_sidebar_open: true,
+                files_sidebar_width: initial_w,
+                ..Default::default()
+            };
+            let nested_path = (1..=14)
+                .map(|d| format!("folder_{d:02}"))
+                .collect::<Vec<_>>()
+                .join("/");
+            state.set_entries(vec![EntrySummary {
+                display_path: format!("{nested_path}/deep_image_with_a_long_name.png"),
+                byte_size: Some(42_000),
+            }]);
+            state.ensure_file_tree_ready();
+            for node in &state.file_tree {
+                if let FileTreeNode::Folder { path, .. } = node {
+                    state.expanded_folders.insert(path.clone());
+                }
+            }
+            state.visible_rows_dirty = true;
+            let (f1, f30, _, _) = run_ui_frames(&mut state, 1.0, 30);
+            if (f30 - f1).abs() >= 0.01 || (f30 - initial_w).abs() >= 0.01 {
+                failures.push(format!(
+                    "nested folders drifted at initial_w={initial_w}: frame1={f1}, frame30={f30}"
+                ));
+            }
+        }
+
+        // 4. Right info panel across DPI scales (allow <= 1 px initial pixel rounding, zero multi-frame drift)
+        for ppp in [1.0, 1.25, 1.5, 1.75, 2.0] {
+            let mut state = UiState {
+                source_label: Some(r"C:\Photos\Japan".to_owned()),
+                active_path: Some(Path::new(r"C:\Photos\Japan\IMG_0421.jpg").to_path_buf()),
+                display_name: Some("IMG_0421.jpg".to_owned()),
+                image_dimensions: Some((4032, 3024)),
+                file_size: Some(3_842_120),
+                format_name: Some("JPEG"),
+                info_panel_open: true,
+                info_panel_width: 300.0,
+                ..Default::default()
+            };
+            let (_, _, f1, f30) = run_ui_frames(&mut state, ppp, 30);
+            if (f30 - f1).abs() >= 0.01 || (f30 - 300.0).abs() > 1.0 {
+                failures.push(format!(
+                    "info panel drifted at ppp={ppp}: frame1={f1}, frame30={f30}"
+                ));
+            }
+        }
+
+        assert!(
+            failures.is_empty(),
+            "panel width drift:\n{}",
+            failures.join("\n")
+        );
     }
 }
