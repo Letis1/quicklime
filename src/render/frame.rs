@@ -77,7 +77,7 @@ impl FrameRenderer {
         central_rect: egui::Rect,
         transform: ViewportTransform,
         paint_jobs: &[egui::ClippedPrimitive],
-    ) -> ViewportRect {
+    ) -> (ViewportRect, bool) {
         let viewport_rect = logical_rect_to_physical(
             central_rect,
             pixels_per_point,
@@ -109,8 +109,14 @@ impl FrameRenderer {
             });
         }
 
-        self.viewport
-            .render(&mut encoder, queue, target_view, viewport_rect, transform);
+        let needs_more_tiles = self.viewport.render(
+            device,
+            &mut encoder,
+            queue,
+            target_view,
+            viewport_rect,
+            transform,
+        );
 
         let screen_descriptor = egui_wgpu::ScreenDescriptor {
             size_in_pixels: surface_size,
@@ -148,7 +154,7 @@ impl FrameRenderer {
         }
 
         queue.submit(std::iter::once(encoder.finish()));
-        viewport_rect
+        (viewport_rect, needs_more_tiles)
     }
 }
 
@@ -244,6 +250,25 @@ mod tests {
         transform: ViewportTransform,
         max_dim_override: Option<u32>,
     ) -> (Vec<u8>, crate::render::ViewportRect, usize) {
+        let (rgba, rect, tile_count, _) = render_offscreen_frame_tiles_info(
+            width,
+            height,
+            ui_state,
+            sample_image,
+            transform,
+            max_dim_override,
+        );
+        (rgba, rect, tile_count)
+    }
+
+    fn render_offscreen_frame_tiles_info(
+        width: u32,
+        height: u32,
+        ui_state: &mut UiState,
+        sample_image: Option<(u32, u32, &[u8])>,
+        transform: ViewportTransform,
+        max_dim_override: Option<u32>,
+    ) -> (Vec<u8>, crate::render::ViewportRect, usize, usize) {
         let (device, queue) = create_headless_device();
         let format = wgpu::TextureFormat::Rgba8UnormSrgb;
 
@@ -281,7 +306,7 @@ mod tests {
         let tile_count = renderer.viewport_mut().tile_count();
 
         let mut last_rect = crate::render::ViewportRect::default();
-        for _ in 0..2 {
+        for pass_idx in 0..16 {
             let raw_input = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
                     egui::Pos2::ZERO,
@@ -353,7 +378,7 @@ mod tests {
                 renderer.apply_texture_updates(&device, &queue, full_output.textures_delta);
             let paint_jobs = egui_ctx.tessellate(full_output.shapes, pixels_per_point);
 
-            last_rect = renderer.render_into_view(
+            let (rect, needs_more_tiles) = renderer.render_into_view(
                 &device,
                 &queue,
                 &target_view,
@@ -363,8 +388,13 @@ mod tests {
                 transform,
                 &paint_jobs,
             );
+            last_rect = rect;
             renderer.free_textures(&textures_to_free);
+            if pass_idx >= 1 && !needs_more_tiles {
+                break;
+            }
         }
+        let loaded_tile_count = renderer.viewport_mut().loaded_tile_count();
 
         let bytes_per_pixel = 4u32;
         let unpadded_row_bytes = width * bytes_per_pixel;
@@ -428,7 +458,7 @@ mod tests {
         drop(mapped);
         readback.unmap();
 
-        (rgba, last_rect, tile_count)
+        (rgba, last_rect, tile_count, loaded_tile_count)
     }
 
     fn maybe_dump_png(name: &str, width: u32, height: u32, rgba: &[u8]) {
@@ -2121,5 +2151,286 @@ mod tests {
             &rgba_baseline[idx_base..idx_base + 3],
             "expected live GPU color adjustments to alter center viewport pixel"
         );
+    }
+
+    #[test]
+    fn headless_lazy_tiles_skip_overview_and_upload_only_visible_tiles() {
+        use crate::render::ZoomMode;
+
+        let vp_w = 120u32;
+        let vp_h = 90u32;
+        let img_w = 160u32;
+        let img_h = 96u32;
+        let rgba_img = [140u8, 190, 220, 255].repeat((img_w * img_h) as usize);
+
+        let mut ov_state = UiState {
+            fullscreen: true,
+            active_path: Some(PathBuf::from("lazy_overview.png")),
+            image_dimensions: Some((img_w, img_h)),
+            zoom_mode: ZoomMode::Manual(0.25),
+            ..Default::default()
+        };
+        let (_, _, ov_total, ov_loaded) = render_offscreen_frame_tiles_info(
+            vp_w,
+            vp_h,
+            &mut ov_state,
+            Some((img_w, img_h, &rgba_img)),
+            ViewportTransform {
+                zoom: 0.25,
+                pan_offset: [0.0, 0.0],
+                smooth: true,
+                monochrome: false,
+                ..ViewportTransform::default()
+            },
+            Some(64),
+        );
+        assert_eq!(ov_total, 8);
+        assert_eq!(ov_loaded, 0, "overview zoom must not upload any tiles");
+
+        // Zoomed into top-left corner so only 1 tile of the 4x2 grid is visible.
+        let mut corner_state = UiState {
+            fullscreen: true,
+            active_path: Some(PathBuf::from("lazy_corner.png")),
+            image_dimensions: Some((img_w, img_h)),
+            zoom_mode: ZoomMode::Manual(3.0),
+            viewport_pan_offset: [200.0, 120.0],
+            ..Default::default()
+        };
+        let (_, _, corner_total, corner_loaded) = render_offscreen_frame_tiles_info(
+            vp_w,
+            vp_h,
+            &mut corner_state,
+            Some((img_w, img_h, &rgba_img)),
+            ViewportTransform {
+                zoom: 3.0,
+                pan_offset: [200.0, 120.0],
+                smooth: true,
+                monochrome: false,
+                ..ViewportTransform::default()
+            },
+            Some(64),
+        );
+        assert_eq!(corner_total, 8);
+        assert!(
+            corner_loaded > 0 && corner_loaded < corner_total,
+            "expected only visible tiles to upload, got {corner_loaded}/{corner_total}"
+        );
+    }
+
+    #[test]
+    #[ignore = "requires QUICKLIME_LARGE_TEST_PATH pointing to a large image on disk"]
+    fn headless_large_jpeg_bench_and_render() {
+        use std::sync::Arc;
+        use std::time::Instant;
+
+        use crate::render::ZoomMode;
+        use crate::render::viewport::compute_effective_zoom;
+
+        let path = std::env::var("QUICKLIME_LARGE_TEST_PATH")
+            .expect("set QUICKLIME_LARGE_TEST_PATH to run large image benchmark");
+        let bytes = std::fs::read(&path).expect("read large test image");
+
+        let t_dec = Instant::now();
+        let decoded = crate::codec::decode_bytes(&bytes, Some("jpg")).expect("decode large JPEG");
+        let dec_elapsed = t_dec.elapsed();
+        let frame = Arc::clone(&decoded.frames[0]);
+        let ov = decoded
+            .overview
+            .as_ref()
+            .expect("tiled image must have precomputed overview");
+        println!(
+            "decode_bytes: {:?}, format={}, dims={}x{}, overview={}x{}",
+            dec_elapsed, decoded.format_name, frame.width, frame.height, ov.width, ov.height
+        );
+
+        let instance = wgpu::Instance::default();
+        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            compatible_surface: None,
+            force_fallback_adapter: false,
+            apply_limit_buckets: false,
+        }))
+        .expect("acquire wgpu adapter");
+        let limits = wgpu::Limits {
+            max_texture_dimension_2d: adapter.limits().max_texture_dimension_2d.min(16_384),
+            ..wgpu::Limits::default()
+        };
+        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+            label: Some("large_jpeg_bench_device"),
+            required_features: wgpu::Features::empty(),
+            required_limits: limits,
+            experimental_features: wgpu::ExperimentalFeatures::disabled(),
+            memory_hints: wgpu::MemoryHints::Performance,
+            trace: wgpu::Trace::Off,
+        }))
+        .expect("create wgpu device");
+
+        let vp_w = 1280u32;
+        let vp_h = 800u32;
+        let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+        let target_texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("large_bench_target"),
+            size: wgpu::Extent3d {
+                width: vp_w,
+                height: vp_h,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let target_view = target_texture.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let egui_ctx = egui::Context::default();
+        ui::apply_theme(&egui_ctx);
+        let mut renderer = FrameRenderer::new(&device, &queue, format);
+
+        let t_set = Instant::now();
+        renderer
+            .viewport_mut()
+            .set_image_frame(
+                &device,
+                &queue,
+                Arc::clone(&frame),
+                decoded.overview.clone(),
+            )
+            .expect("set_image_frame failed");
+        let set_elapsed = t_set.elapsed();
+        println!(
+            "set_image_frame: {:?}, virtual_tiles={}",
+            set_elapsed,
+            renderer.viewport_mut().tile_count()
+        );
+        assert!(
+            set_elapsed.as_secs_f32() < 1.0,
+            "set_image_frame took too long: {set_elapsed:?}"
+        );
+
+        let mut render_case = |label: &str, zoom: f32, zoom_mode: ZoomMode| {
+            let mut state = UiState {
+                fullscreen: true,
+                active_path: Some(PathBuf::from(&path)),
+                image_dimensions: Some((frame.width, frame.height)),
+                zoom_mode,
+                ..Default::default()
+            };
+            let xform = ViewportTransform {
+                zoom,
+                pan_offset: [0.0, 0.0],
+                smooth: true,
+                monochrome: false,
+                ..ViewportTransform::default()
+            };
+            let t_ren = Instant::now();
+            let mut passes = 0u32;
+            loop {
+                passes += 1;
+                let raw_input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::Vec2::new(vp_w as f32, vp_h as f32),
+                    )),
+                    ..Default::default()
+                };
+                let mut frame_output = None;
+                let full_output = egui_ctx.run_ui(raw_input, |ui| {
+                    frame_output = Some(ui::build_ui(ui, &mut state));
+                });
+                let ui_output = frame_output.expect("egui");
+                let ppp = full_output.pixels_per_point;
+                let to_free =
+                    renderer.apply_texture_updates(&device, &queue, full_output.textures_delta);
+                let paint_jobs = egui_ctx.tessellate(full_output.shapes, ppp);
+                let (_, needs_more) = renderer.render_into_view(
+                    &device,
+                    &queue,
+                    &target_view,
+                    [vp_w, vp_h],
+                    ppp,
+                    ui_output.central_rect,
+                    xform,
+                    &paint_jobs,
+                );
+                renderer.free_textures(&to_free);
+                if !needs_more || passes >= 16 {
+                    break;
+                }
+            }
+            let _ = device.poll(wgpu::PollType::wait_indefinitely());
+            println!(
+                "render[{label}]: {:?} ({passes} passes), loaded_tiles={}",
+                t_ren.elapsed(),
+                renderer.viewport_mut().loaded_tile_count()
+            );
+
+            // Readback & dump PNG if QUICKLIME_DUMP_DIR is set.
+            let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+            let padded_row = (vp_w * 4).div_ceil(align) * align;
+            let readback = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("large_bench_readback"),
+                size: u64::from(padded_row) * u64::from(vp_h),
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("large_bench_copy"),
+            });
+            encoder.copy_texture_to_buffer(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &target_texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &readback,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(padded_row),
+                        rows_per_image: Some(vp_h),
+                    },
+                },
+                wgpu::Extent3d {
+                    width: vp_w,
+                    height: vp_h,
+                    depth_or_array_layers: 1,
+                },
+            );
+            queue.submit(std::iter::once(encoder.finish()));
+            let slice = readback.slice(..);
+            let (tx, rx) = std::sync::mpsc::channel();
+            slice.map_async(wgpu::MapMode::Read, move |res| {
+                let _ = tx.send(res);
+            });
+            let _ = device.poll(wgpu::PollType::wait_indefinitely());
+            rx.recv().expect("map").expect("map ok");
+            let data = slice.get_mapped_range().expect("mapped range");
+            let mut rgba = Vec::with_capacity((vp_w * vp_h * 4) as usize);
+            for row in 0..vp_h as usize {
+                let start = row * padded_row as usize;
+                rgba.extend_from_slice(&data[start..start + (vp_w * 4) as usize]);
+            }
+            drop(data);
+            readback.unmap();
+            maybe_dump_png(label, vp_w, vp_h, &rgba);
+            renderer.viewport_mut().loaded_tile_count()
+        };
+
+        let shrink_zoom = compute_effective_zoom(
+            ZoomMode::ShrinkToFit,
+            [frame.width, frame.height],
+            [vp_w, vp_h],
+        );
+        let shrink_loaded = render_case("large_jpeg_shrink", shrink_zoom, ZoomMode::ShrinkToFit);
+        assert_eq!(shrink_loaded, 0);
+
+        let lod4_loaded = render_case("large_jpeg_lod4", 0.20, ZoomMode::Manual(0.20));
+        assert!(lod4_loaded > 0 && lod4_loaded <= 20);
+
+        let one_to_one_loaded = render_case("large_jpeg_1to1", 1.0, ZoomMode::ActualSize);
+        assert!(one_to_one_loaded - lod4_loaded <= 4);
     }
 }

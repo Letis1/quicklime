@@ -7,7 +7,8 @@ struct ViewportUniforms {
     tile_origin: vec2<f32>,
     tile_size: vec2<f32>,
     tile_apron: vec2<f32>,
-    _pad: vec2<f32>,
+    tile_lod: f32,
+    _pad: f32,
     color_tone: vec4<f32>,
     color_balance: vec4<f32>,
 }
@@ -87,12 +88,12 @@ fn sample_bilinear_texel_premul(texel_pos: vec2<f32>) -> vec4<f32> {
     return mix(mix(c00, c10, f.x), mix(c01, c11, f.x), f.y);
 }
 
-fn sample_catmull_rom_texel(texel_pos: vec2<f32>) -> vec4<f32> {
+fn sample_catmull_rom_texel(texel_pos: vec2<f32>, effective_zoom: f32) -> vec4<f32> {
     let max_mip = max(i32(textureNumLevels(image_texture)) - 1, 0);
     let mip = select(
         0,
-        clamp(i32(floor(log2(1.0 / uniforms.zoom))) - 1, 0, max_mip),
-        uniforms.zoom < 0.5,
+        clamp(i32(floor(log2(1.0 / effective_zoom))) - 1, 0, max_mip),
+        effective_zoom < 0.5,
     );
     let tex_dims = vec2<i32>(textureDimensions(image_texture, mip));
     let mip_scale = f32(1u << u32(mip));
@@ -119,11 +120,16 @@ fn sample_catmull_rom_texel(texel_pos: vec2<f32>) -> vec4<f32> {
 }
 
 fn sample_catmull_rom(uv: vec2<f32>) -> vec4<f32> {
+    let base_dims = vec2<f32>(textureDimensions(image_texture, 0));
+    let tex_zoom = uniforms.zoom * max(
+        uniforms.image_size.x / max(base_dims.x, 1.0),
+        uniforms.image_size.y / max(base_dims.y, 1.0),
+    );
     let max_mip = max(i32(textureNumLevels(image_texture)) - 1, 0);
     let mip = select(
         0,
-        clamp(i32(floor(log2(1.0 / uniforms.zoom))) - 1, 0, max_mip),
-        uniforms.zoom < 0.5,
+        clamp(i32(floor(log2(1.0 / tex_zoom))) - 1, 0, max_mip),
+        tex_zoom < 0.5,
     );
     let tex_dims = vec2<i32>(textureDimensions(image_texture, mip));
     let tex_size = vec2<f32>(tex_dims);
@@ -323,26 +329,27 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         {
             discard;
         }
+        let lod = select(1.0, max(uniforms.tile_lod, 1.0), tiled_detail);
         let tex_dims = vec2<i32>(textureDimensions(image_texture, 0));
         let max_coord = tex_dims - vec2<i32>(1, 1);
         let full_res_patch =
             tex_dims.x == i32(uniforms.tile_size.x) && tex_dims.y == i32(uniforms.tile_size.y);
         let local_px = select(
-            img_px - uniforms.tile_origin + uniforms.tile_apron,
+            (img_px - uniforms.tile_origin + uniforms.tile_apron) / lod,
             ((img_px - uniforms.tile_origin) / max(uniforms.tile_size, vec2<f32>(1.0)))
                 * vec2<f32>(tex_dims),
             overlay_patch && !full_res_patch,
         );
         var sample: vec4<f32>;
-        if is_one_to_one && (!overlay_patch || full_res_patch) {
+        if is_one_to_one && lod <= 1.0 && (!overlay_patch || full_res_patch) {
             let texel_coord = vec2<i32>(floor(pixel_pos - top_left))
                 - vec2<i32>(uniforms.tile_origin)
                 + vec2<i32>(uniforms.tile_apron);
             sample = load_premul(texel_coord, max_coord, 0);
         } else if !smooth_enabled {
             sample = sample_nearest_texel_premul(local_px);
-        } else if uniforms.zoom < 1.0 && (!overlay_patch || full_res_patch) {
-            sample = sample_catmull_rom_texel(local_px);
+        } else if uniforms.zoom * lod < 1.0 && (!overlay_patch || full_res_patch) {
+            sample = sample_catmull_rom_texel(local_px, uniforms.zoom * lod);
         } else {
             sample = sample_bilinear_texel_premul(local_px);
         }

@@ -58,7 +58,8 @@ pub struct DecodedFrame {
 /// Decoded static, in-memory animated, or stream-backed image ready for GPU upload.
 #[derive(Debug, Clone)]
 pub struct DecodedImage {
-    pub frames: Vec<DecodedFrame>,
+    pub frames: Vec<Arc<DecodedFrame>>,
+    pub overview: Option<Arc<DecodedFrame>>,
     pub format_name: &'static str,
     pub loop_count: LoopCount,
     pub is_multi_page: bool,
@@ -94,8 +95,11 @@ impl DecodedImage {
     /// Returns the approximate heap memory occupied by decoded frames and any compressed stream buffer.
     pub fn approx_byte_size(&self) -> usize {
         let frames_bytes: usize = self.frames.iter().map(|f| f.rgba.len()).sum();
+        let overview_bytes = self.overview.as_ref().map_or(0, |o| o.rgba.len());
         let stream_bytes = self.stream.as_ref().map_or(0, |s| s.bytes.len());
-        frames_bytes.saturating_add(stream_bytes)
+        frames_bytes
+            .saturating_add(overview_bytes)
+            .saturating_add(stream_bytes)
     }
 }
 
@@ -142,6 +146,29 @@ fn decode_bytes_with_budgets(
 
     let mut decoded = decode_bytes_with_budgets_inner(bytes, ext, budgets)?;
     decoded.metadata = metadata::extract_image_metadata(bytes, ext);
+    if decoded.frames.len() == 1
+        && let Some(frame) = decoded.frames.first()
+        && crate::render::viewport::should_use_tiled_upload(frame.width, frame.height, 16_384)
+    {
+        let (ov_w, ov_h) = crate::render::viewport::fit_texture_dimensions(
+            frame.width,
+            frame.height,
+            crate::render::viewport::OVERVIEW_MAX_DIM,
+        );
+        let ov_rgba = crate::render::viewport::downscale_rgba_premultiplied(
+            frame.width,
+            frame.height,
+            &frame.rgba,
+            ov_w,
+            ov_h,
+        );
+        decoded.overview = Some(Arc::new(DecodedFrame {
+            width: ov_w,
+            height: ov_h,
+            rgba: ov_rgba,
+            delay: frame.delay,
+        }));
+    }
     Ok(decoded)
 }
 
@@ -394,9 +421,10 @@ fn decode_jxl(bytes: &[u8], budgets: DecodeBudgets) -> Result<DecodedImage, Stri
         };
 
     if should_stream_early {
-        let first = decode_one_jxl_frame(&mut image, 0)?;
+        let first = Arc::new(decode_one_jxl_frame(&mut image, 0)?);
         return Ok(DecodedImage {
             frames: vec![first],
+            overview: None,
             format_name: "JXL",
             loop_count,
             is_multi_page: false,
@@ -420,6 +448,7 @@ fn decode_jxl(bytes: &[u8], budgets: DecodeBudgets) -> Result<DecodedImage, Stri
             let first = frames.swap_remove(0);
             return Ok(DecodedImage {
                 frames: vec![first],
+                overview: None,
                 format_name: "JXL",
                 loop_count,
                 is_multi_page: false,
@@ -440,6 +469,7 @@ fn decode_jxl(bytes: &[u8], budgets: DecodeBudgets) -> Result<DecodedImage, Stri
             let first = frames.swap_remove(0);
             return Ok(DecodedImage {
                 frames: vec![first],
+                overview: None,
                 format_name: "JXL",
                 loop_count,
                 is_multi_page: false,
@@ -455,11 +485,12 @@ fn decode_jxl(bytes: &[u8], budgets: DecodeBudgets) -> Result<DecodedImage, Stri
             });
         }
         decoded_bytes += frame.rgba.len();
-        frames.push(frame);
+        frames.push(Arc::new(frame));
     }
 
     Ok(DecodedImage {
         frames,
+        overview: None,
         format_name: "JXL",
         loop_count,
         is_multi_page: false,
@@ -659,12 +690,13 @@ fn decode_svg(bytes: &[u8], max_bytes: usize) -> Result<DecodedImage, String> {
     }
 
     Ok(DecodedImage {
-        frames: vec![DecodedFrame {
+        frames: vec![Arc::new(DecodedFrame {
             width,
             height,
             rgba,
             delay: Duration::from_millis(100),
-        }],
+        })],
+        overview: None,
         format_name: "SVG",
         loop_count: LoopCount::Infinite,
         is_multi_page: false,
@@ -726,12 +758,13 @@ fn decode_webp(bytes: &[u8], budgets: DecodeBudgets) -> Result<DecodedImage, Str
         }
         Ok(apply_exif_if_static(
             DecodedImage {
-                frames: vec![DecodedFrame {
+                frames: vec![Arc::new(DecodedFrame {
                     width,
                     height,
                     rgba: raw,
                     delay: Duration::from_millis(100),
-                }],
+                })],
+                overview: None,
                 format_name: "WebP",
                 loop_count: LoopCount::Infinite,
                 is_multi_page: false,
@@ -784,12 +817,13 @@ fn decode_png_or_apng(bytes: &[u8], budgets: DecodeBudgets) -> Result<DecodedIma
         }
         Ok(apply_exif_if_static(
             DecodedImage {
-                frames: vec![DecodedFrame {
+                frames: vec![Arc::new(DecodedFrame {
                     width,
                     height,
                     rgba: raw,
                     delay: Duration::from_millis(100),
-                }],
+                })],
+                overview: None,
                 format_name: "PNG",
                 loop_count: LoopCount::Infinite,
                 is_multi_page: false,
@@ -864,12 +898,13 @@ fn decode_pcx(bytes: &[u8], max_bytes: usize) -> Result<DecodedImage, String> {
     }
 
     Ok(DecodedImage {
-        frames: vec![DecodedFrame {
+        frames: vec![Arc::new(DecodedFrame {
             width,
             height,
             rgba,
             delay: Duration::from_millis(100),
-        }],
+        })],
+        overview: None,
         format_name: "PCX",
         loop_count: LoopCount::Infinite,
         is_multi_page: false,
@@ -975,12 +1010,16 @@ fn decode_tiff(bytes: &[u8], budgets: DecodeBudgets) -> Result<DecodedImage, Str
     let total_pages = count_tiff_pages(bytes).unwrap_or(1);
     let mut decoder =
         Decoder::new(Cursor::new(bytes)).map_err(|err| format!("TIFF decode failed: {err}"))?;
-    let first_page = decode_current_tiff_page(&mut decoder, budgets.max_single_frame)?;
+    let first_page = Arc::new(decode_current_tiff_page(
+        &mut decoder,
+        budgets.max_single_frame,
+    )?);
     let first_bytes = first_page.rgba.len();
 
     if total_pages > 1 && first_bytes.saturating_mul(total_pages) > budgets.max_anim_eager {
         return Ok(DecodedImage {
             frames: vec![first_page],
+            overview: None,
             format_name: "TIFF",
             loop_count: LoopCount::Finite(1),
             is_multi_page: true,
@@ -1011,6 +1050,7 @@ fn decode_tiff(bytes: &[u8], budgets: DecodeBudgets) -> Result<DecodedImage, Str
             let first = frames.swap_remove(0);
             return Ok(DecodedImage {
                 frames: vec![first],
+                overview: None,
                 format_name: "TIFF",
                 loop_count: LoopCount::Finite(1),
                 is_multi_page: true,
@@ -1028,12 +1068,13 @@ fn decode_tiff(bytes: &[u8], budgets: DecodeBudgets) -> Result<DecodedImage, Str
 
         let page = decode_current_tiff_page(&mut decoder, budgets.max_single_frame)?;
         total_bytes += page.rgba.len();
-        frames.push(page);
+        frames.push(Arc::new(page));
     }
 
     let is_multi_page = frames.len() > 1;
     let img = DecodedImage {
         frames,
+        overview: None,
         format_name: "TIFF",
         loop_count: LoopCount::Finite(1),
         is_multi_page,
@@ -1093,12 +1134,13 @@ fn decode_via_image_crate(
 
     Ok(apply_exif_if_static(
         DecodedImage {
-            frames: vec![DecodedFrame {
+            frames: vec![Arc::new(DecodedFrame {
                 width,
                 height,
                 rgba: raw,
                 delay: Duration::from_millis(100),
-            }],
+            })],
+            overview: None,
             format_name: image_format_label(fmt, ext),
             loop_count: LoopCount::Infinite,
             is_multi_page: false,
@@ -1212,7 +1254,8 @@ fn collect_animation_or_promote<'a>(
             first.delay = Duration::from_millis(100);
         }
         return Ok(DecodedImage {
-            frames: vec![first],
+            frames: vec![Arc::new(first)],
+            overview: None,
             format_name,
             loop_count,
             is_multi_page: false,
@@ -1228,12 +1271,12 @@ fn collect_animation_or_promote<'a>(
         });
     }
 
-    let mut out: Vec<DecodedFrame> = Vec::new();
+    let mut out: Vec<Arc<DecodedFrame>> = Vec::new();
     let mut total_bytes = 0usize;
     let mut truncated = false;
 
     loop {
-        let frame = match decode_next(&mut frames) {
+        let mut frame = match decode_next(&mut frames) {
             Ok(Some(frame)) => frame,
             Ok(None) => break,
             Err(err) => {
@@ -1254,10 +1297,11 @@ fn collect_animation_or_promote<'a>(
             let total_frames = estimated_frames.unwrap_or(out.len() + remaining);
             let mut first = out.swap_remove(0);
             if total_frames > 1 && first.delay < Duration::from_millis(10) {
-                first.delay = Duration::from_millis(100);
+                Arc::make_mut(&mut first).delay = Duration::from_millis(100);
             }
             return Ok(DecodedImage {
                 frames: vec![first],
+                overview: None,
                 format_name,
                 loop_count,
                 is_multi_page: false,
@@ -1273,8 +1317,11 @@ fn collect_animation_or_promote<'a>(
             });
         }
 
+        if frame.delay < Duration::from_millis(10) && !out.is_empty() {
+            frame.delay = Duration::from_millis(100);
+        }
         total_bytes += frame.rgba.len();
-        out.push(frame);
+        out.push(Arc::new(frame));
     }
 
     if out.is_empty() {
@@ -1285,13 +1332,14 @@ fn collect_animation_or_promote<'a>(
     if out.len() > 1 {
         for frame in &mut out {
             if frame.delay < Duration::from_millis(10) {
-                frame.delay = Duration::from_millis(100);
+                Arc::make_mut(frame).delay = Duration::from_millis(100);
             }
         }
     }
 
     Ok(DecodedImage {
         frames: out,
+        overview: None,
         format_name,
         loop_count,
         is_multi_page: false,
@@ -1308,7 +1356,7 @@ fn apply_exif_if_static(mut img: DecodedImage, bytes: &[u8]) -> DecodedImage {
     if let Some(orientation) = read_exif_orientation(bytes)
         && orientation != 1
     {
-        let frame = &mut img.frames[0];
+        let frame = Arc::make_mut(&mut img.frames[0]);
         let raw = std::mem::take(&mut frame.rgba);
         let (w, h, rotated) = apply_exif_orientation(frame.width, frame.height, raw, orientation);
         frame.width = w;
@@ -1466,7 +1514,7 @@ mod tests {
         let notify = std::sync::Arc::new(|| {});
         let player = super::stream::AnimationStreamPlayer::with_window_budget(
             spec,
-            decoded.frames[0].clone(),
+            std::sync::Arc::clone(&decoded.frames[0]),
             1600, // 4 frames
             notify,
         );
@@ -1526,7 +1574,7 @@ mod tests {
 
         let player = super::stream::AnimationStreamPlayer::with_window_budget(
             spec,
-            decoded.frames[0].clone(),
+            std::sync::Arc::clone(&decoded.frames[0]),
             1600, // 4 frames max in RAM
             std::sync::Arc::new(|| {}),
         );

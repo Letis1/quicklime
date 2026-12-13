@@ -326,6 +326,7 @@ impl QuicklimeApp {
         self.ui_state.set_entries(source.entry_summaries());
         let warning = source.open_warning();
         let is_empty = source.is_empty();
+        self.apply_startup_fast_decode_if_ready();
         if let Some((fast_path, fast_size, fast_img)) = self.startup.fast_opened_image.take()
             && !is_empty
             && let Some(entry_path) = source.entry_path(start_index)
@@ -337,9 +338,16 @@ impl QuicklimeApp {
         {
             self.cache.insert(key, fast_img);
         }
+        let skip_active_decode = !is_empty
+            && source
+                .entry_path(start_index)
+                .zip(source.entry_meta(start_index).and_then(|m| m.byte_size))
+                .is_some_and(|(p, sz)| self.startup_fast_decode_matches(&p, sz));
         self.source.source = Some(source);
 
         if is_empty {
+            self.startup.fast_opened_image = None;
+            self.startup.fast_target = None;
             self.source.active_entry_id = None;
             self.clear_active_media();
             self.ui_state.active_path = empty_folder_path;
@@ -367,7 +375,7 @@ impl QuicklimeApp {
             self.update_window_title();
             self.request_redraw();
         } else {
-            self.select_entry_immediate(start_index);
+            self.select_entry_with_options(start_index, skip_active_decode);
         }
 
         if let Some(msg) = warning {
@@ -387,6 +395,8 @@ impl QuicklimeApp {
         }
 
         // Invalidate any in-flight decode from the previous source so it cannot overwrite the error.
+        self.startup.fast_opened_image = None;
+        self.startup.fast_target = None;
         self.source.source_id = SourceId(self.source.source_id.0 + 1);
         self.source.source = None;
         self.source.active_folder = None;
@@ -482,6 +492,14 @@ impl QuicklimeApp {
     }
 
     pub(super) fn select_entry_immediate(&mut self, index: usize) {
+        self.select_entry_with_options(index, false);
+    }
+
+    fn select_entry_with_options(&mut self, index: usize, skip_active_decode: bool) {
+        self.startup.fast_opened_image = None;
+        if !skip_active_decode {
+            self.startup.fast_target = None;
+        }
         let Some(source) = self.source.source.clone() else {
             return;
         };
@@ -561,8 +579,13 @@ impl QuicklimeApp {
             }
         }
 
-        self.cache
-            .request_and_prefetch(&source, self.source.source_id, index);
+        if skip_active_decode && self.media.active_image.is_none() {
+            self.cache
+                .prefetch_neighbors_only(&source, self.source.source_id, index);
+        } else {
+            self.cache
+                .request_and_prefetch(&source, self.source.source_id, index);
+        }
         self.update_window_title();
         self.request_redraw();
     }
@@ -979,6 +1002,8 @@ impl QuicklimeApp {
     }
 
     pub(super) fn enter_empty_folder_state(&mut self) {
+        self.startup.fast_opened_image = None;
+        self.startup.fast_target = None;
         self.source.active_index = 0;
         self.source.active_entry_id = None;
         self.clear_active_media();

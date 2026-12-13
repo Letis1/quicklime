@@ -200,7 +200,7 @@ impl AnimationStreamPlayer {
     /// Starts a background stream worker seeded with `first_frame` (frame 0).
     pub fn new(
         spec: StreamingAnimationSpec,
-        first_frame: DecodedFrame,
+        first_frame: Arc<DecodedFrame>,
         on_frame_ready: Arc<dyn Fn() + Send + Sync>,
     ) -> Self {
         Self::with_window_budget(
@@ -214,7 +214,7 @@ impl AnimationStreamPlayer {
     /// Starts a stream worker using an explicit sliding-window byte budget.
     pub fn with_window_budget(
         spec: StreamingAnimationSpec,
-        first_frame: DecodedFrame,
+        first_frame: Arc<DecodedFrame>,
         window_budget_bytes: usize,
         on_frame_ready: Arc<dyn Fn() + Send + Sync>,
     ) -> Self {
@@ -224,7 +224,7 @@ impl AnimationStreamPlayer {
             .min(spec.total_frames.max(4));
 
         let mut frames = BTreeMap::new();
-        frames.insert(0, Arc::new(first_frame));
+        frames.insert(0, first_frame);
 
         let shared = Arc::new((
             Mutex::new(StreamShared {

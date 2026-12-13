@@ -758,7 +758,8 @@ pub(super) fn decode_avif(bytes: &[u8], budgets: DecodeBudgets) -> Result<Decode
     }
 
     Ok(DecodedImage {
-        frames: vec![frame],
+        frames: vec![std::sync::Arc::new(frame)],
+        overview: None,
         format_name: "AVIF",
         loop_count: LoopCount::Finite(1),
         is_multi_page: false,

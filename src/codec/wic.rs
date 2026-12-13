@@ -123,7 +123,12 @@ pub fn decode_with_wic(
             .map_err(|err| format!("WIC frame count query failed: {err}"))?
             .max(1);
 
-        let first = decode_single_wic_frame(&factory, &decoder, 0, budgets.max_single_frame)?;
+        let first = Arc::new(decode_single_wic_frame(
+            &factory,
+            &decoder,
+            0,
+            budgets.max_single_frame,
+        )?);
         let first_bytes = first.rgba.len();
         let format_name = wic_format_label(ext_hint);
 
@@ -132,6 +137,7 @@ pub fn decode_with_wic(
         {
             return Ok(DecodedImage {
                 frames: vec![first],
+                overview: None,
                 format_name,
                 loop_count: LoopCount::Infinite,
                 is_multi_page: true,
@@ -170,6 +176,7 @@ pub fn decode_with_wic(
                 let first_only = frames.swap_remove(0);
                 return Ok(DecodedImage {
                     frames: vec![first_only],
+                    overview: None,
                     format_name,
                     loop_count: LoopCount::Infinite,
                     is_multi_page: true,
@@ -186,12 +193,13 @@ pub fn decode_with_wic(
             }
 
             decoded_bytes += frame.rgba.len();
-            frames.push(frame);
+            frames.push(Arc::new(frame));
         }
 
         let is_multi_page = frames.len() > 1;
         Ok(DecodedImage {
             frames,
+            overview: None,
             format_name,
             loop_count: LoopCount::Infinite,
             is_multi_page,
@@ -260,6 +268,8 @@ unsafe fn decode_single_wic_frame(
 
 fn wic_format_label(ext_hint: Option<&str>) -> &'static str {
     match ext_hint {
+        Some("jpg" | "jpeg" | "jfif") => "JPEG",
+        Some("png") => "PNG",
         Some("heic" | "heif" | "hif") => "HEIC",
         Some("avif") => "AVIF",
         Some("wmf") => "WMF",

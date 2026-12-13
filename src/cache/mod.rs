@@ -170,6 +170,27 @@ impl ImageCache {
         source_id: SourceId,
         active_index: usize,
     ) {
+        self.request_inner(source, source_id, active_index, true);
+    }
+
+    /// Queues neighboring prefetch entries (`+1, +2, -1`) without decoding `active_index`
+    /// (used when a startup fast-decode worker is already decoding `active_index`).
+    pub fn prefetch_neighbors_only(
+        &mut self,
+        source: &Arc<dyn ImageSource>,
+        source_id: SourceId,
+        active_index: usize,
+    ) {
+        self.request_inner(source, source_id, active_index, false);
+    }
+
+    fn request_inner(
+        &mut self,
+        source: &Arc<dyn ImageSource>,
+        source_id: SourceId,
+        active_index: usize,
+        include_active: bool,
+    ) {
         let len = source.len();
         if len == 0 || active_index >= len {
             return;
@@ -196,7 +217,7 @@ impl ImageCache {
         let mut promoted: Option<DecodeJob> = None;
         let old_jobs = std::mem::take(&mut queue.jobs);
         for mut job in old_jobs {
-            if job.key == active_key && promoted.is_none() {
+            if include_active && job.key == active_key && promoted.is_none() {
                 job.index = active_index;
                 job.is_prefetch = false;
                 job.generation = generation;
@@ -209,20 +230,22 @@ impl ImageCache {
         }
 
         let mut added = false;
-        if let Some(job) = promoted {
-            queue.jobs.push_front(job);
-            added = true;
-        } else if !self.entries.contains_key(&active_key)
-            && self.in_flight.insert(active_key.clone())
-        {
-            queue.jobs.push_front(DecodeJob {
-                key: active_key,
-                index: active_index,
-                generation,
-                is_prefetch: false,
-                source: Arc::clone(source),
-            });
-            added = true;
+        if include_active {
+            if let Some(job) = promoted {
+                queue.jobs.push_front(job);
+                added = true;
+            } else if !self.entries.contains_key(&active_key)
+                && self.in_flight.insert(active_key.clone())
+            {
+                queue.jobs.push_front(DecodeJob {
+                    key: active_key,
+                    index: active_index,
+                    generation,
+                    is_prefetch: false,
+                    source: Arc::clone(source),
+                });
+                added = true;
+            }
         }
 
         let sequential = source.is_sequential_archive();
@@ -519,12 +542,13 @@ mod tests {
 
     fn dummy_image(byte_len: usize) -> Arc<DecodedImage> {
         Arc::new(DecodedImage {
-            frames: vec![DecodedFrame {
+            frames: vec![Arc::new(DecodedFrame {
                 width: 1,
                 height: 1,
                 rgba: vec![255; byte_len],
                 delay: Duration::from_millis(100),
-            }],
+            })],
+            overview: None,
             format_name: "PNG",
             loop_count: LoopCount::Infinite,
             is_multi_page: false,

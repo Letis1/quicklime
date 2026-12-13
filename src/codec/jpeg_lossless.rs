@@ -1908,7 +1908,7 @@ mod tests {
                     .unwrap_or_else(|e| panic!("transform {ori:?} failed: {e}"));
                 let transformed_dec = decode_bytes(&transformed_bytes, Some("jpg"))
                     .unwrap_or_else(|e| panic!("re-decode {ori:?} failed: {e}"));
-                let expected = apply_orientation_to_frame(base_decoded.frames[0].clone(), ori);
+                let expected = apply_orientation_to_frame((*base_decoded.frames[0]).clone(), ori);
 
                 assert_eq!(
                     (

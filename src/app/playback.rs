@@ -46,7 +46,7 @@ impl AnimPlayback {
     pub(super) fn tick(
         &mut self,
         now: Instant,
-        frames: &[DecodedFrame],
+        frames: &[Arc<DecodedFrame>],
         loop_count: LoopCount,
     ) -> AnimTick {
         if !self.playing || frames.len() <= 1 {
@@ -105,7 +105,7 @@ impl AnimPlayback {
     /// Toggles playback, restarting from frame 0 if a finite animation already completed.
     /// Returns true if `frame_index` jumped back to 0.
     #[allow(dead_code)]
-    pub(super) fn toggle_play(&mut self, now: Instant, frames: &[DecodedFrame]) -> bool {
+    pub(super) fn toggle_play(&mut self, now: Instant, frames: &[Arc<DecodedFrame>]) -> bool {
         let delay = frames
             .get(self.frame_index)
             .map(|f| f.delay)
@@ -233,12 +233,11 @@ impl QuicklimeApp {
         };
         let mut downscaled_notice = None;
         if let Some(gpu) = &mut self.gpu {
-            match gpu.frame_renderer.viewport_mut().set_image(
+            match gpu.frame_renderer.viewport_mut().set_image_frame(
                 &gpu.device,
                 &gpu.queue,
-                frame.width,
-                frame.height,
-                &frame.rgba,
+                Arc::clone(&frame),
+                img.overview.clone(),
             ) {
                 Ok(scaled) => downscaled_notice = scaled,
                 Err(err) => {
@@ -254,7 +253,7 @@ impl QuicklimeApp {
         let now = Instant::now();
         self.media.anim =
             AnimPlayback::reset_for_image(total_frames, frame.delay, img.is_multi_page, now);
-        self.media.active_displayed_frame = Some(Arc::new(frame.clone()));
+        self.media.active_displayed_frame = Some(Arc::clone(&frame));
 
         if let Some(spec) = img.stream.clone() {
             let proxy = self.proxy.clone();
@@ -378,18 +377,18 @@ impl QuicklimeApp {
     }
 
     pub(super) fn upload_raw_frame_to_gpu(&mut self, frame: Arc<DecodedFrame>, frame_index: usize) {
+        let dims = (frame.width, frame.height);
         if let Some(gpu) = &mut self.gpu
-            && let Err(err) = gpu.frame_renderer.viewport_mut().update_image_pixels(
+            && let Err(err) = gpu.frame_renderer.viewport_mut().update_image_frame(
                 &gpu.device,
                 &gpu.queue,
-                frame.width,
-                frame.height,
-                &frame.rgba,
+                Arc::clone(&frame),
+                None,
             )
         {
             self.ui_state.error_message = Some(err);
         }
-        self.ui_state.image_dimensions = Some((frame.width, frame.height));
+        self.ui_state.image_dimensions = Some(dims);
         self.ui_state.anim_frame_index = frame_index;
         self.media.active_displayed_frame = Some(frame);
         self.sync_camera_transform();
@@ -412,7 +411,7 @@ impl QuicklimeApp {
         let Some(frame) = img.frames.get(target_idx).cloned() else {
             return;
         };
-        self.upload_frame_to_gpu(Arc::new(frame), target_idx);
+        self.upload_frame_to_gpu(frame, target_idx);
     }
 
     pub(super) fn advance_animation_if_due(&mut self, now: Instant) -> AnimTick {
@@ -559,6 +558,7 @@ impl QuicklimeApp {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Arc;
     use std::time::{Duration, Instant};
 
     use super::AnimPlayback;
@@ -568,18 +568,18 @@ mod tests {
     fn animation_tick_waits_between_frames_and_restarts_after_finite_completion() {
         let t0 = Instant::now();
         let frames = [
-            DecodedFrame {
+            Arc::new(DecodedFrame {
                 width: 1,
                 height: 1,
                 rgba: vec![0; 4],
                 delay: Duration::from_millis(100),
-            },
-            DecodedFrame {
+            }),
+            Arc::new(DecodedFrame {
                 width: 1,
                 height: 1,
                 rgba: vec![0; 4],
                 delay: Duration::from_millis(100),
-            },
+            }),
         ];
         let mut anim = AnimPlayback::reset_for_image(frames.len(), frames[0].delay, false, t0);
 

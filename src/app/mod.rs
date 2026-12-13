@@ -305,7 +305,7 @@ impl QuicklimeApp {
             .egui_ctx
             .tessellate(full_output.shapes, pixels_per_point);
 
-        let _ = gpu.frame_renderer.render_into_view(
+        let (_, needs_more_tiles) = gpu.frame_renderer.render_into_view(
             &gpu.device,
             &gpu.queue,
             &target_view,
@@ -325,7 +325,11 @@ impl QuicklimeApp {
             .map(|o| o.repaint_delay)
             .unwrap_or(Duration::MAX);
 
-        let mut soonest_delay = egui_delay;
+        let mut soonest_delay = if needs_more_tiles {
+            Duration::ZERO
+        } else {
+            egui_delay
+        };
         if let Some(d) = toast_remaining {
             soonest_delay = soonest_delay.min(d);
         }

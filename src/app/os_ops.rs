@@ -345,12 +345,13 @@ impl QuicklimeApp {
                 rgba,
             })) => {
                 let decoded = Arc::new(DecodedImage {
-                    frames: vec![DecodedFrame {
+                    frames: vec![Arc::new(DecodedFrame {
                         width,
                         height,
                         rgba: rgba.clone(),
                         delay: Duration::from_millis(100),
-                    }],
+                    })],
+                    overview: None,
                     format_name: "Clipboard",
                     loop_count: LoopCount::Infinite,
                     is_multi_page: false,

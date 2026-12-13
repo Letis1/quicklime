@@ -308,7 +308,6 @@ impl QuicklimeApp {
             .get(self.media.anim.frame_index)
             .or_else(|| img.frames.first())
             .cloned()
-            .map(Arc::new)
     }
 
     pub(super) fn activate_edited_frame(
@@ -327,14 +326,14 @@ impl QuicklimeApp {
         self.ui_state.anim_is_multi_page = false;
         self.sync_anim_seeking_ui();
 
+        let dims = (frame.width, frame.height);
         let mut downscaled_notice = None;
         if let Some(gpu) = &mut self.gpu {
-            match gpu.frame_renderer.viewport_mut().set_image(
+            match gpu.frame_renderer.viewport_mut().set_image_frame(
                 &gpu.device,
                 &gpu.queue,
-                frame.width,
-                frame.height,
-                &frame.rgba,
+                Arc::clone(&frame),
+                None,
             ) {
                 Ok(scaled) => downscaled_notice = scaled,
                 Err(err) => {
@@ -347,7 +346,7 @@ impl QuicklimeApp {
             }
         }
 
-        self.ui_state.image_dimensions = Some((frame.width, frame.height));
+        self.ui_state.image_dimensions = Some(dims);
         self.apply_crop_op_to_ui(prev_dims, crop_op);
         self.media.active_displayed_frame = Some(frame);
         self.sync_edit_ui_state();
@@ -874,7 +873,7 @@ impl QuicklimeApp {
         let raw_frame = if let Some(stream) = &self.media.anim_stream {
             stream.get_frame(idx)
         } else if let Some(img) = &self.media.active_image {
-            img.frames.get(idx).cloned().map(Arc::new)
+            img.frames.get(idx).cloned()
         } else {
             None
         };
