@@ -5,6 +5,7 @@ mod gpu;
 mod input;
 mod os_ops;
 mod playback;
+mod qr;
 mod save_preview;
 mod settings_sync;
 mod source;
@@ -35,6 +36,7 @@ use self::gesture::{ScrollAxis, TouchContext, classify_mouse_wheel};
 use self::gpu::GpuState;
 use self::os_ops::{ClipboardEncodedResult, FileOpOutcome, OsOpsState, should_ignore_self_drop};
 use self::playback::MediaState;
+use self::qr::{QrScanResult, QrState};
 use self::save_preview::save_preview_event_notifier;
 use self::settings_sync::SettingsState;
 use self::source::SourceState;
@@ -63,6 +65,7 @@ pub(crate) enum AppEvent {
     WallpaperFinished(Result<WallpaperStyle, String>),
     PrintFinished(Result<PrintJobOutcome, String>),
     FileOpFinished(Box<FileOpOutcome>),
+    QrScanFinished(QrScanResult),
     FolderWatchDirty(SourceId),
     FolderRescanned {
         source_id: SourceId,
@@ -93,6 +96,7 @@ pub(crate) struct QuicklimeApp {
     camera: CameraState,
     svg_zoom: SvgZoomState,
     os_ops: OsOpsState,
+    qr: QrState,
     settings: SettingsState,
     next_repaint_at: Option<Instant>,
     should_exit: bool,
@@ -181,6 +185,7 @@ impl QuicklimeApp {
             camera,
             svg_zoom,
             os_ops: OsOpsState::new(),
+            qr: QrState::default(),
             settings,
             next_repaint_at: None,
             should_exit: false,
@@ -473,6 +478,9 @@ impl Drop for QuicklimeApp {
         self.cancel_and_clear_svg_zoom();
         self.begin_shutdown_all_videos();
         self.cancel_anim_pre_encode();
+        if let Some(cancel) = &self.qr.active_cancel {
+            cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         self.source.folder_watcher = None;
         self.sync_settings_from_runtime();
         self.flush_settings_if_dirty();
@@ -643,6 +651,7 @@ impl ApplicationHandler<AppEvent> for QuicklimeApp {
             AppEvent::WallpaperFinished(outcome) => self.handle_wallpaper_finished(outcome),
             AppEvent::PrintFinished(outcome) => self.handle_print_finished(outcome),
             AppEvent::FileOpFinished(outcome) => self.handle_file_op_finished(*outcome),
+            AppEvent::QrScanFinished(result) => self.handle_qr_scan_finished(result),
             AppEvent::FolderWatchDirty(source_id) => self.schedule_folder_rescan(source_id),
             AppEvent::FolderRescanned { source_id, result } => {
                 self.handle_folder_rescanned(source_id, result);

@@ -8,7 +8,7 @@ use egui::{Pos2, Vec2};
 use crate::codec::{AnimatedFormat, ImageMetadata, SaveFormat, SaveOptions};
 use crate::ops::{
     CensorMode, ColorAdjustments, CropAspectPreset, CropHandle, CropRect, PrintSettings,
-    QuickFilter, ResizeFilter, SpatialFilter,
+    QrCodeDetection, QuickFilter, ResizeFilter, SpatialFilter,
 };
 use crate::platform::{FileSystemMeta, PrinterInfo, WallpaperStyle, WindowsIntegrationStatus};
 use crate::render::ZoomMode;
@@ -92,6 +92,10 @@ pub enum UiAction {
     ToggleColorAdjustMode,
     ApplyColorAdjust,
     CancelColorAdjust,
+    ToggleQrReader,
+    CloseQrReader,
+    RescanQrReader,
+    OpenQrUrl(String),
     RotateCw,
     RotateCcw,
     Rotate180,
@@ -250,6 +254,27 @@ impl ColorAdjustUiState {
     /// Returns true when neither color adjustments nor a spatial effect alter the image.
     pub fn is_identity(&self) -> bool {
         self.params.is_identity() && self.spatial_filter.is_none_or(SpatialFilter::is_identity)
+    }
+}
+
+/// Non-occluding QR Code Reader panel & viewport overlay state.
+#[derive(Debug, Clone, Default)]
+pub struct QrReaderUiState {
+    pub scanning: bool,
+    pub detections: Vec<QrCodeDetection>,
+    pub selected_index: Option<usize>,
+    pub hovered_index: Option<usize>,
+}
+
+impl QrReaderUiState {
+    /// Initializes QR Reader state in active scanning state.
+    pub fn scanning() -> Self {
+        Self {
+            scanning: true,
+            detections: Vec::new(),
+            selected_index: None,
+            hovered_index: None,
+        }
     }
 }
 
@@ -537,6 +562,7 @@ pub struct UiState {
     pub crop: Option<CropUiState>,
     pub censor: Option<CensorUiState>,
     pub color_adjust: Option<ColorAdjustUiState>,
+    pub qr_reader: Option<QrReaderUiState>,
     pub save_panel: Option<SavePanelState>,
     pub opening_label: Option<String>,
     pub loading: bool,
@@ -613,6 +639,7 @@ impl Default for UiState {
             crop: None,
             censor: None,
             color_adjust: None,
+            qr_reader: None,
             save_panel: None,
             opening_label: None,
             loading: false,

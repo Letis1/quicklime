@@ -2862,6 +2862,137 @@ mod tests {
     }
 
     #[test]
+    fn headless_render_qr_reader_panel() {
+        use qrcode::{Color, EcLevel, QrCode};
+
+        use crate::ops::scan_qr_codes_rgba;
+        use crate::render::ZoomMode;
+        use crate::ui::QrReaderUiState;
+
+        let width = 1280u32;
+        let height = 800u32;
+        let img_w = 800u32;
+        let img_h = 520u32;
+
+        let mut rgba_img = Vec::with_capacity((img_w * img_h * 4) as usize);
+        for y in 0..img_h {
+            for x in 0..img_w {
+                let r = (24 + (x * 16) / img_w) as u8;
+                let g = (28 + (y * 18) / img_h) as u8;
+                let b = 36u8;
+                rgba_img.extend_from_slice(&[r, g, b, 255]);
+            }
+        }
+
+        let blit_qr = |canvas: &mut [u8], data: &[u8], ox: u32, oy: u32, module_px: u32| {
+            let code = QrCode::with_error_correction_level(data, EcLevel::M).expect("qr encode");
+            let n = code.width() as u32;
+            let quiet = 4u32;
+            let side = (n + quiet * 2) * module_px;
+            let colors = code.to_colors();
+            for py in 0..side {
+                for px in 0..side {
+                    let mx = px / module_px;
+                    let my = py / module_px;
+                    let is_dark = if mx >= quiet && my >= quiet && mx < quiet + n && my < quiet + n
+                    {
+                        let qx = (mx - quiet) as usize;
+                        let qy = (my - quiet) as usize;
+                        colors[qy * n as usize + qx] == Color::Dark
+                    } else {
+                        false
+                    };
+                    let c = if is_dark {
+                        [18u8, 20, 24, 255]
+                    } else {
+                        [244u8, 246, 250, 255]
+                    };
+                    let dx = ox + px;
+                    let dy = oy + py;
+                    if dx < img_w && dy < img_h {
+                        let idx = ((dy * img_w + dx) * 4) as usize;
+                        canvas[idx..idx + 4].copy_from_slice(&c);
+                    }
+                }
+            }
+        };
+
+        blit_qr(
+            &mut rgba_img,
+            b"https://quicklime.example/release",
+            70,
+            110,
+            6,
+        );
+        blit_qr(
+            &mut rgba_img,
+            b"WIFI:T:WPA;S:Studio_5G;P:correcthorsebatterystaple;;",
+            430,
+            130,
+            6,
+        );
+
+        let detections = scan_qr_codes_rgba(img_w, img_h, &rgba_img);
+        assert_eq!(detections.len(), 2, "expected 2 QR codes in sample image");
+
+        let mut baseline_state = UiState {
+            source_label: Some(r"C:\Photos\Cards".to_owned()),
+            active_path: Some(PathBuf::from(r"C:\Photos\Cards\qr_sheet.png")),
+            display_name: Some("qr_sheet.png".to_owned()),
+            entry_index: 1,
+            entry_count: 8,
+            image_dimensions: Some((img_w, img_h)),
+            file_size: Some(182_400),
+            format_name: Some("PNG"),
+            zoom_mode: ZoomMode::ShrinkToFit,
+            zoom_percent: 100.0,
+            ..Default::default()
+        };
+        let (_, rect_baseline) = render_offscreen_frame(
+            width,
+            height,
+            &mut baseline_state,
+            Some((img_w, img_h, &rgba_img)),
+            ViewportTransform::default(),
+        );
+
+        let mut qr_state = UiState {
+            source_label: Some(r"C:\Photos\Cards".to_owned()),
+            active_path: Some(PathBuf::from(r"C:\Photos\Cards\qr_sheet.png")),
+            display_name: Some("qr_sheet.png".to_owned()),
+            entry_index: 1,
+            entry_count: 8,
+            image_dimensions: Some((img_w, img_h)),
+            file_size: Some(182_400),
+            format_name: Some("PNG"),
+            zoom_mode: ZoomMode::ShrinkToFit,
+            zoom_percent: 100.0,
+            qr_reader: Some(QrReaderUiState {
+                scanning: false,
+                detections,
+                selected_index: Some(0),
+                hovered_index: None,
+            }),
+            ..Default::default()
+        };
+        let (rgba_panel, rect_panel) = render_offscreen_frame(
+            width,
+            height,
+            &mut qr_state,
+            Some((img_w, img_h, &rgba_img)),
+            ViewportTransform::default(),
+        );
+        maybe_dump_png("qr_reader_mode", width, height, &rgba_panel);
+
+        assert!(
+            rect_panel.x == rect_baseline.x
+                && rect_panel.width < rect_baseline.width
+                && rect_panel.width >= width - 320,
+            "expected right QR reader panel to reserve space outside central_rect, got {rect_panel:?} vs {rect_baseline:?}"
+        );
+    }
+
+    #[test]
     fn headless_lazy_tiles_skip_overview_and_upload_only_visible_tiles() {
         use crate::render::ZoomMode;
 

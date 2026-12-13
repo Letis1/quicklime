@@ -653,6 +653,65 @@ pub fn open_windows_default_apps() -> Result<(), String> {
     }
 }
 
+/// Returns true only for well-formed `http://`, `https://`, or `mailto:` URLs safe to launch.
+pub fn is_safe_external_url(url: &str) -> bool {
+    if url.is_empty()
+        || url.len() > 4096
+        || url.chars().any(|c| c.is_control() || c.is_whitespace())
+    {
+        return false;
+    }
+
+    let lower_prefix_matches = |prefix: &str| {
+        url.get(..prefix.len())
+            .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+    };
+
+    if lower_prefix_matches("https://") || lower_prefix_matches("http://") {
+        let after_scheme = if lower_prefix_matches("https://") {
+            &url[8..]
+        } else {
+            &url[7..]
+        };
+        let authority = after_scheme.split(['/', '?', '#']).next().unwrap_or("");
+        let host_port = authority.rsplit('@').next().unwrap_or("");
+        let host = if host_port.starts_with('[') {
+            host_port
+                .split(']')
+                .next()
+                .map(|s| s.trim_start_matches('['))
+                .unwrap_or("")
+        } else {
+            host_port.split(':').next().unwrap_or("")
+        };
+        return !host.is_empty() && !host.contains('\\') && !host.starts_with('.');
+    }
+
+    if lower_prefix_matches("mailto:") {
+        let rest = &url[7..];
+        let target = rest.split('?').next().unwrap_or("");
+        return !target.is_empty() && target.contains('@') && !target.contains(['/', '\\', ':']);
+    }
+
+    false
+}
+
+/// Launches an external `http://`, `https://`, or `mailto:` URL in the OS default handler.
+pub fn open_external_url(url: &str) -> Result<(), String> {
+    if !is_safe_external_url(url) {
+        return Err("Refusing to open unsupported or unsafe URL scheme.".to_owned());
+    }
+    #[cfg(windows)]
+    {
+        windows::open_external_url(url)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = url;
+        Err("opening external URLs is only supported on Windows".to_owned())
+    }
+}
+
 /// Queries any open Windows Explorer window displaying `dir` for its active sort order.
 pub fn query_explorer_sort_order(dir: &Path) -> Option<FolderSortOrder> {
     #[cfg(windows)]
@@ -1253,5 +1312,40 @@ mod tests {
         // Bottom-up: row 1 first, then row 0.
         assert_eq!(&bgr[0..8], &[255, 128, 0, 0, 0, 0, 0, 0]);
         assert_eq!(&bgr[8..16], &[30, 20, 10, 255, 255, 255, 0, 0]);
+    }
+
+    #[test]
+    fn is_safe_external_url_allows_only_safe_http_https_and_mailto() {
+        use super::is_safe_external_url;
+
+        assert!(is_safe_external_url("https://example.com"));
+        assert!(is_safe_external_url("HTTP://example.org:8080/path?q=1#x"));
+        assert!(is_safe_external_url("https://[::1]:8443/test"));
+        assert!(is_safe_external_url(
+            "mailto:alice@example.com?subject=Hello%20World"
+        ));
+
+        for unsafe_url in [
+            "",
+            "http://",
+            "https:///path",
+            "https://.evil.com",
+            "https://example.com\\path",
+            "https://example.com/has space",
+            "https://example.com/\n",
+            "file:///C:/Windows/System32/cmd.exe",
+            "javascript:alert(1)",
+            "cmd:/c calc",
+            "ms-msdt:id",
+            "C:\\Windows\\notepad.exe",
+            "mailto:",
+            "mailto:not-an-email",
+            "mailto:a@b.com/../../evil",
+        ] {
+            assert!(
+                !is_safe_external_url(unsafe_url),
+                "{unsafe_url:?} should be rejected"
+            );
+        }
     }
 }

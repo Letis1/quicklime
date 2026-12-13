@@ -312,6 +312,23 @@ pub(super) fn build_more_popover(ui: &mut egui::Ui, state: &UiState, actions: &m
     if menu_action_row(
         ui,
         MENU_WIDTH,
+        if state.qr_reader.is_some() {
+            "Close QR Reader"
+        } else {
+            "Scan QR Codes..."
+        },
+        "Q",
+        has_image && !is_video,
+        state.qr_reader.is_some(),
+    )
+    .clicked()
+    {
+        actions.push(UiAction::ToggleQrReader);
+        close_now = true;
+    }
+    if menu_action_row(
+        ui,
+        MENU_WIDTH,
         "Reveal in Explorer",
         "Ctrl+Shift+E",
         can_reveal,
@@ -521,6 +538,23 @@ pub(super) fn build_context_menu_overlay(
                         .clicked()
                     {
                         actions.push(UiAction::CopyImage);
+                        close_menu = true;
+                    }
+                    if menu_action_row(
+                        ui,
+                        MENU_WIDTH,
+                        if state.qr_reader.is_some() {
+                            "Close QR Reader"
+                        } else {
+                            "Scan QR Codes..."
+                        },
+                        "Q",
+                        has_image && !is_video,
+                        state.qr_reader.is_some(),
+                    )
+                    .clicked()
+                    {
+                        actions.push(UiAction::ToggleQrReader);
                         close_menu = true;
                     }
                     if menu_action_row(ui, MENU_WIDTH, "Copy Path", "", copy_loc.is_some(), false)

@@ -166,6 +166,11 @@ impl AnimPlayback {
         }
     }
 
+    pub(super) fn pause(&mut self) {
+        self.playing = false;
+        self.next_frame_at = None;
+    }
+
     pub(super) fn step(&mut self, delta: isize, frame_count: usize) {
         if frame_count <= 1 {
             return;
@@ -244,6 +249,7 @@ impl QuicklimeApp {
         self.ui_state.crop = None;
         self.ui_state.censor = None;
         self.clear_adjust_panel();
+        self.close_qr_reader();
         self.close_save_panel(true);
         self.ui_state.resize_modal = None;
         self.ui_state.wallpaper_modal = None;
@@ -305,6 +311,7 @@ impl QuicklimeApp {
     }
 
     pub(super) fn open_video_entry(&mut self, source: &Arc<dyn ImageSource>, index: usize) {
+        self.close_qr_reader();
         let meta = source.entry_meta(index);
         let max_mb = self.settings.current.video_auto_play_max_mb;
         let max_bytes = max_mb.saturating_mul(1024 * 1024);
@@ -342,6 +349,7 @@ impl QuicklimeApp {
     }
 
     pub(super) fn open_video_entry_force(&mut self, source: &Arc<dyn ImageSource>, index: usize) {
+        self.close_qr_reader();
         self.ui_state.video_gate = None;
         self.retire_active_video();
         let session_id = self.media.video_session_id;
@@ -684,6 +692,7 @@ impl QuicklimeApp {
         self.ui_state.crop = None;
         self.ui_state.censor = None;
         self.clear_adjust_panel();
+        self.close_qr_reader();
         self.close_save_panel(true);
         self.ui_state.resize_modal = None;
         self.ui_state.wallpaper_modal = None;
@@ -795,6 +804,7 @@ impl QuicklimeApp {
                 .toggle_play_with_delay(Instant::now(), frame_count, current_delay);
         self.ui_state.anim_playing = self.media.anim.playing;
         if self.media.anim.playing {
+            self.close_qr_reader();
             self.media.anim_waiting_frame = None;
             if let Some(stream) = &self.media.anim_stream {
                 stream.set_cursor(self.media.anim.frame_index, true);
@@ -812,6 +822,16 @@ impl QuicklimeApp {
         self.request_redraw();
     }
 
+    pub(super) fn pause_animation_playback(&mut self) {
+        self.media.anim.pause();
+        self.ui_state.anim_playing = false;
+        self.media.anim_waiting_frame = None;
+        if let Some(stream) = &self.media.anim_stream {
+            stream.set_cursor(self.media.anim.frame_index, false);
+        }
+        self.sync_anim_seeking_ui();
+    }
+
     pub(super) fn step_anim_frame(&mut self, delta: isize) {
         let Some(img) = self.media.active_image.clone() else {
             return;
@@ -822,6 +842,9 @@ impl QuicklimeApp {
             .as_ref()
             .map(AnimationStreamPlayer::total_frames)
             .unwrap_or(img.frames.len());
+        if total <= 1 {
+            return;
+        }
         self.media.anim.step(delta, total);
         self.ui_state.anim_playing = false;
         self.ui_state.anim_frame_index = self.media.anim.frame_index;
@@ -830,6 +853,9 @@ impl QuicklimeApp {
             stream.set_cursor(self.media.anim.frame_index, false);
         }
         self.upload_current_anim_frame(&img);
+        if self.media.anim_waiting_frame.is_none() {
+            self.rescan_qr_if_open();
+        }
         self.request_redraw();
     }
 
@@ -1022,6 +1048,8 @@ impl QuicklimeApp {
         self.upload_frame_to_gpu(frame, target_idx);
         if self.media.anim.playing {
             self.media.anim.next_frame_at = Some(Instant::now() + delay);
+        } else {
+            self.rescan_qr_if_open();
         }
         self.request_redraw();
     }

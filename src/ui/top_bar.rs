@@ -124,7 +124,7 @@ pub(super) fn build_top_bar(
                 .inner;
             let left_end_x = left_content_rect.max.x;
 
-            // Right zone: Info + Fullscreen + Options (⋯)
+            // Right zone: QR + Info + Fullscreen + Options (⋯)
             let right_bounds = Rect::from_min_max(
                 Pos2::new((left_end_x + 8.0).min(bar_rect.max.x), bar_rect.min.y),
                 bar_rect.max,
@@ -182,13 +182,27 @@ pub(super) fn build_top_bar(
                             Icon::Info,
                             wide_labels.then_some("Info"),
                             btn_h,
-                            state.info_panel_open,
+                            state.info_panel_open && state.qr_reader.is_none(),
                             true,
                             "Image info (I)",
                         )
                         .clicked()
                         {
                             actions.push(UiAction::ToggleInfoPanel);
+                        }
+
+                        if pill_toggle_button(
+                            ui,
+                            Icon::QrCode,
+                            wide_labels.then_some("QR"),
+                            btn_h,
+                            state.qr_reader.is_some(),
+                            can_edit_image,
+                            "Scan QR codes (Q)",
+                        )
+                        .clicked()
+                        {
+                            actions.push(UiAction::ToggleQrReader);
                         }
                     })
                     .response

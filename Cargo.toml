@@ -39,6 +39,8 @@ pollster = "1"
 rav1d = { version = "1.1", default-features = false, features = ["bitdepth_8", "bitdepth_16"] }
 resvg = "0.51"
 rfd = "0.18"
+rqrr = { version = "0.11", default-features = false }
+rxing = { version = "0.9", default-features = false, features = ["decoders", "multi_barcode_readers", "encoding_rs", "qrcode"] }
 sevenz-rust2 = { version = "0.28", features = ["aes256", "bzip2", "zstd"] }
 tiff = "0.11"
 toml_edit = "0.25"
@@ -81,6 +83,9 @@ windows = { version = "0.62", features = [
 
 [target.'cfg(windows)'.build-dependencies]
 embed-resource = "3"
+
+[dev-dependencies]
+qrcode = { version = "0.15", default-features = false }
 
 [profile.dev.package."*"]
 opt-level = 2

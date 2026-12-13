@@ -1,6 +1,7 @@
 pub mod edit;
 pub mod filters;
 pub mod print;
+pub mod qr;
 
 use std::path::{Path, PathBuf};
 
@@ -29,6 +30,11 @@ pub use print::{
     PrintMarginsMm, PrintOrientation, PrintScaleMode, PrintSettings, PrintUnit,
     PrinterDeviceMetrics, RectMm, SourcePixelRect, SourceUvRect, VerticalAlign,
     compute_print_layout, extract_dpi_from_metadata,
+};
+#[allow(unused_imports)]
+pub use qr::{
+    ContactQr, QrCodeDetection, QrEccLevel, QrPayload, WifiQr, parse_qr_payload,
+    scan_qr_codes_rgba, scan_qr_codes_rgba_cancelable,
 };
 
 use crate::platform::RecycledItem;

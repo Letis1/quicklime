@@ -498,6 +498,7 @@ impl QuicklimeApp {
                 Duration::from_secs(3),
             );
         }
+        self.rescan_qr_if_open();
         self.request_redraw();
     }
 
@@ -636,6 +637,7 @@ impl QuicklimeApp {
             self.edit.last_censor_strength = censor.strength;
         }
         self.clear_adjust_panel();
+        self.close_qr_reader();
         self.edit.anim_resume_after_crop = self.media.anim.playing;
         if self.ui_state.save_panel.is_some() {
             self.close_save_panel(true);
@@ -746,6 +748,7 @@ impl QuicklimeApp {
         self.ui_state.crop = None;
         self.edit.anim_resume_after_crop = false;
         self.clear_adjust_panel();
+        self.close_qr_reader();
         if self.ui_state.save_panel.is_some() {
             self.close_save_panel(true);
         }
@@ -812,6 +815,7 @@ impl QuicklimeApp {
         if self.ui_state.save_panel.is_some() {
             self.close_save_panel(true);
         }
+        self.close_qr_reader();
         self.ui_state.color_adjust = Some(ColorAdjustUiState::default());
         self.cancel_and_clear_svg_zoom();
         self.sync_camera_transform();
@@ -1228,6 +1232,7 @@ impl QuicklimeApp {
         self.apply_crop_op_to_ui(prev_dims, crop_op);
         self.sync_edit_ui_state();
         self.update_window_title();
+        self.rescan_qr_if_open();
         self.request_redraw();
     }
 

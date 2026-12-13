@@ -50,6 +50,9 @@ pub enum Icon {
     Volume,
     VolumeMuted,
     Repeat,
+    QrCode,
+    Refresh,
+    ExternalLink,
 }
 
 const ELEVATED_BG: Color32 = Color32::from_rgb(35, 38, 46);
@@ -188,6 +191,15 @@ fn icon_svg(icon: Icon) -> &'static str {
         }
         Icon::Repeat => {
             r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><polyline points="17 3 20 6 17 9"/><path d="M4 11V9a3 3 0 0 1 3-3h13"/><polyline points="7 21 4 18 7 15"/><path d="M20 13v2a3 3 0 0 1-3 3H4"/></svg>"##
+        }
+        Icon::QrCode => {
+            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="4" width="6" height="6" rx="1"/><rect x="14" y="4" width="6" height="6" rx="1"/><rect x="4" y="14" width="6" height="6" rx="1"/><rect x="14" y="14" width="2.2" height="2.2" fill="#ffffff" stroke="none"/><rect x="18" y="14" width="2.2" height="2.2" fill="#ffffff" stroke="none"/><rect x="14" y="18" width="2.2" height="2.2" fill="#ffffff" stroke="none"/><rect x="18" y="18" width="2.2" height="2.2" fill="#ffffff" stroke="none"/></svg>"##
+        }
+        Icon::Refresh => {
+            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M20 11a8 8 0 1 0-2.1 5.4"/><polyline points="20 5 20 11 14 11"/></svg>"##
+        }
+        Icon::ExternalLink => {
+            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M14 5h5v5"/><line x1="10" y1="14" x2="19" y2="5"/><path d="M19 13v4a2 2 0 0 1-2 2H7a2 2 0 0 1-2-2V7a2 2 0 0 1 2-2h4"/></svg>"##
         }
     }
 }

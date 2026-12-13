@@ -191,6 +191,10 @@ impl QuicklimeApp {
                 UiAction::ToggleColorAdjustMode => self.enter_color_adjust_mode(),
                 UiAction::ApplyColorAdjust => self.apply_color_adjust(),
                 UiAction::CancelColorAdjust => self.cancel_color_adjust_mode(),
+                UiAction::ToggleQrReader => self.toggle_qr_reader(),
+                UiAction::CloseQrReader => self.close_qr_reader(),
+                UiAction::RescanQrReader => self.rescan_qr_reader(),
+                UiAction::OpenQrUrl(url) => self.open_qr_url(url),
                 UiAction::RotateCw => {
                     self.apply_orientation_edit(CropTransform::RotateCw);
                 }
@@ -255,6 +259,7 @@ impl QuicklimeApp {
                     self.ui_state.crop = None;
                     self.ui_state.censor = None;
                     self.clear_adjust_panel();
+                    self.close_qr_reader();
                     self.close_save_panel(false);
                     self.sync_edit_ui_state();
                     self.update_window_title();
@@ -541,6 +546,10 @@ impl QuicklimeApp {
                 self.request_redraw();
                 return true;
             }
+            KeyCode::Escape if !key_event.repeat && self.ui_state.qr_reader.is_some() => {
+                self.close_qr_reader();
+                return true;
+            }
             KeyCode::Escape if !key_event.repeat && self.ui_state.fullscreen => {
                 self.toggle_fullscreen();
                 return true;
@@ -629,6 +638,10 @@ impl QuicklimeApp {
             }
             'a' if !key_event.repeat && !ctrl && !alt && !shift => {
                 self.enter_color_adjust_mode();
+                true
+            }
+            'q' if !key_event.repeat && !ctrl && !alt && !shift => {
+                self.toggle_qr_reader();
                 true
             }
             'r' if !key_event.repeat && ctrl && !alt => {
@@ -757,7 +770,12 @@ impl QuicklimeApp {
     }
 
     fn toggle_info_panel(&mut self) {
-        self.ui_state.info_panel_open = !self.ui_state.info_panel_open;
+        if self.ui_state.qr_reader.is_some() {
+            self.close_qr_reader();
+            self.ui_state.info_panel_open = true;
+        } else {
+            self.ui_state.info_panel_open = !self.ui_state.info_panel_open;
+        }
         self.sync_settings_from_runtime();
         self.request_redraw();
     }

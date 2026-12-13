@@ -2038,6 +2038,25 @@ pub(super) fn open_with_default_app(path: &Path) -> Result<(), String> {
     }
 }
 
+pub fn open_external_url(url: &str) -> Result<(), String> {
+    let wide: Vec<u16> = url.encode_utf16().chain(std::iter::once(0)).collect();
+    let hinst = unsafe {
+        ShellExecuteW(
+            None,
+            w!("open"),
+            PCWSTR(wide.as_ptr()),
+            None,
+            None,
+            SW_SHOWNORMAL,
+        )
+    };
+    if (hinst.0 as usize) > 32 {
+        Ok(())
+    } else {
+        Err("could not open URL in default application".to_owned())
+    }
+}
+
 fn watcher_loop(
     dir_handle: SendHandle,
     stop_event: SendHandle,

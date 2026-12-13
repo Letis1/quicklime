@@ -74,15 +74,15 @@ Initial Windows Media Foundation (`IMFMediaEngine`) inline video playback is **i
 | Feature | Description | Priority |
 |---|---|---|
 | OCR (Text Recognition) | Recognize and copy text from the active image (full image or selected region) on demand | TBD |
-| QR Code Reading | Detect and decode QR codes in the active image to inspect, copy, or open decoded payloads (URLs, text, etc.) | TBD |
+
+*(QR Code Reading (`Q`) completed via dual pure-Rust `rxing` + `rqrr` multi-scale pipeline with non-occluding right-side results panel and viewport quadrilateral overlays.)*
 
 - **Initial Scope:**
-  - On-demand OCR text extraction and QR code decoding from the currently displayed image (including edited/cropped views) without impacting idle or normal browsing performance.
+  - On-demand OCR text extraction from the currently displayed image (including edited/cropped views) without impacting idle or normal browsing performance.
 - **Explicit Non-Goals:**
   - **Not** always-on background scanning on every navigation step.
   - **Not** cloud/network OCR APIs (keep image analysis strictly local/offline).
   - **Not** heavy document-layout reconstruction pipelines.
 - **Open Design Questions (to decide later):**
   - **OCR backend on Windows:** `Windows.Media.Ocr` via WinRT using installed OS language packs vs. a bundled local engine.
-  - **QR / barcode library:** Pure-Rust QR decoder choice (e.g. `rqrr` / `rxing`) and potential future 1D/2D barcode support.
   - **Result presentation:** Overlay highlights vs. modal/panel presentation of detected regions and decoded text.
