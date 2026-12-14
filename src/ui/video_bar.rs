@@ -156,9 +156,8 @@ pub(super) fn build_video_bar(
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 6.0;
 
-                        let vol_effective = if video.muted { 0.0 } else { video.volume };
                         if let Some(next_vol) =
-                            build_volume_slider(ui, vol_effective, video.has_audio)
+                            build_volume_slider(ui, video.volume, video.muted, video.has_audio)
                         {
                             video.volume = next_vol;
                             if next_vol > 0.0 {
@@ -323,7 +322,7 @@ pub(super) fn build_video_bar(
         });
 }
 
-fn build_volume_slider(ui: &mut egui::Ui, value: f32, has_audio: bool) -> Option<f32> {
+fn build_volume_slider(ui: &mut egui::Ui, value: f32, muted: bool, has_audio: bool) -> Option<f32> {
     let slider_w = 72.0;
     let slider_h = 22.0;
     let (rect, resp) =
@@ -338,6 +337,9 @@ fn build_volume_slider(ui: &mut egui::Ui, value: f32, has_audio: bool) -> Option
         let frac = ((pos.x - (rect.min.x + pad)) / track_w).clamp(0.0, 1.0);
         changed = Some(frac);
     }
+
+    let effective_muted = muted && changed.is_none_or(|v| v <= 0.0);
+    let v = changed.unwrap_or(value).clamp(0.0, 1.0);
 
     if ui.is_rect_visible(rect) {
         let painter = ui.painter();
@@ -354,8 +356,11 @@ fn build_volume_slider(ui: &mut egui::Ui, value: f32, has_audio: bool) -> Option
             egui::StrokeKind::Inside,
         );
 
-        let v = changed.unwrap_or(value).clamp(0.0, 1.0);
-        let fill_color = if has_audio { ACCENT } else { TEXT_MUTED };
+        let fill_color = if has_audio && !effective_muted {
+            ACCENT
+        } else {
+            TEXT_MUTED
+        };
         if v > 0.0 {
             let fill_rect = Rect::from_min_max(
                 track_rect.min,
@@ -371,11 +376,13 @@ fn build_volume_slider(ui: &mut egui::Ui, value: f32, has_audio: bool) -> Option
         painter.circle_filled(Pos2::new(knob_x, track_rect.center().y), knob_r, knob_color);
     }
 
-    let pct = (changed.unwrap_or(value) * 100.0).round() as u32;
-    let tip = if has_audio {
-        format!("Volume: {pct}% (Up / Down)")
-    } else {
+    let pct = (v * 100.0).round() as u32;
+    let tip = if !has_audio {
         format!("Volume: {pct}% (no audio track detected)")
+    } else if effective_muted {
+        format!("Volume: {pct}% (Muted — Up / Down)")
+    } else {
+        format!("Volume: {pct}% (Up / Down)")
     };
     resp.on_hover_text(tip);
     changed
