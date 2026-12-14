@@ -7,7 +7,7 @@ use std::fmt;
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::SystemTime;
 
 use super::{ImageSource, SourceError, is_supported_media_extension};
@@ -179,6 +179,48 @@ pub(crate) fn read_bounded<R: Read>(
         )));
     }
 
+    Ok(buf)
+}
+
+pub(crate) fn read_bounded_cancellable<R: Read>(
+    mut reader: R,
+    max_bytes: u64,
+    size_hint: Option<u64>,
+    cancel: &AtomicBool,
+) -> Result<Vec<u8>, SourceError> {
+    if cancel.load(Ordering::Acquire) {
+        return Err(SourceError::Cancelled);
+    }
+    if let Some(hint) = size_hint
+        && hint > max_bytes
+    {
+        return Err(SourceError::Other(format!(
+            "archive entry size ({hint} bytes) exceeds {max_bytes}-byte limit"
+        )));
+    }
+
+    let initial_cap = size_hint
+        .map(|s| s.min(8 * 1024 * 1024) as usize)
+        .unwrap_or(0);
+    let mut buf = Vec::with_capacity(initial_cap);
+    let mut chunk = [0u8; 64 * 1024];
+    loop {
+        if cancel.load(Ordering::Acquire) {
+            return Err(SourceError::Cancelled);
+        }
+        let n = reader
+            .read(&mut chunk)
+            .map_err(|err| SourceError::Other(format!("failed reading archive entry: {err}")))?;
+        if n == 0 {
+            break;
+        }
+        if (buf.len() as u64).saturating_add(n as u64) > max_bytes {
+            return Err(SourceError::Other(format!(
+                "archive entry exceeds {max_bytes}-byte limit"
+            )));
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    }
     Ok(buf)
 }
 

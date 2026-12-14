@@ -12,6 +12,7 @@ use crate::source::{
     is_supported_video_extension, normalized_path_id,
 };
 use crate::ui::PasswordPromptState;
+use crate::video::VideoLoadState;
 
 use super::edit::PendingUnsavedAction;
 use super::{AppEvent, QuicklimeApp, absolutize_path, archive_password_key, resolve_folder_dir};
@@ -519,7 +520,10 @@ impl QuicklimeApp {
         let entry_key = cache_key_for(source.as_ref(), self.source.source_id, index);
         let is_video = entry_is_video(source.as_ref(), index);
         let already_active = if is_video {
-            self.media.video_player.is_some()
+            self.media
+                .video_player
+                .as_ref()
+                .is_some_and(|p| p.snapshot().state != VideoLoadState::Error)
                 && entry_key.is_some()
                 && self.media.active_video_key == entry_key
         } else {

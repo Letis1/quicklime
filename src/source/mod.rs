@@ -5,6 +5,8 @@ pub mod natural_sort;
 
 use std::fmt;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::SystemTime;
 
 pub use folder::FolderSource;
@@ -112,6 +114,7 @@ pub struct EntrySummary {
 pub enum SourceError {
     PasswordRequired,
     WrongPassword,
+    Cancelled,
     NotFound(String),
     PermissionDenied(String),
     TooLarge(String),
@@ -123,6 +126,7 @@ impl fmt::Display for SourceError {
         match self {
             Self::PasswordRequired => write!(f, "archive password required"),
             Self::WrongPassword => write!(f, "incorrect archive password"),
+            Self::Cancelled => write!(f, "operation cancelled"),
             Self::NotFound(msg) | Self::PermissionDenied(msg) | Self::TooLarge(msg) => {
                 f.write_str(msg)
             }
@@ -151,6 +155,18 @@ pub trait ImageSource: Send + Sync {
 
     /// Reads the raw encoded bytes of the entry at `index`.
     fn read_bytes(&self, index: usize) -> Result<Vec<u8>, SourceError>;
+
+    /// Reads the raw encoded bytes of `index`, aborting early if `cancel` becomes true.
+    fn read_bytes_cancellable(
+        &self,
+        index: usize,
+        cancel: &Arc<AtomicBool>,
+    ) -> Result<Vec<u8>, SourceError> {
+        if cancel.load(Ordering::Acquire) {
+            return Err(SourceError::Cancelled);
+        }
+        self.read_bytes(index)
+    }
 
     /// Returns the filesystem path for disk-backed entries, or `None` for virtual entries.
     fn entry_path(&self, index: usize) -> Option<PathBuf>;

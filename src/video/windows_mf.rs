@@ -67,7 +67,7 @@ struct SharedPlayerState {
     latest_frame: Mutex<Option<Arc<DecodedFrame>>>,
     commands: Mutex<VecDeque<PlayerCommand>>,
     mf_events: Mutex<VecDeque<MfEventItem>>,
-    shutdown: AtomicBool,
+    shutdown: Arc<AtomicBool>,
     wake_mutex: Mutex<()>,
     wake_cv: Condvar,
 }
@@ -318,7 +318,7 @@ impl MfVideoPlayer {
             latest_frame: Mutex::new(None),
             commands: Mutex::new(VecDeque::new()),
             mf_events: Mutex::new(VecDeque::new()),
-            shutdown: AtomicBool::new(false),
+            shutdown: Arc::new(AtomicBool::new(false)),
             wake_mutex: Mutex::new(()),
             wake_cv: Condvar::new(),
         });
@@ -511,9 +511,10 @@ fn run_mf_worker(
     let mut autoplay_pending = options.autoplay;
     let mut has_first_frame = false;
 
-    while !shared.shutdown.load(Ordering::Acquire) {
+    while active_byte_stream.is_some() && !shared.shutdown.load(Ordering::Acquire) {
         let mut notify_ui = false;
         let mut force_frame_grab = false;
+        let mut terminal_error = false;
 
         let events: Vec<MfEventItem> = shared
             .mf_events
@@ -533,6 +534,7 @@ fn run_mf_worker(
                             VideoErrorKind::Other,
                             "File contains no supported video stream".to_owned(),
                         );
+                        terminal_error = true;
                         notify_ui = true;
                     } else {
                         if let Ok(mut snap) = shared.snapshot.lock() {
@@ -558,6 +560,7 @@ fn run_mf_worker(
                             VideoErrorKind::Other,
                             "File contains no supported video stream".to_owned(),
                         );
+                        terminal_error = true;
                         notify_ui = true;
                     }
                 }
@@ -595,10 +598,16 @@ fn run_mf_worker(
                     autoplay_pending = false;
                     let msg = describe_mf_error(&engine, item.param1, item.param2);
                     set_error_snapshot(shared, VideoErrorKind::Other, msg);
+                    terminal_error = true;
                     notify_ui = true;
                 }
                 _ => {}
             }
+        }
+
+        if terminal_error {
+            on_update();
+            break;
         }
 
         let cmds: Vec<PlayerCommand> = shared
@@ -738,9 +747,14 @@ fn run_mf_worker(
                     let _ = unsafe { engine.Pause() };
                     autoplay_pending = false;
                     set_error_snapshot(shared, VideoErrorKind::Other, err);
-                    notify_ui = true;
+                    terminal_error = true;
                 }
             }
+        }
+
+        if terminal_error {
+            on_update();
+            break;
         }
 
         let (is_loading, is_playing, is_seeking) = sync_snapshot_from_engine(shared, &engine);
@@ -856,14 +870,16 @@ fn open_source_into_engine(
             if shared.shutdown.load(Ordering::Acquire) {
                 return Err((VideoErrorKind::Other, "cancelled".to_owned()));
             }
-            let bytes = source.read_bytes(index).map_err(|err| {
-                let kind = match &err {
-                    SourceError::PasswordRequired => VideoErrorKind::PasswordRequired,
-                    SourceError::WrongPassword => VideoErrorKind::WrongPassword,
-                    _ => VideoErrorKind::Other,
-                };
-                (kind, err.to_string())
-            })?;
+            let bytes = source
+                .read_bytes_cancellable(index, &shared.shutdown)
+                .map_err(|err| {
+                    let kind = match &err {
+                        SourceError::PasswordRequired => VideoErrorKind::PasswordRequired,
+                        SourceError::WrongPassword => VideoErrorKind::WrongPassword,
+                        _ => VideoErrorKind::Other,
+                    };
+                    (kind, err.to_string())
+                })?;
             if shared.shutdown.load(Ordering::Acquire) {
                 return Err((VideoErrorKind::Other, "cancelled".to_owned()));
             }

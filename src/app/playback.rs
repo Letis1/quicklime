@@ -464,6 +464,9 @@ impl QuicklimeApp {
         let Some(player) = &self.media.video_player else {
             return;
         };
+        if player.snapshot().state == VideoLoadState::Error {
+            return;
+        }
         player.toggle_play();
         if let Some(video_ui) = &mut self.ui_state.video {
             if video_ui.ended && !video_ui.looping {
@@ -481,6 +484,9 @@ impl QuicklimeApp {
         let Some(player) = &self.media.video_player else {
             return;
         };
+        if player.snapshot().state == VideoLoadState::Error {
+            return;
+        }
         player.seek(seconds);
         if let Some(video_ui) = &mut self.ui_state.video {
             let dur = video_ui.duration;
@@ -497,6 +503,9 @@ impl QuicklimeApp {
         let Some(player) = &self.media.video_player else {
             return;
         };
+        if player.snapshot().state == VideoLoadState::Error {
+            return;
+        }
         player.seek_relative(delta_secs);
         self.request_redraw();
     }
@@ -505,6 +514,9 @@ impl QuicklimeApp {
         let Some(player) = &self.media.video_player else {
             return;
         };
+        if player.snapshot().state == VideoLoadState::Error {
+            return;
+        }
         player.step_frame(forward);
         if let Some(video_ui) = &mut self.ui_state.video {
             video_ui.playing = false;

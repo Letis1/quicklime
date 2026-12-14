@@ -2,7 +2,8 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::{BufReader, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use chardetng::{EncodingDetector, Iso2022JpDetection, Utf8Detection};
 use zip::ZipArchive;
@@ -10,7 +11,7 @@ use zip::result::ZipError;
 
 use super::{
     ArchiveOpenError, MAX_ARCHIVE_ENTRY_BYTES, entry_file_name, extract_supported_extension,
-    is_ignored_archive_entry, normalize_archive_path, read_bounded,
+    is_ignored_archive_entry, normalize_archive_path, read_bounded, read_bounded_cancellable,
 };
 use crate::source::natural_sort::natural_path_cmp;
 use crate::source::{
@@ -483,6 +484,7 @@ fn map_zip_read_error(err: SourceError, encrypted: bool) -> ArchiveOpenError {
     match err {
         SourceError::PasswordRequired => ArchiveOpenError::PasswordRequired,
         SourceError::WrongPassword => ArchiveOpenError::WrongPassword,
+        SourceError::Cancelled => ArchiveOpenError::Other("operation cancelled".to_owned()),
         SourceError::NotFound(msg)
         | SourceError::PermissionDenied(msg)
         | SourceError::TooLarge(msg) => ArchiveOpenError::Other(msg),
@@ -574,6 +576,69 @@ impl ImageSource for ZipSource {
         }
     }
 
+    fn read_bytes_cancellable(
+        &self,
+        index: usize,
+        cancel: &Arc<AtomicBool>,
+    ) -> Result<Vec<u8>, SourceError> {
+        if cancel.load(Ordering::Acquire) {
+            return Err(SourceError::Cancelled);
+        }
+        let entry = self
+            .entries
+            .get(index)
+            .ok_or_else(|| SourceError::Other(format!("entry index {index} out of bounds")))?;
+
+        if entry.byte_size > MAX_ARCHIVE_ENTRY_BYTES {
+            return Err(SourceError::Other(format!(
+                "archive entry '{}' ({} bytes) exceeds {}-byte limit",
+                entry.internal_path, entry.byte_size, MAX_ARCHIVE_ENTRY_BYTES
+            )));
+        }
+
+        let mut archive = self.archive.lock().expect("zip archive mutex poisoned");
+        if cancel.load(Ordering::Acquire) {
+            return Err(SourceError::Cancelled);
+        }
+        if entry.encrypted {
+            let per_entry_pw = self
+                .entry_passwords
+                .lock()
+                .expect("zip entry passwords mutex poisoned")
+                .get(&index)
+                .cloned();
+            let Some(pw) = per_entry_pw.as_deref().or(self.password.as_deref()) else {
+                return Err(SourceError::PasswordRequired);
+            };
+            let reader = archive
+                .by_index_decrypt(entry.archive_index, pw.as_bytes())
+                .map_err(|err| SourceError::from(map_zip_open_error(err, true)))?;
+            read_bounded_cancellable(
+                reader,
+                MAX_ARCHIVE_ENTRY_BYTES,
+                Some(entry.byte_size),
+                cancel.as_ref(),
+            )
+            .map_err(|err| {
+                if matches!(err, SourceError::Cancelled) {
+                    err
+                } else {
+                    SourceError::from(map_zip_read_error(err, true))
+                }
+            })
+        } else {
+            let reader = archive
+                .by_index(entry.archive_index)
+                .map_err(|err| SourceError::from(map_zip_open_error(err, false)))?;
+            read_bounded_cancellable(
+                reader,
+                MAX_ARCHIVE_ENTRY_BYTES,
+                Some(entry.byte_size),
+                cancel.as_ref(),
+            )
+        }
+    }
+
     fn entry_path(&self, _index: usize) -> Option<PathBuf> {
         None
     }
@@ -646,10 +711,12 @@ impl ImageSource for ZipSource {
 mod tests {
     use std::io::Write;
     use std::path::PathBuf;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     use super::ZipSource;
-    use crate::source::ImageSource;
     use crate::source::archive::ArchiveOpenError;
+    use crate::source::{ImageSource, SourceError};
 
     fn unique_temp_path(name: &str) -> PathBuf {
         let nanos = std::time::SystemTime::now()
@@ -912,6 +979,32 @@ mod tests {
         src.unlock_entry(1, "second-secret")
             .expect("unlock 02.png with second password");
         assert_eq!(src.read_bytes(1).expect("read 02.png"), img2);
+
+        drop(src);
+        let _ = std::fs::remove_file(&path);
+    }
+
+    #[test]
+    fn zip_source_read_bytes_cancellable_aborts_after_lock_wait() {
+        let path = unique_temp_path("cancel_wait.cbz");
+        let img = tiny_png([20, 200, 90]);
+        let zip_bytes = build_minimal_legacy_zip(&[(b"01.png", &[], &img)]);
+        std::fs::write(&path, &zip_bytes).expect("write zip");
+
+        let src = Arc::new(ZipSource::open(&path, None).expect("open zip"));
+        let cancel = Arc::new(AtomicBool::new(false));
+        let guard = src.archive.lock().expect("lock archive");
+
+        let src_worker = Arc::clone(&src);
+        let cancel_worker = Arc::clone(&cancel);
+        let handle =
+            std::thread::spawn(move || src_worker.read_bytes_cancellable(0, &cancel_worker));
+        std::thread::sleep(std::time::Duration::from_millis(20));
+        cancel.store(true, Ordering::Release);
+        drop(guard);
+
+        let result = handle.join().expect("join cancel worker");
+        assert_eq!(result, Err(SourceError::Cancelled));
 
         drop(src);
         let _ = std::fs::remove_file(&path);

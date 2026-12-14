@@ -1,5 +1,6 @@
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread::JoinHandle;
 
@@ -37,6 +38,7 @@ struct RarArchiveData {
 
 struct RarStreamRequest {
     target_index: usize,
+    cancel: Option<Arc<AtomicBool>>,
     reply: mpsc::Sender<Result<Vec<u8>, SourceError>>,
 }
 
@@ -58,13 +60,18 @@ impl SolidRarStream {
         }
     }
 
-    fn extract(&self, target_index: usize) -> Result<Vec<u8>, SourceError> {
+    fn extract(
+        &self,
+        target_index: usize,
+        cancel: Option<Arc<AtomicBool>>,
+    ) -> Result<Vec<u8>, SourceError> {
         let Some(tx) = &self.tx else {
             return Err(SourceError::Other("RAR solid worker shut down".to_owned()));
         };
         let (reply_tx, reply_rx) = mpsc::channel();
         tx.send(RarStreamRequest {
             target_index,
+            cancel,
             reply: reply_tx,
         })
         .map_err(|_| SourceError::Other("RAR solid worker unavailable".to_owned()))?;
@@ -180,20 +187,32 @@ impl RarSource {
             if password.is_none() {
                 return Err(ArchiveOpenError::PasswordRequired);
             }
-            source.extract_entry(enc_idx).map_err(|err| match err {
-                SourceError::PasswordRequired => ArchiveOpenError::PasswordRequired,
-                SourceError::WrongPassword => ArchiveOpenError::WrongPassword,
-                SourceError::NotFound(msg)
-                | SourceError::PermissionDenied(msg)
-                | SourceError::TooLarge(msg)
-                | SourceError::Other(msg) => ArchiveOpenError::Other(msg),
-            })?;
+            source
+                .extract_entry(enc_idx, None)
+                .map_err(|err| match err {
+                    SourceError::PasswordRequired => ArchiveOpenError::PasswordRequired,
+                    SourceError::WrongPassword => ArchiveOpenError::WrongPassword,
+                    SourceError::Cancelled => {
+                        ArchiveOpenError::Other("operation cancelled".to_owned())
+                    }
+                    SourceError::NotFound(msg)
+                    | SourceError::PermissionDenied(msg)
+                    | SourceError::TooLarge(msg)
+                    | SourceError::Other(msg) => ArchiveOpenError::Other(msg),
+                })?;
         }
 
         Ok(source)
     }
 
-    fn extract_entry(&self, index: usize) -> Result<Vec<u8>, SourceError> {
+    fn extract_entry(
+        &self,
+        index: usize,
+        cancel: Option<&Arc<AtomicBool>>,
+    ) -> Result<Vec<u8>, SourceError> {
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Err(SourceError::Cancelled);
+        }
         let target = self
             .data
             .entries
@@ -216,16 +235,22 @@ impl RarSource {
 
         if self.is_solid {
             let mut guard = self.solid_stream.lock().expect("rar solid mutex poisoned");
+            if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                return Err(SourceError::Cancelled);
+            }
             let stream = guard.get_or_insert_with(|| {
                 SolidRarStream::spawn(Arc::clone(&self.data), Arc::clone(&self.store))
             });
-            return stream.extract(index);
+            return stream.extract(index, cancel.map(Arc::clone));
         }
 
         let _extract_guard = self
             .extract_lock
             .lock()
             .expect("rar extract mutex poisoned");
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Err(SourceError::Cancelled);
+        }
         {
             let mut store = self.store.lock().expect("rar spill store mutex poisoned");
             if let Some(cached) = store.get(index) {
@@ -240,10 +265,17 @@ impl RarSource {
             .map_err(|err| SourceError::from(map_unrar_error(&err, had_password)))?;
 
         let mut raw_idx = 0usize;
-        while let Some(header) = cursor
-            .read_header()
-            .map_err(|err| SourceError::from(map_unrar_error(&err, had_password)))?
-        {
+        while let Some(header) = {
+            if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                return Err(SourceError::Cancelled);
+            }
+            cursor
+                .read_header()
+                .map_err(|err| SourceError::from(map_unrar_error(&err, had_password)))?
+        } {
+            if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                return Err(SourceError::Cancelled);
+            }
             if raw_idx == target.raw_index {
                 let (bytes, _next) = header
                     .read()
@@ -281,6 +313,14 @@ fn solid_rar_worker(
     let mut active_cursor: Option<(usize, OpenArchive<Process, CursorBeforeHeader>)> = None;
 
     for req in rx {
+        if req
+            .cancel
+            .as_ref()
+            .is_some_and(|c| c.load(Ordering::Acquire))
+        {
+            let _ = req.reply.send(Err(SourceError::Cancelled));
+            continue;
+        }
         let result = advance_solid_rar(&mut active_cursor, &data, &store, req.target_index);
         let _ = req.reply.send(result);
     }
@@ -420,7 +460,15 @@ impl ImageSource for RarSource {
     }
 
     fn read_bytes(&self, index: usize) -> Result<Vec<u8>, SourceError> {
-        self.extract_entry(index)
+        self.extract_entry(index, None)
+    }
+
+    fn read_bytes_cancellable(
+        &self,
+        index: usize,
+        cancel: &Arc<AtomicBool>,
+    ) -> Result<Vec<u8>, SourceError> {
+        self.extract_entry(index, Some(cancel))
     }
 
     fn entry_path(&self, _index: usize) -> Option<PathBuf> {

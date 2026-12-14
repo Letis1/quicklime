@@ -2,6 +2,7 @@ use std::collections::HashMap;
 use std::fs::File;
 use std::io::BufReader;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 
 use sevenz_rust2::{Archive, ArchiveEntry, BlockDecoder, Error as SevenZError, Password};
@@ -9,7 +10,7 @@ use sevenz_rust2::{Archive, ArchiveEntry, BlockDecoder, Error as SevenZError, Pa
 use super::{
     ArchiveFileStamp, ArchiveOpenError, MAX_ARCHIVE_ENTRY_BYTES, SOLID_CACHE_BUDGET_BYTES,
     SOLID_DISK_SPILL_BUDGET_BYTES, SolidSpillStore, entry_file_name, extract_supported_extension,
-    is_ignored_archive_entry, normalize_archive_path, read_bounded,
+    is_ignored_archive_entry, normalize_archive_path, read_bounded, read_bounded_cancellable,
 };
 use crate::source::natural_sort::natural_path_cmp;
 use crate::source::{
@@ -354,6 +355,9 @@ impl SevenZSource {
                 .map_err(|err| match err {
                     SourceError::PasswordRequired => ArchiveOpenError::PasswordRequired,
                     SourceError::WrongPassword => ArchiveOpenError::WrongPassword,
+                    SourceError::Cancelled => {
+                        ArchiveOpenError::Other("operation cancelled".to_owned())
+                    }
                     SourceError::NotFound(msg)
                     | SourceError::PermissionDenied(msg)
                     | SourceError::TooLarge(msg) => ArchiveOpenError::Other(msg),
@@ -371,6 +375,17 @@ impl SevenZSource {
     }
 
     fn decode_entry_block(&self, index: usize) -> Result<Vec<u8>, SourceError> {
+        self.decode_entry_block_inner(index, None)
+    }
+
+    fn decode_entry_block_inner(
+        &self,
+        index: usize,
+        cancel: Option<&AtomicBool>,
+    ) -> Result<Vec<u8>, SourceError> {
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Err(SourceError::Cancelled);
+        }
         let entry = self
             .data
             .entries
@@ -393,6 +408,9 @@ impl SevenZSource {
 
         // Serialize block decoding so parallel prefetch workers do not decode the same solid stream concurrently.
         let _decode_guard = self.decode_lock.lock().expect("7z decode mutex poisoned");
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Err(SourceError::Cancelled);
+        }
         {
             let mut store = self.store.lock().expect("7z spill store mutex poisoned");
             if let Some(cached) = store.get(index) {
@@ -458,63 +476,78 @@ impl SevenZSource {
         let had_password = !self.data.password.is_empty();
         let entry_encrypted = entry.encrypted;
 
-        decoder
-            .for_each_entries(&mut |arch_entry, reader| {
-                let matched_entry_idx = entry_file_index(&self.data.archive.files, arch_entry)
-                    .and_then(|file_idx| self.data.file_index_to_entry.get(&file_idx).copied())
-                    .or_else(|| {
-                        self.data.entries.iter().position(|e| {
-                            e.block_index == Some(block_index)
-                                && e.byte_size == arch_entry.size()
-                                && normalize_archive_path(arch_entry.name()) == e.internal_path
-                        })
-                    });
+        let decode_res = decoder.for_each_entries(&mut |arch_entry, reader| {
+            if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+                return Ok(false);
+            }
+            let matched_entry_idx = entry_file_index(&self.data.archive.files, arch_entry)
+                .and_then(|file_idx| self.data.file_index_to_entry.get(&file_idx).copied())
+                .or_else(|| {
+                    self.data.entries.iter().position(|e| {
+                        e.block_index == Some(block_index)
+                            && e.byte_size == arch_entry.size()
+                            && normalize_archive_path(arch_entry.name()) == e.internal_path
+                    })
+                });
 
-                let Some(entry_idx) = matched_entry_idx else {
-                    std::io::copy(reader, &mut std::io::sink())?;
-                    return Ok(true);
-                };
+            let Some(entry_idx) = matched_entry_idx else {
+                std::io::copy(reader, &mut std::io::sink())?;
+                return Ok(true);
+            };
 
-                let meta = &self.data.entries[entry_idx];
-                if meta.file_index == target_file_index {
-                    let bytes = read_bounded(reader, MAX_ARCHIVE_ENTRY_BYTES, Some(meta.byte_size))
-                        .map_err(|err| std::io::Error::other(err.to_string()))?;
-                    target_bytes = Some(bytes.clone());
-                    self.store
-                        .lock()
-                        .expect("7z spill store mutex poisoned")
-                        .insert(entry_idx, bytes);
-                    return Ok(false);
+            let meta = &self.data.entries[entry_idx];
+            if meta.file_index == target_file_index {
+                let bytes = match cancel {
+                    Some(c) => read_bounded_cancellable(
+                        reader,
+                        MAX_ARCHIVE_ENTRY_BYTES,
+                        Some(meta.byte_size),
+                        c,
+                    ),
+                    None => read_bounded(reader, MAX_ARCHIVE_ENTRY_BYTES, Some(meta.byte_size)),
                 }
-
-                let already_stored = self
-                    .store
+                .map_err(|err| std::io::Error::other(err.to_string()))?;
+                target_bytes = Some(bytes.clone());
+                self.store
                     .lock()
                     .expect("7z spill store mutex poisoned")
-                    .contains(entry_idx);
-                if !already_stored
-                    && !is_supported_video_extension(&meta.extension)
-                    && meta.byte_size <= MAX_ARCHIVE_ENTRY_BYTES
-                {
-                    let bytes = read_bounded(reader, MAX_ARCHIVE_ENTRY_BYTES, Some(meta.byte_size))
-                        .map_err(|err| std::io::Error::other(err.to_string()))?;
-                    self.store
-                        .lock()
-                        .expect("7z spill store mutex poisoned")
-                        .insert(entry_idx, bytes);
-                } else {
-                    std::io::copy(reader, &mut std::io::sink())?;
-                }
+                    .insert(entry_idx, bytes);
+                return Ok(false);
+            }
 
-                Ok(true)
-            })
-            .map_err(|err| {
-                if entry_encrypted {
-                    SourceError::from(map_sevenz_error(err, had_password))
-                } else {
-                    SourceError::Other(format!("failed decoding 7z block: {err}"))
-                }
-            })?;
+            let already_stored = self
+                .store
+                .lock()
+                .expect("7z spill store mutex poisoned")
+                .contains(entry_idx);
+            if !already_stored
+                && !is_supported_video_extension(&meta.extension)
+                && meta.byte_size <= MAX_ARCHIVE_ENTRY_BYTES
+            {
+                let bytes = read_bounded(reader, MAX_ARCHIVE_ENTRY_BYTES, Some(meta.byte_size))
+                    .map_err(|err| std::io::Error::other(err.to_string()))?;
+                self.store
+                    .lock()
+                    .expect("7z spill store mutex poisoned")
+                    .insert(entry_idx, bytes);
+            } else {
+                std::io::copy(reader, &mut std::io::sink())?;
+            }
+
+            Ok(true)
+        });
+
+        if cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
+            return Err(SourceError::Cancelled);
+        }
+
+        decode_res.map_err(|err| {
+            if entry_encrypted {
+                SourceError::from(map_sevenz_error(err, had_password))
+            } else {
+                SourceError::Other(format!("failed decoding 7z block: {err}"))
+            }
+        })?;
 
         target_bytes.ok_or_else(|| {
             SourceError::Other(format!(
@@ -599,6 +632,14 @@ impl ImageSource for SevenZSource {
 
     fn read_bytes(&self, index: usize) -> Result<Vec<u8>, SourceError> {
         self.decode_entry_block(index)
+    }
+
+    fn read_bytes_cancellable(
+        &self,
+        index: usize,
+        cancel: &Arc<AtomicBool>,
+    ) -> Result<Vec<u8>, SourceError> {
+        self.decode_entry_block_inner(index, Some(cancel.as_ref()))
     }
 
     fn entry_path(&self, _index: usize) -> Option<PathBuf> {
