@@ -9,7 +9,7 @@ pub mod svg;
 #[cfg(windows)]
 mod wic;
 
-pub use anim_encode::{AnimatedFormat, transform_animation};
+pub use anim_encode::{AnimatedFormat, WEBP_MAX_DIMENSION, transform_animation};
 pub use color::OutputColorProfile;
 pub use encode::{DEFAULT_JPEG_QUALITY, SaveFormat, encode_rgba_to_format, write_file_atomic};
 pub use svg::{

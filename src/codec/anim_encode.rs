@@ -11,7 +11,10 @@ use image::AnimationDecoder;
 use image::metadata::LoopCount as ImageLoopCount;
 
 use super::{DecodedFrame, DecodedImage};
-use crate::ops::{CropRect, Orientation, bake_monochrome_rgba, srgb_rgb_to_luma_u8};
+use crate::ops::{AnimEditState, CropRect, Orientation, srgb_rgb_to_luma_u8};
+
+/// Maximum canvas width or height supported by the WebP container specification.
+pub const WEBP_MAX_DIMENSION: u32 = 16_383;
 
 /// Animated container formats that support live orientation transforms and full re-encoding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -66,15 +69,14 @@ impl AnimatedFormat {
     }
 }
 
-/// Re-encodes an animated GIF, APNG, or WebP with `orientation` and `monochrome` applied to every frame.
+/// Re-encodes an animated GIF, APNG, or WebP with `state` applied to every frame.
 pub fn transform_animation(
     raw_bytes: &[u8],
     format: AnimatedFormat,
-    orientation: Orientation,
-    monochrome: bool,
+    state: &AnimEditState,
     cancel: &AtomicBool,
 ) -> Result<Vec<u8>, String> {
-    if orientation.is_identity() && !monochrome {
+    if state.is_identity() {
         return Ok(raw_bytes.to_vec());
     }
     if cancel.load(Ordering::Relaxed) {
@@ -82,9 +84,15 @@ pub fn transform_animation(
     }
 
     match format {
-        AnimatedFormat::Gif => transform_gif_lossless(raw_bytes, orientation, monochrome, cancel),
-        AnimatedFormat::Apng => transform_apng_lossless(raw_bytes, orientation, monochrome, cancel),
-        AnimatedFormat::WebP => transform_webp_animated(raw_bytes, orientation, monochrome, cancel),
+        AnimatedFormat::Gif => {
+            if let Some((crop, orientation)) = state.lossless_gif_plan() {
+                transform_gif_lossless(raw_bytes, crop, orientation, state.monochrome, cancel)
+            } else {
+                transform_gif_rgba(raw_bytes, state, cancel)
+            }
+        }
+        AnimatedFormat::Apng => transform_apng_lossless(raw_bytes, state, cancel),
+        AnimatedFormat::WebP => transform_webp_animated(raw_bytes, state, cancel),
     }
 }
 
@@ -107,6 +115,7 @@ fn check_cancelled(cancel: &AtomicBool) -> Result<(), String> {
 
 fn transform_gif_lossless(
     raw_bytes: &[u8],
+    crop: Option<CropRect>,
     orientation: Orientation,
     monochrome: bool,
     cancel: &AtomicBool,
@@ -119,7 +128,10 @@ fn transform_gif_lossless(
 
     let screen_w = u32::from(decoder.width()).max(1);
     let screen_h = u32::from(decoder.height()).max(1);
-    let (out_w, out_h) = orientation.transformed_dimensions(screen_w, screen_h);
+    let crop_rect = crop.map(|r| r.clamped(screen_w, screen_h));
+    let canvas_w = crop_rect.map_or(screen_w, |r| r.width);
+    let canvas_h = crop_rect.map_or(screen_h, |r| r.height);
+    let (out_w, out_h) = orientation.transformed_dimensions(canvas_w, canvas_h);
     let out_w_u16 = u16::try_from(out_w).map_err(|_| "GIF width exceeds 65535".to_owned())?;
     let out_h_u16 = u16::try_from(out_h).map_err(|_| "GIF height exceeds 65535".to_owned())?;
 
@@ -145,7 +157,6 @@ fn transform_gif_lossless(
         .map_err(|err| format!("GIF frame decode failed: {err}"))?
     {
         check_cancelled(cancel)?;
-        frame_count += 1;
 
         let fw = u32::from(src_frame.width);
         let fh = u32::from(src_frame.height);
@@ -178,15 +189,67 @@ fn transform_gif_lossless(
                 (cw, ch, Cow::Owned(buf))
             };
 
-        let src_rect = CropRect {
-            x: fl,
-            y: ft,
-            width: clip_w,
-            height: clip_h,
+        frame_count += 1;
+
+        let (src_rect, sub_indices) = if let Some(cr) = crop_rect {
+            let ix0 = fl.max(cr.x);
+            let iy0 = ft.max(cr.y);
+            let ix1 = (fl + clip_w).min(cr.x + cr.width);
+            let iy1 = (ft + clip_h).min(cr.y + cr.height);
+            if ix0 >= ix1 || iy0 >= iy1 {
+                // Frame lies outside the crop region: emit a 1x1 transparent no-op frame to preserve timing.
+                let fallback_pal = (global_palette.len() < 3).then(|| vec![0u8; 6]);
+                let noop_frame = gif::Frame {
+                    delay: src_frame.delay,
+                    dispose: gif::DisposalMethod::Keep,
+                    transparent: Some(0),
+                    needs_user_input: src_frame.needs_user_input,
+                    top: 0,
+                    left: 0,
+                    width: 1,
+                    height: 1,
+                    interlaced: false,
+                    palette: fallback_pal,
+                    buffer: Cow::Owned(vec![0]),
+                };
+                encoder
+                    .write_frame(&noop_frame)
+                    .map_err(|err| format!("GIF frame write failed: {err}"))?;
+                continue;
+            }
+            let sw = ix1 - ix0;
+            let sh = iy1 - iy0;
+            let ox = (ix0 - fl) as usize;
+            let oy = (iy0 - ft) as usize;
+            let mut buf = Vec::with_capacity((sw as usize) * (sh as usize));
+            for row in 0..(sh as usize) {
+                let start = (oy + row) * (clip_w as usize) + ox;
+                buf.extend_from_slice(&clipped_indices[start..start + (sw as usize)]);
+            }
+            (
+                CropRect {
+                    x: ix0 - cr.x,
+                    y: iy0 - cr.y,
+                    width: sw,
+                    height: sh,
+                },
+                Cow::Owned(buf),
+            )
+        } else {
+            (
+                CropRect {
+                    x: fl,
+                    y: ft,
+                    width: clip_w,
+                    height: clip_h,
+                },
+                clipped_indices,
+            )
         };
-        let dst_rect = orientation.apply_to_crop_rect(src_rect, screen_w, screen_h);
+
+        let dst_rect = orientation.apply_to_crop_rect(src_rect, canvas_w, canvas_h);
         let (new_w, new_h, transformed_indices) =
-            orientation.apply_to_indexed(clip_w, clip_h, &clipped_indices);
+            orientation.apply_to_indexed(src_rect.width, src_rect.height, &sub_indices);
 
         let local_palette = src_frame.palette.as_deref().map(|pal| {
             let mut v = pal.to_vec();
@@ -224,6 +287,103 @@ fn transform_gif_lossless(
     Ok(out)
 }
 
+fn transform_gif_rgba(
+    raw_bytes: &[u8],
+    state: &AnimEditState,
+    cancel: &AtomicBool,
+) -> Result<Vec<u8>, String> {
+    let repeat = gif::DecodeOptions::new()
+        .read_info(Cursor::new(raw_bytes))
+        .map_err(|err| format!("GIF header read failed: {err}"))?
+        .repeat();
+
+    let decoder = image::codecs::gif::GifDecoder::new(Cursor::new(raw_bytes))
+        .map_err(|err| format!("GIF decode failed: {err}"))?;
+    let frames = decoder.into_frames();
+
+    let mut encoder: Option<gif::Encoder<Vec<u8>>> = None;
+    let mut frame_count = 0usize;
+
+    for (idx, frame_res) in frames.enumerate() {
+        check_cancelled(cancel)?;
+        let frame = frame_res.map_err(|err| format!("GIF frame {idx} decode failed: {err}"))?;
+        let delay_ms = delay_ms_from_image_frame(&frame);
+        let delay_cs = ((u64::from(delay_ms) + 5) / 10).min(u64::from(u16::MAX)) as u16;
+        let rgba_buf = frame.into_buffer();
+        let (width, height) = rgba_buf.dimensions();
+        let mut transformed = state.apply_to_frame(&DecodedFrame {
+            width,
+            height,
+            rgba: rgba_buf.into_raw(),
+            delay: Duration::from_millis(u64::from(delay_ms)),
+        })?;
+
+        let out_w_u16 =
+            u16::try_from(transformed.width).map_err(|_| "GIF width exceeds 65535".to_owned())?;
+        let out_h_u16 =
+            u16::try_from(transformed.height).map_err(|_| "GIF height exceeds 65535".to_owned())?;
+
+        let enc = match encoder.as_mut() {
+            Some(enc) => enc,
+            None => {
+                let mut created = gif::Encoder::new(Vec::new(), out_w_u16, out_h_u16, &[])
+                    .map_err(|err| format!("GIF encoder init failed: {err}"))?;
+                created
+                    .set_repeat(repeat)
+                    .map_err(|err| format!("GIF repeat write failed: {err}"))?;
+                encoder = Some(created);
+                encoder.as_mut().expect("just initialized")
+            }
+        };
+
+        let mut any_opaque = false;
+        for px in transformed.rgba.as_chunks_mut::<4>().0 {
+            if px[3] < 128 {
+                *px = [0, 0, 0, 0];
+            } else {
+                px[3] = 255;
+                any_opaque = true;
+            }
+        }
+
+        let gif_frame = if !any_opaque {
+            gif::Frame {
+                delay: delay_cs,
+                dispose: gif::DisposalMethod::Background,
+                transparent: Some(0),
+                top: 0,
+                left: 0,
+                width: 1,
+                height: 1,
+                interlaced: false,
+                palette: Some(vec![0u8; 6]),
+                buffer: Cow::Owned(vec![0]),
+                ..Default::default()
+            }
+        } else {
+            let mut f =
+                gif::Frame::from_rgba_speed(out_w_u16, out_h_u16, &mut transformed.rgba, 10);
+            f.delay = delay_cs;
+            f.dispose = gif::DisposalMethod::Background;
+            f
+        };
+
+        enc.write_frame(&gif_frame)
+            .map_err(|err| format!("GIF frame {idx} write failed: {err}"))?;
+        frame_count += 1;
+    }
+
+    let Some(enc) = encoder else {
+        return Err("GIF contains zero frames".to_owned());
+    };
+    if frame_count == 0 {
+        return Err("GIF contains zero frames".to_owned());
+    }
+
+    enc.into_inner()
+        .map_err(|err| format!("GIF finalize failed: {err}"))
+}
+
 fn delay_ms_from_image_frame(frame: &image::Frame) -> u32 {
     let (num, den) = frame.delay().numer_denom_ms();
     if den == 0 {
@@ -244,8 +404,7 @@ fn delay_fraction_for_apng(delay_ms: u32) -> (u16, u16) {
 
 fn transform_apng_lossless(
     raw_bytes: &[u8],
-    orientation: Orientation,
-    monochrome: bool,
+    state: &AnimEditState,
     cancel: &AtomicBool,
 ) -> Result<Vec<u8>, String> {
     let num_frames = crate::codec::stream::count_apng_frames(raw_bytes)
@@ -272,15 +431,12 @@ fn transform_apng_lossless(
     let first_delay_ms = delay_ms_from_image_frame(&first_frame);
     let first_rgba_buf = first_frame.into_buffer();
     let (fw0, fh0) = first_rgba_buf.dimensions();
-    let mut first_transformed = orientation.apply_to_frame(&DecodedFrame {
+    let first_transformed = state.apply_to_frame(&DecodedFrame {
         width: fw0,
         height: fh0,
         rgba: first_rgba_buf.into_raw(),
         delay: Duration::from_millis(u64::from(first_delay_ms)),
-    });
-    if monochrome {
-        bake_monochrome_rgba(&mut first_transformed.rgba);
-    }
+    })?;
 
     let mut out = Vec::new();
     let mut written = 0usize;
@@ -322,15 +478,12 @@ fn transform_apng_lossless(
             let delay_ms = delay_ms_from_image_frame(&frame);
             let rgba_buf = frame.into_buffer();
             let (width, height) = rgba_buf.dimensions();
-            let mut transformed = orientation.apply_to_frame(&DecodedFrame {
+            let transformed = state.apply_to_frame(&DecodedFrame {
                 width,
                 height,
                 rgba: rgba_buf.into_raw(),
                 delay: Duration::from_millis(u64::from(delay_ms)),
-            });
-            if monochrome {
-                bake_monochrome_rgba(&mut transformed.rgba);
-            }
+            })?;
 
             let (delay_num, delay_den) = delay_fraction_for_apng(delay_ms);
             writer
@@ -588,8 +741,7 @@ fn webp_frame_config(lossless: bool, quality: f32) -> Result<libwebp_sys::WebPCo
 
 fn transform_webp_animated(
     raw_bytes: &[u8],
-    orientation: Orientation,
-    monochrome: bool,
+    state: &AnimEditState,
     cancel: &AtomicBool,
 ) -> Result<Vec<u8>, String> {
     let decoder = image::codecs::webp::WebPDecoder::new(Cursor::new(raw_bytes))
@@ -620,9 +772,11 @@ fn transform_webp_animated(
             rgba: rgba_buf.into_raw(),
             delay: Duration::from_millis(u64::from(delay_ms)),
         };
-        let mut transformed = orientation.apply_to_frame(&src_frame);
-        if monochrome {
-            bake_monochrome_rgba(&mut transformed.rgba);
+        let transformed = state.apply_to_frame(&src_frame)?;
+        if transformed.width > WEBP_MAX_DIMENSION || transformed.height > WEBP_MAX_DIMENSION {
+            return Err(format!(
+                "Animated WebP dimensions cannot exceed {WEBP_MAX_DIMENSION} pixels."
+            ));
         }
 
         match encoder.as_mut() {
@@ -656,9 +810,20 @@ mod tests {
     use std::sync::atomic::AtomicBool;
     use std::time::Duration;
 
-    use super::{AnimatedFormat, transform_animation};
+    use super::{AnimatedFormat, WEBP_MAX_DIMENSION, transform_animation};
     use crate::codec::decode_bytes;
-    use crate::ops::{CropTransform, Orientation};
+    use crate::ops::{
+        AnimEditState, AnimGeometricOp, AnimResize, CropRect, CropTransform, Orientation,
+        ResizeFilter,
+    };
+
+    fn state_with_orientation(ori: Orientation, monochrome: bool) -> AnimEditState {
+        let mut ops = Vec::new();
+        if !ori.is_identity() {
+            ops.push(AnimGeometricOp::Orient(ori));
+        }
+        AnimEditState { ops, monochrome }
+    }
 
     fn sample_gif_with_subrect() -> Vec<u8> {
         let global_palette = [
@@ -777,9 +942,9 @@ mod tests {
             Orientation::IDENTITY.compose(CropTransform::FlipHorizontal),
             composite,
         ] {
-            let transformed_bytes =
-                transform_animation(&raw, AnimatedFormat::Gif, ori, false, &cancel)
-                    .expect("gif transform");
+            let state = state_with_orientation(ori, false);
+            let transformed_bytes = transform_animation(&raw, AnimatedFormat::Gif, &state, &cancel)
+                .expect("gif transform");
             let decoded = decode_bytes(&transformed_bytes, Some("gif")).expect("re-decode gif");
             assert_eq!(decoded.frame_count(), orig.frame_count());
             for (i, (orig_f, new_f)) in orig.frames.iter().zip(decoded.frames.iter()).enumerate() {
@@ -810,8 +975,9 @@ mod tests {
             Orientation::IDENTITY.compose(CropTransform::RotateCw),
             Orientation::IDENTITY.compose(CropTransform::FlipVertical),
         ] {
+            let state = state_with_orientation(ori, false);
             let transformed_bytes =
-                transform_animation(&raw, AnimatedFormat::Apng, ori, false, &cancel)
+                transform_animation(&raw, AnimatedFormat::Apng, &state, &cancel)
                     .expect("apng transform");
             let decoded = decode_bytes(&transformed_bytes, Some("png")).expect("re-decode apng");
             assert_eq!(decoded.format_name, "APNG");
@@ -843,9 +1009,9 @@ mod tests {
             Orientation::IDENTITY.compose(CropTransform::RotateCw),
             Orientation::IDENTITY.compose(CropTransform::FlipHorizontal),
         ] {
-            let encoded =
-                transform_animation(&raw_lossless, AnimatedFormat::WebP, ori, false, &cancel)
-                    .expect("webp lossless transform");
+            let state = state_with_orientation(ori, false);
+            let encoded = transform_animation(&raw_lossless, AnimatedFormat::WebP, &state, &cancel)
+                .expect("webp lossless transform");
             let decoded = decode_bytes(&encoded, Some("webp")).expect("re-decode lossless webp");
             assert_eq!(decoded.format_name, "WebP");
             assert_eq!(decoded.frame_count(), 2);
@@ -866,8 +1032,9 @@ mod tests {
 
         let raw_lossy = sample_webp_anim_bytes(false);
         let ori = Orientation::IDENTITY.compose(CropTransform::RotateCcw);
+        let lossy_state = state_with_orientation(ori, false);
         let encoded_lossy =
-            transform_animation(&raw_lossy, AnimatedFormat::WebP, ori, false, &cancel)
+            transform_animation(&raw_lossy, AnimatedFormat::WebP, &lossy_state, &cancel)
                 .expect("webp lossy transform");
         let decoded_lossy =
             decode_bytes(&encoded_lossy, Some("webp")).expect("re-decode lossy webp");
@@ -890,14 +1057,9 @@ mod tests {
     fn monochrome_animation_desaturates_gif_and_apng_palettes_and_frames() {
         let cancel = AtomicBool::new(false);
         let gif_raw = sample_gif_with_subrect();
-        let gif_mono = transform_animation(
-            &gif_raw,
-            AnimatedFormat::Gif,
-            Orientation::IDENTITY,
-            true,
-            &cancel,
-        )
-        .expect("gif mono");
+        let mono_state = state_with_orientation(Orientation::IDENTITY, true);
+        let gif_mono = transform_animation(&gif_raw, AnimatedFormat::Gif, &mono_state, &cancel)
+            .expect("gif mono");
         let gif_dec = decode_bytes(&gif_mono, Some("gif")).expect("decode gif mono");
         for frame in &gif_dec.frames {
             for px in frame.rgba.as_chunks::<4>().0 {
@@ -909,14 +1071,8 @@ mod tests {
         }
 
         let apng_raw = sample_apng_bytes();
-        let apng_mono = transform_animation(
-            &apng_raw,
-            AnimatedFormat::Apng,
-            Orientation::IDENTITY,
-            true,
-            &cancel,
-        )
-        .expect("apng mono");
+        let apng_mono = transform_animation(&apng_raw, AnimatedFormat::Apng, &mono_state, &cancel)
+            .expect("apng mono");
         let apng_dec = decode_bytes(&apng_mono, Some("png")).expect("decode apng mono");
         for frame in &apng_dec.frames {
             for px in frame.rgba.as_chunks::<4>().0 {
@@ -924,5 +1080,207 @@ mod tests {
                 assert_eq!(px[1], px[2]);
             }
         }
+    }
+
+    #[test]
+    fn gif_lossless_crop_and_orientation_round_trip_subrects_and_outside_frames() {
+        let raw = sample_gif_with_subrect();
+        let orig = decode_bytes(&raw, Some("gif")).expect("orig gif");
+        let cancel = AtomicBool::new(false);
+
+        // Case 1: Crop overlapping frame 1's (2,1)-(4,2) subrect, combined with RotateCw.
+        let mut state_overlap = AnimEditState::default();
+        state_overlap.push_orientation(CropTransform::RotateCw);
+        assert!(state_overlap.push_crop(
+            CropRect {
+                x: 0,
+                y: 1,
+                width: 2,
+                height: 3,
+            },
+            3,
+            4
+        ));
+        assert!(state_overlap.lossless_gif_plan().is_some());
+        let encoded = transform_animation(&raw, AnimatedFormat::Gif, &state_overlap, &cancel)
+            .expect("gif overlap crop");
+        let decoded = decode_bytes(&encoded, Some("gif")).expect("decode gif overlap crop");
+        assert_eq!(decoded.frame_count(), orig.frame_count());
+        assert_eq!(decoded.dimensions(), (2, 3));
+        for (i, (orig_f, new_f)) in orig.frames.iter().zip(decoded.frames.iter()).enumerate() {
+            let expected = state_overlap.apply_to_frame(orig_f).expect("expected");
+            assert_eq!(new_f.delay, orig_f.delay, "delay mismatch frame {i}");
+            assert_eq!(new_f.rgba, expected.rgba, "pixel mismatch frame {i}");
+        }
+
+        // Case 2: Crop strictly to left half (0,0)-(2,3), completely excluding frame 1's subrect.
+        // Frame count, timing, and pixels must remain exact via a 1x1 transparent no-op frame.
+        let mut state_outside = AnimEditState::default();
+        assert!(state_outside.push_crop(
+            CropRect {
+                x: 0,
+                y: 0,
+                width: 2,
+                height: 3,
+            },
+            4,
+            3
+        ));
+        let encoded_out = transform_animation(&raw, AnimatedFormat::Gif, &state_outside, &cancel)
+            .expect("gif outside crop");
+        let decoded_out = decode_bytes(&encoded_out, Some("gif")).expect("decode gif outside crop");
+        assert_eq!(decoded_out.frame_count(), 2);
+        assert_eq!(decoded_out.dimensions(), (2, 3));
+        for (i, (orig_f, new_f)) in orig
+            .frames
+            .iter()
+            .zip(decoded_out.frames.iter())
+            .enumerate()
+        {
+            let expected = state_outside.apply_to_frame(orig_f).expect("expected");
+            assert_eq!(new_f.delay, orig_f.delay, "delay mismatch frame {i}");
+            assert_eq!(new_f.rgba, expected.rgba, "pixel mismatch frame {i}");
+        }
+    }
+
+    #[test]
+    fn gif_resize_and_composed_edits_preserve_frame_count_delays_and_dimensions() {
+        let raw = sample_gif_with_subrect();
+        let orig = decode_bytes(&raw, Some("gif")).expect("orig gif");
+        let cancel = AtomicBool::new(false);
+
+        let mut state = AnimEditState::default();
+        assert!(state.push_crop(
+            CropRect {
+                x: 1,
+                y: 0,
+                width: 3,
+                height: 3,
+            },
+            4,
+            3
+        ));
+        assert_eq!(
+            state.push_resize(6, 4, ResizeFilter::Nearest, 3, 3),
+            Ok(true)
+        );
+        state.monochrome = true;
+        assert!(state.lossless_gif_plan().is_none());
+
+        let encoded = transform_animation(&raw, AnimatedFormat::Gif, &state, &cancel)
+            .expect("gif resize transform");
+        let decoded = decode_bytes(&encoded, Some("gif")).expect("decode resized gif");
+        assert_eq!(decoded.frame_count(), orig.frame_count());
+        assert_eq!(decoded.dimensions(), (6, 4));
+        for (i, (orig_f, new_f)) in orig.frames.iter().zip(decoded.frames.iter()).enumerate() {
+            assert_eq!(new_f.delay, orig_f.delay, "GIF delay mismatch frame {i}");
+            for px in new_f.rgba.as_chunks::<4>().0 {
+                if px[3] > 0 {
+                    assert_eq!(px[0], px[1]);
+                    assert_eq!(px[1], px[2]);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn apng_crop_and_resize_round_trip_preserves_frames_alpha_and_delays() {
+        let raw = sample_apng_bytes();
+        let orig = decode_bytes(&raw, Some("png")).expect("orig apng");
+        let cancel = AtomicBool::new(false);
+
+        let mut state = AnimEditState::default();
+        assert!(state.push_crop(
+            CropRect {
+                x: 1,
+                y: 0,
+                width: 2,
+                height: 2,
+            },
+            3,
+            2
+        ));
+        assert_eq!(
+            state.push_resize(4, 6, ResizeFilter::Nearest, 2, 2),
+            Ok(true)
+        );
+        state.push_orientation(CropTransform::RotateCw);
+
+        let encoded = transform_animation(&raw, AnimatedFormat::Apng, &state, &cancel)
+            .expect("apng crop+resize");
+        let decoded = decode_bytes(&encoded, Some("png")).expect("decode apng crop+resize");
+        assert_eq!(decoded.format_name, "APNG");
+        assert_eq!(decoded.frame_count(), orig.frame_count());
+        assert_eq!(decoded.dimensions(), (6, 4));
+        for (i, (orig_f, new_f)) in orig.frames.iter().zip(decoded.frames.iter()).enumerate() {
+            let expected = state.apply_to_frame(orig_f).expect("expected apng frame");
+            assert_eq!(new_f.delay, orig_f.delay, "APNG delay mismatch frame {i}");
+            assert_eq!(new_f.rgba, expected.rgba, "APNG pixel mismatch frame {i}");
+        }
+    }
+
+    #[test]
+    fn webp_crop_and_resize_round_trip_preserves_frames_delays_and_enforces_limit() {
+        let cancel = AtomicBool::new(false);
+        let raw_lossless = sample_webp_anim_bytes(true);
+        let orig = decode_bytes(&raw_lossless, Some("webp")).expect("orig webp");
+
+        let mut state = AnimEditState::default();
+        assert!(state.push_crop(
+            CropRect {
+                x: 0,
+                y: 0,
+                width: 3,
+                height: 2,
+            },
+            4,
+            3
+        ));
+        assert_eq!(
+            state.push_resize(6, 4, ResizeFilter::Nearest, 3, 2),
+            Ok(true)
+        );
+
+        let encoded = transform_animation(&raw_lossless, AnimatedFormat::WebP, &state, &cancel)
+            .expect("webp crop+resize");
+        let decoded = decode_bytes(&encoded, Some("webp")).expect("decode webp crop+resize");
+        assert_eq!(decoded.format_name, "WebP");
+        assert_eq!(decoded.frame_count(), orig.frame_count());
+        assert_eq!(decoded.dimensions(), (6, 4));
+        for (i, (orig_f, new_f)) in orig.frames.iter().zip(decoded.frames.iter()).enumerate() {
+            let expected = state.apply_to_frame(orig_f).expect("expected webp frame");
+            assert_eq!(new_f.delay, orig_f.delay, "WebP delay mismatch frame {i}");
+            assert_eq!(new_f.rgba, expected.rgba, "WebP pixel mismatch frame {i}");
+        }
+
+        // Lossy WebP resize preserves frame count, delays, and target dims.
+        let raw_lossy = sample_webp_anim_bytes(false);
+        let mut lossy_state = AnimEditState::default();
+        assert_eq!(
+            lossy_state.push_resize(8, 6, ResizeFilter::Lanczos3, 4, 3),
+            Ok(true)
+        );
+        let encoded_lossy =
+            transform_animation(&raw_lossy, AnimatedFormat::WebP, &lossy_state, &cancel)
+                .expect("lossy webp resize");
+        let decoded_lossy =
+            decode_bytes(&encoded_lossy, Some("webp")).expect("decode lossy webp resize");
+        assert_eq!(decoded_lossy.dimensions(), (8, 6));
+        assert_eq!(decoded_lossy.frame_count(), 2);
+        assert_eq!(decoded_lossy.frames[0].delay, Duration::from_millis(70));
+        assert_eq!(decoded_lossy.frames[1].delay, Duration::from_millis(130));
+
+        // Exceeding WebP canvas dimension cap returns a clear error.
+        let over_limit = AnimEditState {
+            ops: vec![AnimGeometricOp::Resize(AnimResize {
+                width: WEBP_MAX_DIMENSION + 1,
+                height: 4,
+                filter: ResizeFilter::Nearest,
+            })],
+            monochrome: false,
+        };
+        assert!(
+            transform_animation(&raw_lossless, AnimatedFormat::WebP, &over_limit, &cancel).is_err()
+        );
     }
 }

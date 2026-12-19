@@ -374,7 +374,16 @@ impl QuicklimeApp {
     }
 
     pub(super) fn upload_frame_to_gpu(&mut self, frame: Arc<DecodedFrame>, frame_index: usize) {
-        let frame = self.orient_frame(frame);
+        let frame = match self.transform_anim_frame(frame, frame_index) {
+            Ok(f) => f,
+            Err(err) => {
+                self.ui_state.show_toast(
+                    format!("Animation frame error: {err}"),
+                    Duration::from_secs(3),
+                );
+                return;
+            }
+        };
         self.upload_raw_frame_to_gpu(frame, frame_index);
     }
 

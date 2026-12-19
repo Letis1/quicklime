@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::sync::{Arc, OnceLock};
 
 use image::RgbaImage;
@@ -451,6 +452,38 @@ impl Orientation {
         }
     }
 
+    /// Returns the composed orientation obtained by applying `next` after `self`.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn then(self, next: Self) -> Self {
+        let mut out = self;
+        if next.flip_h {
+            out = out.compose(CropTransform::FlipHorizontal);
+        }
+        match next.rot_cw % 4 {
+            0 => out,
+            1 => out.compose(CropTransform::RotateCw),
+            2 => out.compose(CropTransform::Rotate180),
+            3 => out.compose(CropTransform::RotateCcw),
+            _ => unreachable!(),
+        }
+    }
+
+    /// Returns the inverse dihedral orientation satisfying `self.then(self.inverse()).is_identity()`.
+    pub fn inverse(self) -> Self {
+        let r = self.rot_cw % 4;
+        if self.flip_h {
+            Self {
+                flip_h: true,
+                rot_cw: r,
+            }
+        } else {
+            Self {
+                flip_h: false,
+                rot_cw: (4 - r) % 4,
+            }
+        }
+    }
+
     /// Applies this net orientation directly to an RGBA8 frame in a single pass.
     pub fn apply_to_frame(self, frame: &DecodedFrame) -> DecodedFrame {
         let (width, height, rgba) =
@@ -573,7 +606,7 @@ fn transform_grid<const BPP: usize>(
 }
 
 /// Pixel-exact rectangle within image coordinates (`0..width`, `0..height`).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct CropRect {
     pub x: u32,
     pub y: u32,
@@ -1074,7 +1107,7 @@ pub fn nudge_crop_rect(
 }
 
 /// Resampling kernel used for destructive resize operations.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum ResizeFilter {
     #[default]
     Lanczos3,
@@ -1640,13 +1673,8 @@ pub fn render_censor_preview_rgba(
     Ok((censored.width, censored.height, censored.rgba))
 }
 
-/// Resizes `frame` to `new_w × new_h` using `filter`.
-pub fn resize_rgba(
-    frame: &DecodedFrame,
-    new_w: u32,
-    new_h: u32,
-    filter: ResizeFilter,
-) -> Result<DecodedFrame, String> {
+/// Validates target resize dimensions against dimension caps and the 2 GiB RGBA8 limit.
+pub fn validate_resize_dimensions(new_w: u32, new_h: u32) -> Result<usize, String> {
     if new_w == 0 || new_h == 0 || new_w > MAX_EDIT_DIMENSION || new_h > MAX_EDIT_DIMENSION {
         return Err(format!(
             "Target dimensions must be between 1 and {MAX_EDIT_DIMENSION} pixels."
@@ -1659,6 +1687,17 @@ pub fn resize_rgba(
     if out_bytes > MAX_DECODED_IMAGE_BYTES {
         return Err("Target image exceeds 2 GiB decoded memory limit.".to_owned());
     }
+    Ok(out_bytes)
+}
+
+/// Resizes `frame` to `new_w × new_h` using `filter`.
+pub fn resize_rgba(
+    frame: &DecodedFrame,
+    new_w: u32,
+    new_h: u32,
+    filter: ResizeFilter,
+) -> Result<DecodedFrame, String> {
+    validate_resize_dimensions(new_w, new_h)?;
     let img = RgbaImage::from_raw(frame.width, frame.height, frame.rgba.clone())
         .ok_or_else(|| "source RGBA buffer length mismatch".to_owned())?;
     let resized = imageops::resize(&img, new_w, new_h, filter.to_image_filter());
@@ -1788,23 +1827,189 @@ impl EditSession {
 
 const MAX_ANIM_EDIT_UNDO_STEPS: usize = 64;
 
-/// Non-destructive orientation and monochrome state for an active animation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+/// Target dimensions and resampling kernel for an animation resize step.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct AnimResize {
+    pub width: u32,
+    pub height: u32,
+    pub filter: ResizeFilter,
+}
+
+/// Canonical geometric transform step applied to every frame of an animation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum AnimGeometricOp {
+    Orient(Orientation),
+    Crop(CropRect),
+    Resize(AnimResize),
+}
+
+/// Non-destructive geometric and monochrome edit pipeline for an active animation.
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Default)]
 pub struct AnimEditState {
-    pub orientation: Orientation,
+    pub ops: Vec<AnimGeometricOp>,
     pub monochrome: bool,
 }
 
 impl AnimEditState {
-    /// Returns true when neither orientation nor monochrome differs from the source animation.
-    pub fn is_identity(self) -> bool {
-        self.orientation.is_identity() && !self.monochrome
+    /// Returns true when neither geometric edits nor monochrome differ from the source animation.
+    pub fn is_identity(&self) -> bool {
+        self.ops.is_empty() && !self.monochrome
+    }
+
+    /// Returns true when at least one geometric edit (orientation, crop, or resize) is active.
+    pub fn has_geometric_ops(&self) -> bool {
+        !self.ops.is_empty()
+    }
+
+    /// Returns the canonical `(optional_crop, orientation)` plan when no resize step is present.
+    ///
+    /// Crops always commute before orientations and merge canonically, so any resize-free
+    /// pipeline reduces to at most one source-space crop followed by one net orientation.
+    pub fn lossless_gif_plan(&self) -> Option<(Option<CropRect>, Orientation)> {
+        match self.ops.as_slice() {
+            [] => Some((None, Orientation::IDENTITY)),
+            [AnimGeometricOp::Orient(ori)] => Some((None, *ori)),
+            [AnimGeometricOp::Crop(rect)] => Some((Some(*rect), Orientation::IDENTITY)),
+            [AnimGeometricOp::Crop(rect), AnimGeometricOp::Orient(ori)] => {
+                Some((Some(*rect), *ori))
+            }
+            _ => None,
+        }
+    }
+
+    /// Computes output frame dimensions for a source animation of size `(src_w, src_h)`.
+    pub fn output_dimensions(&self, src_w: u32, src_h: u32) -> (u32, u32) {
+        let mut w = src_w.max(1);
+        let mut h = src_h.max(1);
+        for op in &self.ops {
+            match *op {
+                AnimGeometricOp::Orient(ori) => (w, h) = ori.transformed_dimensions(w, h),
+                AnimGeometricOp::Crop(rect) => {
+                    let r = rect.clamped(w, h);
+                    w = r.width;
+                    h = r.height;
+                }
+                AnimGeometricOp::Resize(resize) => {
+                    w = resize.width.max(1);
+                    h = resize.height.max(1);
+                }
+            }
+        }
+        (w, h)
+    }
+
+    /// Composes `op` onto the end of the pipeline, folding consecutive orientations.
+    pub fn push_orientation(&mut self, op: CropTransform) {
+        if let Some(AnimGeometricOp::Orient(last)) = self.ops.last_mut() {
+            let next = last.compose(op);
+            if next.is_identity() {
+                self.ops.pop();
+            } else {
+                *last = next;
+            }
+        } else {
+            let ori = Orientation::IDENTITY.compose(op);
+            if !ori.is_identity() {
+                self.ops.push(AnimGeometricOp::Orient(ori));
+            }
+        }
+    }
+
+    /// Composes `rect` in the current `(cur_w, cur_h)` space, returning `false` on a full-frame no-op.
+    pub fn push_crop(&mut self, rect: CropRect, cur_w: u32, cur_h: u32) -> bool {
+        let cur_w = cur_w.max(1);
+        let cur_h = cur_h.max(1);
+        let clamped = rect.clamped(cur_w, cur_h);
+        if clamped == CropRect::full(cur_w, cur_h) {
+            return false;
+        }
+
+        let trailing_ori = match self.ops.last() {
+            Some(AnimGeometricOp::Orient(ori)) => {
+                let ori = *ori;
+                self.ops.pop();
+                Some(ori)
+            }
+            _ => None,
+        };
+
+        let effective = match trailing_ori {
+            Some(ori) => ori.inverse().apply_to_crop_rect(clamped, cur_w, cur_h),
+            None => clamped,
+        };
+
+        if let Some(AnimGeometricOp::Crop(prev)) = self.ops.last_mut() {
+            let sub = effective.clamped(prev.width, prev.height);
+            *prev = CropRect {
+                x: prev.x.saturating_add(sub.x),
+                y: prev.y.saturating_add(sub.y),
+                width: sub.width,
+                height: sub.height,
+            };
+        } else {
+            self.ops.push(AnimGeometricOp::Crop(effective));
+        }
+
+        if let Some(ori) = trailing_ori {
+            self.ops.push(AnimGeometricOp::Orient(ori));
+        }
+        true
+    }
+
+    /// Appends a resize step to `(width, height)` using `filter`, returning `Ok(false)` on a no-op.
+    pub fn push_resize(
+        &mut self,
+        width: u32,
+        height: u32,
+        filter: ResizeFilter,
+        cur_w: u32,
+        cur_h: u32,
+    ) -> Result<bool, String> {
+        validate_resize_dimensions(width, height)?;
+        if width == cur_w.max(1) && height == cur_h.max(1) {
+            return Ok(false);
+        }
+        self.ops.push(AnimGeometricOp::Resize(AnimResize {
+            width,
+            height,
+            filter,
+        }));
+        Ok(true)
+    }
+
+    /// Applies only geometric steps (orientation, crop, resize) to `frame`.
+    pub fn apply_geometry_to_frame(&self, frame: &DecodedFrame) -> Result<DecodedFrame, String> {
+        if self.ops.is_empty() {
+            return Ok(frame.clone());
+        }
+        let mut current = Cow::Borrowed(frame);
+        for op in &self.ops {
+            let next = match *op {
+                AnimGeometricOp::Orient(ori) => ori.apply_to_frame(current.as_ref()),
+                AnimGeometricOp::Crop(rect) => crop_rgba(current.as_ref(), rect)?,
+                AnimGeometricOp::Resize(r) => {
+                    resize_rgba(current.as_ref(), r.width, r.height, r.filter)?
+                }
+            };
+            current = Cow::Owned(next);
+        }
+        Ok(current.into_owned())
+    }
+
+    /// Applies all geometric steps and optional monochrome conversion to `frame`.
+    pub fn apply_to_frame(&self, frame: &DecodedFrame) -> Result<DecodedFrame, String> {
+        let mut out = self.apply_geometry_to_frame(frame)?;
+        if self.monochrome {
+            bake_monochrome_rgba(&mut out.rgba);
+        }
+        Ok(out)
     }
 }
 
-/// Non-destructive orientation and monochrome edit history for an active animation.
-#[derive(Debug, Clone, Default)]
+/// Non-destructive geometric and monochrome edit history for an active animation.
+#[derive(Debug, Clone)]
 pub struct AnimEditSession {
+    source_dims: (u32, u32),
     current: AnimEditState,
     saved: AnimEditState,
     undo_stack: Vec<(AnimEditState, Option<CropTransform>)>,
@@ -1812,19 +2017,26 @@ pub struct AnimEditSession {
 }
 
 impl AnimEditSession {
-    /// Starts an unmodified animation edit session anchored at identity orientation and color.
-    pub fn new() -> Self {
-        Self::default()
+    /// Starts an unmodified animation edit session anchored at `source_dims` identity state.
+    pub fn new(source_w: u32, source_h: u32) -> Self {
+        Self {
+            source_dims: (source_w.max(1), source_h.max(1)),
+            current: AnimEditState::default(),
+            saved: AnimEditState::default(),
+            undo_stack: Vec::new(),
+            redo_stack: Vec::new(),
+        }
     }
 
     /// Returns the active non-destructive edit state.
-    pub fn current(&self) -> AnimEditState {
-        self.current
+    pub fn current(&self) -> &AnimEditState {
+        &self.current
     }
 
-    /// Returns the active net orientation.
-    pub fn orientation(&self) -> Orientation {
-        self.current.orientation
+    /// Returns the current output frame dimensions after all active geometric edits.
+    pub fn current_dimensions(&self) -> (u32, u32) {
+        self.current
+            .output_dimensions(self.source_dims.0, self.source_dims.1)
     }
 
     /// Returns whether monochrome conversion is active in the current edit state.
@@ -1847,15 +2059,52 @@ impl AnimEditSession {
         !self.redo_stack.is_empty()
     }
 
-    /// Composes `op` onto the active orientation, clears redo history, and returns the result.
+    /// Composes `op` onto the active pipeline, clears redo history, and returns the new state.
     pub fn push(&mut self, op: CropTransform) -> AnimEditState {
-        self.undo_stack.push((self.current, Some(op)));
+        self.undo_stack.push((self.current.clone(), Some(op)));
         if self.undo_stack.len() > MAX_ANIM_EDIT_UNDO_STEPS {
             self.undo_stack.remove(0);
         }
         self.redo_stack.clear();
-        self.current.orientation = self.current.orientation.compose(op);
-        self.current
+        self.current.push_orientation(op);
+        self.current.clone()
+    }
+
+    /// Records a crop in the active coordinate space, returning `false` when it is a full-frame no-op.
+    pub fn push_crop(&mut self, rect: CropRect) -> bool {
+        let (cur_w, cur_h) = self.current_dimensions();
+        let mut next = self.current.clone();
+        if !next.push_crop(rect, cur_w, cur_h) {
+            return false;
+        }
+        self.undo_stack.push((self.current.clone(), None));
+        if self.undo_stack.len() > MAX_ANIM_EDIT_UNDO_STEPS {
+            self.undo_stack.remove(0);
+        }
+        self.redo_stack.clear();
+        self.current = next;
+        true
+    }
+
+    /// Records a resize to `(width, height)` using `filter`, returning `Ok(false)` when unchanged.
+    pub fn push_resize(
+        &mut self,
+        width: u32,
+        height: u32,
+        filter: ResizeFilter,
+    ) -> Result<bool, String> {
+        let (cur_w, cur_h) = self.current_dimensions();
+        let mut next = self.current.clone();
+        if !next.push_resize(width, height, filter, cur_w, cur_h)? {
+            return Ok(false);
+        }
+        self.undo_stack.push((self.current.clone(), None));
+        if self.undo_stack.len() > MAX_ANIM_EDIT_UNDO_STEPS {
+            self.undo_stack.remove(0);
+        }
+        self.redo_stack.clear();
+        self.current = next;
+        Ok(true)
     }
 
     /// Records a one-shot monochrome conversion, returning `false` if already monochrome.
@@ -1863,7 +2112,7 @@ impl AnimEditSession {
         if self.current.monochrome {
             return false;
         }
-        self.undo_stack.push((self.current, None));
+        self.undo_stack.push((self.current.clone(), None));
         if self.undo_stack.len() > MAX_ANIM_EDIT_UNDO_STEPS {
             self.undo_stack.remove(0);
         }
@@ -1875,28 +2124,28 @@ impl AnimEditSession {
     /// Undoes the most recent edit, returning `(new_state, inverse_crop_op)`.
     pub fn undo(&mut self) -> Option<(AnimEditState, Option<CropTransform>)> {
         let (prev, op) = self.undo_stack.pop()?;
-        self.redo_stack.push((self.current, op));
+        self.redo_stack.push((self.current.clone(), op));
         if self.redo_stack.len() > MAX_ANIM_EDIT_UNDO_STEPS {
             self.redo_stack.remove(0);
         }
         self.current = prev;
-        Some((prev, op.map(CropTransform::inverse)))
+        Some((self.current.clone(), op.map(CropTransform::inverse)))
     }
 
     /// Redoes the most recently undone edit, returning `(new_state, crop_op)`.
     pub fn redo(&mut self) -> Option<(AnimEditState, Option<CropTransform>)> {
         let (next, op) = self.redo_stack.pop()?;
-        self.undo_stack.push((self.current, op));
+        self.undo_stack.push((self.current.clone(), op));
         if self.undo_stack.len() > MAX_ANIM_EDIT_UNDO_STEPS {
             self.undo_stack.remove(0);
         }
         self.current = next;
-        Some((next, op))
+        Some((self.current.clone(), op))
     }
 
     /// Records the active state as saved to disk.
     pub fn mark_saved(&mut self) {
-        self.saved = self.current;
+        self.saved = self.current.clone();
     }
 }
 
@@ -1906,13 +2155,13 @@ mod tests {
     use std::time::Duration;
 
     use super::{
-        AnimEditSession, CensorMode, ColorAdjustments, CropHandle, CropRect, CropTransform,
-        EditSession, Orientation, ResizeFilter, apply_color_adjustments_rgb,
-        apply_color_adjustments_rgba, apply_crop_drag, apply_monochrome_rgba, bake_monochrome_rgba,
-        blur_rgba_region, censor_rgba_region, crop_rgba, fit_crop_to_aspect, flip_horizontal,
-        flip_vertical, is_rgba_monochrome, nudge_crop_rect, pixelate_rgba_region,
-        render_censor_preview_rgba, resize_rgba, rotate_90_ccw, rotate_90_cw, rotate_180,
-        srgb_rgb_to_luma_u8,
+        AnimEditSession, AnimEditState, AnimGeometricOp, CensorMode, ColorAdjustments, CropHandle,
+        CropRect, CropTransform, EditSession, Orientation, ResizeFilter,
+        apply_color_adjustments_rgb, apply_color_adjustments_rgba, apply_crop_drag,
+        apply_monochrome_rgba, bake_monochrome_rgba, blur_rgba_region, censor_rgba_region,
+        crop_rgba, fit_crop_to_aspect, flip_horizontal, flip_vertical, is_rgba_monochrome,
+        nudge_crop_rect, pixelate_rgba_region, render_censor_preview_rgba, resize_rgba,
+        rotate_90_ccw, rotate_90_cw, rotate_180, srgb_rgb_to_luma_u8,
     };
     use crate::codec::DecodedFrame;
 
@@ -2271,11 +2520,21 @@ mod tests {
             }
         }
         assert_eq!(seen.len(), 8);
+        for &a in &seen {
+            assert!(a.then(a.inverse()).is_identity());
+            assert!(a.inverse().then(a).is_identity());
+            for &b in &seen {
+                let composed = a.then(b).apply_to_frame(&src);
+                let step = b.apply_to_frame(&a.apply_to_frame(&src));
+                assert_eq!((composed.width, composed.height), (step.width, step.height));
+                assert_eq!(composed.rgba, step.rgba);
+            }
+        }
     }
 
     #[test]
     fn anim_edit_session_tracks_dirty_undo_redo_and_full_rotation() {
-        let mut session = AnimEditSession::new();
+        let mut session = AnimEditSession::new(4, 3);
         assert!(!session.is_dirty());
         assert!(!session.can_undo());
         assert!(!session.can_redo());
@@ -2292,7 +2551,16 @@ mod tests {
 
         let (prev, inv_op) = session.undo().expect("undo 4th rotate");
         assert_eq!(inv_op, Some(CropTransform::RotateCcw));
-        assert_eq!(prev.orientation.rot_cw, 3);
+        assert_eq!(
+            prev.lossless_gif_plan(),
+            Some((
+                None,
+                Orientation {
+                    flip_h: false,
+                    rot_cw: 3
+                }
+            ))
+        );
         assert!(session.is_dirty());
         assert!(session.can_redo());
 
@@ -2311,7 +2579,7 @@ mod tests {
 
     #[test]
     fn anim_edit_session_interleaves_monochrome_with_orientation_and_rejects_duplicate() {
-        let mut session = AnimEditSession::new();
+        let mut session = AnimEditSession::new(4, 3);
         session.push(CropTransform::RotateCw);
         assert!(session.push_monochrome());
         assert!(session.is_monochrome());
@@ -2321,12 +2589,30 @@ mod tests {
         let (after_undo_mono, op1) = session.undo().expect("undo monochrome");
         assert_eq!(op1, None);
         assert!(!after_undo_mono.monochrome);
-        assert_eq!(after_undo_mono.orientation.rot_cw, 1);
+        assert_eq!(
+            after_undo_mono.lossless_gif_plan(),
+            Some((
+                None,
+                Orientation {
+                    flip_h: false,
+                    rot_cw: 1
+                }
+            ))
+        );
 
         let (after_redo_mono, redo_op1) = session.redo().expect("redo monochrome");
         assert_eq!(redo_op1, None);
         assert!(after_redo_mono.monochrome);
-        assert_eq!(after_redo_mono.orientation.rot_cw, 1);
+        assert_eq!(
+            after_redo_mono.lossless_gif_plan(),
+            Some((
+                None,
+                Orientation {
+                    flip_h: false,
+                    rot_cw: 1
+                }
+            ))
+        );
 
         // Duplicate monochrome push must not alter undo/redo or dirty state.
         session.undo().expect("undo monochrome to populate redo");
@@ -2344,6 +2630,125 @@ mod tests {
         assert_eq!(op2, None);
         assert!(!undone_to_rotated_color.monochrome);
         assert!(session.is_dirty());
+    }
+
+    #[test]
+    fn anim_edit_session_composes_orientation_crop_resize_and_undo_redo() {
+        let mut rgba = Vec::with_capacity(6 * 4 * 4);
+        for y in 0..4u8 {
+            for x in 0..6u8 {
+                rgba.extend_from_slice(&[x * 40, y * 60, (x + y) * 20, 255]);
+            }
+        }
+        let src = DecodedFrame {
+            width: 6,
+            height: 4,
+            rgba,
+            delay: Duration::from_millis(50),
+        };
+
+        let mut session = AnimEditSession::new(src.width, src.height);
+        assert_eq!(session.current_dimensions(), (6, 4));
+        // Full-frame crop and same-dimension resize are no-ops.
+        assert!(!session.push_crop(CropRect::full(6, 4)));
+        assert_eq!(session.push_resize(6, 4, ResizeFilter::Lanczos3), Ok(false));
+        assert!(!session.is_dirty());
+
+        // Step 1: Rotate CW -> 4x6.
+        session.push(CropTransform::RotateCw);
+        let step1_expected = rotate_90_cw(&src);
+        assert_eq!(session.current_dimensions(), (4, 6));
+
+        // Step 2: Crop in rotated 4x6 space -> 3x4; commutes before orientation so GIF stays lossless.
+        let r1 = CropRect {
+            x: 1,
+            y: 1,
+            width: 3,
+            height: 4,
+        };
+        assert!(session.push_crop(r1));
+        assert_eq!(session.current_dimensions(), (3, 4));
+        assert!(session.current().lossless_gif_plan().is_some());
+        let step2_expected = crop_rgba(&step1_expected, r1).expect("step2");
+        let step2_actual = session.current().apply_to_frame(&src).expect("apply step2");
+        assert_eq!(step2_actual.rgba, step2_expected.rgba);
+
+        // Step 3: Flip horizontal + second crop -> merges into a single source crop + net orientation.
+        session.push(CropTransform::FlipHorizontal);
+        let step3_flip = flip_horizontal(&step2_expected);
+        let r2 = CropRect {
+            x: 1,
+            y: 0,
+            width: 2,
+            height: 3,
+        };
+        assert!(session.push_crop(r2));
+        assert_eq!(session.current_dimensions(), (2, 3));
+        assert!(session.current().lossless_gif_plan().is_some());
+        let step3_expected = crop_rgba(&step3_flip, r2).expect("step3");
+        let step3_actual = session.current().apply_to_frame(&src).expect("apply step3");
+        assert_eq!((step3_actual.width, step3_actual.height), (2, 3));
+        assert_eq!(step3_actual.rgba, step3_expected.rgba);
+
+        // Step 4: Resize to 4x6 (Nearest), then crop again in resized space, then monochrome.
+        assert_eq!(session.push_resize(4, 6, ResizeFilter::Nearest), Ok(true));
+        assert!(session.current().lossless_gif_plan().is_none());
+        let step4_resized =
+            resize_rgba(&step3_expected, 4, 6, ResizeFilter::Nearest).expect("step4 resize");
+        let r3 = CropRect {
+            x: 1,
+            y: 2,
+            width: 2,
+            height: 3,
+        };
+        assert!(session.push_crop(r3));
+        let step5_cropped = crop_rgba(&step4_resized, r3).expect("step5 crop");
+        assert!(session.push_monochrome());
+        let step6_expected = apply_monochrome_rgba(&step5_cropped);
+
+        assert_eq!(session.current_dimensions(), (2, 3));
+        let step6_actual = session.current().apply_to_frame(&src).expect("apply step6");
+        assert_eq!((step6_actual.width, step6_actual.height), (2, 3));
+        assert_eq!(step6_actual.rgba, step6_expected.rgba);
+
+        session.mark_saved();
+        assert!(!session.is_dirty());
+
+        // Undo through every step back to identity, verifying dimensions and pixels match.
+        let mut undo_count = 0;
+        while session.undo().is_some() {
+            undo_count += 1;
+        }
+        assert_eq!(undo_count, 7);
+        assert!(session.current().is_identity());
+        assert_eq!(session.current_dimensions(), (6, 4));
+        assert!(session.is_dirty());
+
+        // Redo all the way back to the saved state clears dirty and reproduces exact pixels.
+        let mut redo_count = 0;
+        while session.redo().is_some() {
+            redo_count += 1;
+        }
+        assert_eq!(redo_count, 7);
+        assert!(!session.is_dirty());
+        let redone = session
+            .current()
+            .apply_to_frame(&src)
+            .expect("apply redone");
+        assert_eq!(redone.rgba, step6_expected.rgba);
+
+        // Invalid resize dimensions are rejected without mutating state.
+        assert!(session.push_resize(0, 10, ResizeFilter::Lanczos3).is_err());
+        assert_eq!(session.current_dimensions(), (2, 3));
+
+        // Direct AnimEditState canonicalization check for non-commuting resize + orient.
+        let mut s = AnimEditState::default();
+        assert_eq!(s.push_resize(8, 6, ResizeFilter::Triangle, 6, 4), Ok(true));
+        s.push_orientation(CropTransform::RotateCw);
+        assert!(matches!(
+            s.ops.as_slice(),
+            [AnimGeometricOp::Resize(_), AnimGeometricOp::Orient(_)]
+        ));
     }
 
     #[test]
