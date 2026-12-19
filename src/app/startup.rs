@@ -170,6 +170,7 @@ impl QuicklimeApp {
             .map(str::to_ascii_lowercase);
         let fast_slot = Arc::clone(&self.startup.fast_decode);
         let in_flight = Arc::clone(&self.startup.fast_in_flight);
+        let color_target = self.color_target.clone();
         let proxy = self.proxy.clone();
         self.startup.fast_target = Some((generation, abs_path.clone(), initial_revision));
         in_flight.store(true, Ordering::Release);
@@ -190,7 +191,11 @@ impl QuicklimeApp {
                                 crate::source::folder::MAX_ENCODED_FILE_BYTES,
                             )
                             .map_err(|err| err.to_string())?;
-                        let decoded = crate::codec::decode_bytes(&bytes, ext.as_deref())?;
+                        let decoded = crate::codec::decode_bytes_with_profile(
+                            &bytes,
+                            ext.as_deref(),
+                            &color_target,
+                        )?;
                         Ok((Arc::new(decoded), revision))
                     },
                     move || {
@@ -269,7 +274,7 @@ impl QuicklimeApp {
                         .and_then(|m| m.byte_size)
                         .is_some()
                         && source.entry_revision(self.source.active_index) == ready.revision;
-                    if same_path && same_revision {
+                    if same_path && same_revision && decoded.color_target == self.color_target {
                         if let Some(key) = cache_key_for(
                             source.as_ref(),
                             self.source.source_id,

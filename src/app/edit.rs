@@ -709,6 +709,12 @@ impl QuicklimeApp {
                 if self.edit.active_anim_monochrome() {
                     bake_monochrome_rgba(&mut cropped.rgba);
                 }
+                if let Some(img) = &self.media.active_image {
+                    crate::codec::color::convert_rgba_to_srgb_in_place(
+                        &mut cropped.rgba,
+                        &img.color_target,
+                    );
+                }
                 let toast = format!(
                     "Copied {}×{} crop to clipboard",
                     cropped.width, cropped.height
@@ -744,6 +750,12 @@ impl QuicklimeApp {
         };
         if self.edit.active_anim_monochrome() {
             bake_monochrome_rgba(&mut cropped.rgba);
+        }
+        if let Some(img) = &self.media.active_image {
+            crate::codec::color::convert_rgba_to_srgb_in_place(
+                &mut cropped.rgba,
+                &img.color_target,
+            );
         }
         let (default_stem, default_dir, default_ext) = self.default_save_location("_crop");
         if let Some((saved_path, _fmt, _bytes, lossless)) = self.prompt_save_as_rgba(
@@ -1714,6 +1726,9 @@ impl QuicklimeApp {
             .filter(|c| !c.compare_original && !c.params.is_identity())
         {
             bake_color_adjustments_rgba_in_place(&mut rgba, adj.params);
+        }
+        if let Some(img) = &self.media.active_image {
+            crate::codec::color::convert_rgba_to_srgb_in_place(&mut rgba, &img.color_target);
         }
         Some((w, h, rgba))
     }

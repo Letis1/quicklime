@@ -1,8 +1,11 @@
 use std::collections::{BTreeMap, HashSet};
 use std::io::Cursor;
+use std::sync::Arc;
 
 use exif::{Field, In, Tag, Value};
 use png::ColorType as PngColorType;
+
+use super::color::{CicpColorInfo, SourceColorProfile};
 
 /// Key/value pair describing an embedded metadata field.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -32,19 +35,34 @@ impl ImageMetadata {
 }
 
 /// Extracts all available EXIF, color/ICC, comment, text-chunk, and XMP metadata from encoded bytes.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn extract_image_metadata(bytes: &[u8], ext_hint: Option<&str>) -> ImageMetadata {
+    extract_image_metadata_and_color(bytes, ext_hint).0
+}
+
+pub(crate) fn extract_image_metadata_and_color(
+    bytes: &[u8],
+    ext_hint: Option<&str>,
+) -> (ImageMetadata, Option<SourceColorProfile>) {
     let mut meta = ImageMetadata::default();
     if bytes.is_empty() {
-        return meta;
+        return (meta, None);
     }
 
     let mut raw_icc_chunks: Vec<u8> = Vec::new();
+    let mut cicp_info: Option<CicpColorInfo> = None;
     let mut png_raw_exif: Option<Vec<u8>> = None;
     let mut jxl_raw_exif: Option<Vec<u8>> = None;
 
     let ext = ext_hint.map(str::to_ascii_lowercase);
     if is_png_signature(bytes) {
-        parse_png_metadata(bytes, &mut meta, &mut raw_icc_chunks, &mut png_raw_exif);
+        parse_png_metadata(
+            bytes,
+            &mut meta,
+            &mut raw_icc_chunks,
+            &mut cicp_info,
+            &mut png_raw_exif,
+        );
     } else if is_jpeg_signature(bytes) {
         parse_jpeg_metadata(bytes, &mut meta, &mut raw_icc_chunks);
     } else if is_gif_signature(bytes) {
@@ -52,14 +70,24 @@ pub fn extract_image_metadata(bytes: &[u8], ext_hint: Option<&str>) -> ImageMeta
     } else if is_webp_signature(bytes) {
         parse_webp_metadata(bytes, &mut meta, &mut raw_icc_chunks);
     } else if is_jxl_signature(bytes) || ext.as_deref() == Some("jxl") {
-        parse_jxl_metadata(bytes, &mut meta, &mut jxl_raw_exif);
+        parse_jxl_metadata(bytes, &mut meta, &mut raw_icc_chunks, &mut jxl_raw_exif);
+    } else if super::is_avif_magic(bytes) || ext.as_deref() == Some("avif") {
+        parse_avif_metadata(bytes, &mut raw_icc_chunks, &mut cicp_info);
+    } else if super::is_tiff_magic(bytes) || matches!(ext.as_deref(), Some("tif" | "tiff")) {
+        parse_tiff_metadata(bytes, &mut meta, &mut raw_icc_chunks);
     }
 
-    if meta.icc_profile.is_none() && !raw_icc_chunks.is_empty() {
-        meta.icc_profile = Some(
-            parse_icc_description(&raw_icc_chunks)
-                .unwrap_or_else(|| format!("Embedded ({} bytes)", raw_icc_chunks.len())),
-        );
+    if meta.icc_profile.is_none() {
+        if !raw_icc_chunks.is_empty() {
+            meta.icc_profile = Some(
+                parse_icc_description(&raw_icc_chunks)
+                    .unwrap_or_else(|| format!("Embedded ({} bytes)", raw_icc_chunks.len())),
+            );
+        } else if let Some(cicp) = cicp_info
+            && let Some(label) = cicp.display_label()
+        {
+            meta.icc_profile = Some(label.to_owned());
+        }
     }
 
     let parsed_exif =
@@ -68,7 +96,13 @@ pub fn extract_image_metadata(bytes: &[u8], ext_hint: Option<&str>) -> ImageMeta
         meta.exif = format_exif_entries(&exif_data);
     }
 
-    meta
+    let source_color = if !raw_icc_chunks.is_empty() {
+        Some(SourceColorProfile::Icc(Arc::from(raw_icc_chunks)))
+    } else {
+        cicp_info.map(SourceColorProfile::Cicp)
+    };
+
+    (meta, source_color)
 }
 
 fn is_png_signature(bytes: &[u8]) -> bool {
@@ -124,6 +158,7 @@ fn parse_png_metadata(
     bytes: &[u8],
     meta: &mut ImageMetadata,
     icc_out: &mut Vec<u8>,
+    cicp_out: &mut Option<CicpColorInfo>,
     exif_out: &mut Option<Vec<u8>>,
 ) {
     let mut decoder = png::Decoder::new(Cursor::new(bytes));
@@ -144,6 +179,14 @@ fn parse_png_metadata(
 
     if let Some(icc) = &info.icc_profile {
         icc_out.extend_from_slice(icc.as_ref());
+    }
+    if let Some(cicp) = info.coding_independent_code_points {
+        *cicp_out = Some(CicpColorInfo {
+            color_primaries: cicp.color_primaries,
+            transfer_characteristics: cicp.transfer_function,
+            matrix_coefficients: cicp.matrix_coefficients,
+            full_range: cicp.is_video_full_range_image,
+        });
     }
     if let Some(exif_bytes) = &info.exif_metadata {
         *exif_out = Some(exif_bytes.to_vec());
@@ -257,7 +300,10 @@ fn parse_jpeg_metadata(bytes: &[u8], meta: &mut ImageMetadata, icc_out: &mut Vec
                     && rest.len() >= 2
                 {
                     let seq_no = rest[0];
-                    icc_segments.insert(seq_no, rest[2..].to_vec());
+                    let total = rest[1];
+                    if seq_no >= 1 && (total == 0 || seq_no <= total) {
+                        icc_segments.insert(seq_no, rest[2..].to_vec());
+                    }
                 }
             }
             _ => {}
@@ -388,7 +434,19 @@ fn parse_webp_metadata(bytes: &[u8], meta: &mut ImageMetadata, icc_out: &mut Vec
     });
 }
 
-fn parse_jxl_metadata(bytes: &[u8], meta: &mut ImageMetadata, raw_exif_out: &mut Option<Vec<u8>>) {
+fn parse_jxl_metadata(
+    bytes: &[u8],
+    meta: &mut ImageMetadata,
+    icc_out: &mut Vec<u8>,
+    raw_exif_out: &mut Option<Vec<u8>>,
+) {
+    if let Ok(image) = jxl_oxide::JxlImage::builder().read(Cursor::new(bytes))
+        && let Some(icc) = image.original_icc()
+        && !icc.is_empty()
+    {
+        icc_out.extend_from_slice(icc);
+    }
+
     // ISOBMFF-container JXL stores Exif / XML boxes cleanly at top level.
     if bytes.len() < 12 || &bytes[0..12] != b"\x00\x00\x00\x0cJXL \x0d\x0a\x87\x0a" {
         return;
@@ -433,7 +491,40 @@ fn parse_jxl_metadata(bytes: &[u8], meta: &mut ImageMetadata, raw_exif_out: &mut
     }
 }
 
-fn parse_icc_description(bytes: &[u8]) -> Option<String> {
+fn parse_avif_metadata(bytes: &[u8], icc_out: &mut Vec<u8>, cicp_out: &mut Option<CicpColorInfo>) {
+    match super::avif::parse_avif_color_profile(bytes) {
+        Some(SourceColorProfile::Icc(icc)) => icc_out.extend_from_slice(&icc),
+        Some(SourceColorProfile::Cicp(cicp)) => *cicp_out = Some(cicp),
+        None => {}
+    }
+}
+
+fn parse_tiff_metadata(bytes: &[u8], meta: &mut ImageMetadata, icc_out: &mut Vec<u8>) {
+    let Ok(mut decoder) = tiff::decoder::Decoder::new(Cursor::new(bytes)) else {
+        return;
+    };
+    if let Ok(ct) = decoder.colortype() {
+        let bits = ct.bit_depth();
+        let label = match ct {
+            tiff::ColorType::Gray(_) => "Grayscale",
+            tiff::ColorType::GrayA(_) => "Grayscale + Alpha",
+            tiff::ColorType::RGB(_) => "RGB",
+            tiff::ColorType::RGBA(_) => "RGBA",
+            tiff::ColorType::CMYK(_) => "CMYK",
+            tiff::ColorType::CMYKA(_) => "CMYK + Alpha",
+            tiff::ColorType::Palette(_) => "Indexed",
+            tiff::ColorType::YCbCr(_) => "YCbCr",
+            tiff::ColorType::Lab(_) => "CIE Lab",
+            _ => "Channels",
+        };
+        meta.color_info = Some(format!("{bits}-bit {label}"));
+    }
+    if let Some(icc) = super::read_tiff_icc_profile(&mut decoder) {
+        icc_out.extend_from_slice(&icc);
+    }
+}
+
+pub(crate) fn parse_icc_description(bytes: &[u8]) -> Option<String> {
     if bytes.len() < 132 {
         return None;
     }

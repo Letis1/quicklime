@@ -8,8 +8,12 @@ use image::AnimationDecoder;
 use jxl_oxide::image::ExtraChannelType;
 use tiff::decoder::Decoder as TiffDecoder;
 
+use super::color::{
+    CompiledRgbaTransform, OutputColorProfile, SourceColorProfile, compile_rgba_transform,
+};
 use super::{
-    DecodedFrame, check_frame_byte_limit, decode_current_tiff_page, jxl_channels_to_rgba8,
+    DecodedFrame, check_frame_byte_limit, configure_jxl_color_management, decode_current_tiff_page,
+    jxl_channels_to_rgba8,
 };
 
 /// Default RAM budget for the streaming animation sliding frame window (128 MiB).
@@ -35,6 +39,8 @@ pub struct StreamingAnimationSpec {
     pub total_frames: usize,
     pub is_multi_page: bool,
     pub max_frame_bytes: usize,
+    pub color_source: Option<SourceColorProfile>,
+    pub color_target: OutputColorProfile,
 }
 
 /// Counts image descriptor frames in a GIF byte stream without LZW decompression.
@@ -607,9 +613,16 @@ enum DecoderInner {
     Seq {
         frames: image::Frames<'static>,
         next_idx: usize,
+        color_transform: CompiledRgbaTransform,
     },
-    Jxl(Box<jxl_oxide::JxlImage>),
-    Tiff(Box<TiffDecoder<Cursor<Arc<[u8]>>>>),
+    Jxl {
+        image: Box<jxl_oxide::JxlImage>,
+        post_transform: CompiledRgbaTransform,
+    },
+    Tiff {
+        decoder: Box<TiffDecoder<Cursor<Arc<[u8]>>>>,
+        color_target: OutputColorProfile,
+    },
     #[cfg(windows)]
     Wic(super::wic::WicStreamDecoder),
 }
@@ -644,7 +657,12 @@ impl FrameStreamDecoder {
         &mut self,
         spec: &StreamingAnimationSpec,
     ) -> Result<Option<DecodedFrame>, String> {
-        let DecoderInner::Seq { frames, next_idx } = &mut self.inner else {
+        let DecoderInner::Seq {
+            frames,
+            next_idx,
+            color_transform,
+        } = &mut self.inner
+        else {
             return Ok(None);
         };
         let Some(res) = frames.next() else {
@@ -665,8 +683,9 @@ impl FrameStreamDecoder {
         };
         let buf = frame.into_buffer();
         let (width, height) = buf.dimensions();
-        let rgba = buf.into_raw();
+        let mut rgba = buf.into_raw();
         check_frame_byte_limit(width, height, spec.max_frame_bytes)?;
+        color_transform.apply_in_place(&mut rgba);
         *next_idx += 1;
         Ok(Some(DecodedFrame {
             width,
@@ -682,7 +701,10 @@ impl FrameStreamDecoder {
         max_frame_bytes: usize,
     ) -> Result<DecodedFrame, String> {
         match &mut self.inner {
-            DecoderInner::Jxl(image) => {
+            DecoderInner::Jxl {
+                image,
+                post_transform,
+            } => {
                 let (tps_num, tps_den, ec_alpha, ec_count) =
                     {
                         let header = image.image_header();
@@ -713,7 +735,7 @@ impl FrameStreamDecoder {
                 let color_channels = channels.saturating_sub(ec_count);
                 let alpha_channel =
                     ec_alpha.map(|(ec_idx, assoc)| (color_channels + ec_idx, assoc));
-                let rgba = jxl_channels_to_rgba8(
+                let mut rgba = jxl_channels_to_rgba8(
                     fb.buf(),
                     width,
                     height,
@@ -721,6 +743,7 @@ impl FrameStreamDecoder {
                     color_channels,
                     alpha_channel,
                 );
+                post_transform.apply_in_place(&mut rgba);
                 let ticks = render.duration();
                 let raw_ms = (f64::from(ticks) * f64::from(tps_den) / f64::from(tps_num) * 1000.0)
                     .round() as u64;
@@ -731,11 +754,14 @@ impl FrameStreamDecoder {
                     delay: Duration::from_millis(raw_ms.max(16)),
                 })
             }
-            DecoderInner::Tiff(decoder) => {
+            DecoderInner::Tiff {
+                decoder,
+                color_target,
+            } => {
                 decoder
                     .seek_to_image(index)
                     .map_err(|err| format!("TIFF page {index} seek failed: {err}"))?;
-                decode_current_tiff_page(decoder, max_frame_bytes)
+                decode_current_tiff_page(decoder, max_frame_bytes, color_target)
             }
             #[cfg(windows)]
             DecoderInner::Wic(wic_dec) => wic_dec.decode_frame(index, max_frame_bytes),
@@ -749,17 +775,23 @@ fn build_decoder_inner(spec: &StreamingAnimationSpec) -> Result<DecoderInner, St
         StreamFormat::Gif => {
             let dec = image::codecs::gif::GifDecoder::new(Cursor::new(Arc::clone(&spec.bytes)))
                 .map_err(|err| format!("GIF stream init failed: {err}"))?;
+            let color_transform =
+                compile_rgba_transform(spec.color_source.as_ref(), &spec.color_target);
             Ok(DecoderInner::Seq {
                 frames: dec.into_frames(),
                 next_idx: 0,
+                color_transform,
             })
         }
         StreamFormat::WebP => {
             let dec = image::codecs::webp::WebPDecoder::new(Cursor::new(Arc::clone(&spec.bytes)))
                 .map_err(|err| format!("WebP stream init failed: {err}"))?;
+            let color_transform =
+                compile_rgba_transform(spec.color_source.as_ref(), &spec.color_target);
             Ok(DecoderInner::Seq {
                 frames: dec.into_frames(),
                 next_idx: 0,
+                color_transform,
             })
         }
         StreamFormat::Apng => {
@@ -768,28 +800,40 @@ fn build_decoder_inner(spec: &StreamingAnimationSpec) -> Result<DecoderInner, St
             let apng = dec
                 .apng()
                 .map_err(|err| format!("APNG stream init failed: {err}"))?;
+            let color_transform =
+                compile_rgba_transform(spec.color_source.as_ref(), &spec.color_target);
             Ok(DecoderInner::Seq {
                 frames: apng.into_frames(),
                 next_idx: 0,
+                color_transform,
             })
         }
         StreamFormat::Jxl => {
             let mut image = jxl_oxide::JxlImage::builder()
                 .read(Cursor::new(Arc::clone(&spec.bytes)))
                 .map_err(|err| format!("JXL stream init failed: {err}"))?;
-            image.request_color_encoding(jxl_oxide::EnumColourEncoding::srgb(
-                jxl_oxide::RenderingIntent::Relative,
-            ));
-            Ok(DecoderInner::Jxl(Box::new(image)))
+            let handled = configure_jxl_color_management(&mut image, &spec.color_target);
+            let post_transform = if handled {
+                CompiledRgbaTransform::Identity
+            } else {
+                compile_rgba_transform(None, &spec.color_target)
+            };
+            Ok(DecoderInner::Jxl {
+                image: Box::new(image),
+                post_transform,
+            })
         }
         StreamFormat::Tiff => {
             let dec = TiffDecoder::new(Cursor::new(Arc::clone(&spec.bytes)))
                 .map_err(|err| format!("TIFF stream init failed: {err}"))?;
-            Ok(DecoderInner::Tiff(Box::new(dec)))
+            Ok(DecoderInner::Tiff {
+                decoder: Box::new(dec),
+                color_target: spec.color_target.clone(),
+            })
         }
         #[cfg(windows)]
         StreamFormat::Wic => {
-            let dec = super::wic::WicStreamDecoder::new(&spec.bytes)?;
+            let dec = super::wic::WicStreamDecoder::new(&spec.bytes, spec.color_target.clone())?;
             Ok(DecoderInner::Wic(dec))
         }
     }

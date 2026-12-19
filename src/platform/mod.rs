@@ -293,6 +293,40 @@ pub fn show_fatal_error_dialog(title: &str, message: &str) {
     eprintln!("{title}: {message}");
 }
 
+/// Active display monitor's ICC color profile read from the OS.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MonitorIccProfile {
+    pub device_name: String,
+    pub profile_path: PathBuf,
+    pub icc_bytes: Vec<u8>,
+}
+
+/// Queries the OS display device name for the monitor containing `window_hwnd` (or primary).
+pub fn query_monitor_device_name(window_hwnd: Option<isize>) -> Option<String> {
+    #[cfg(windows)]
+    {
+        windows::query_monitor_device_name(window_hwnd)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = window_hwnd;
+        None
+    }
+}
+
+/// Queries the active display ICC profile for the monitor containing `window_hwnd` (or primary).
+pub fn query_monitor_icc_profile(window_hwnd: Option<isize>) -> Option<MonitorIccProfile> {
+    #[cfg(windows)]
+    {
+        windows::query_monitor_icc_profile(window_hwnd)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = window_hwnd;
+        None
+    }
+}
+
 /// Cloaks or uncloaks a window so it can be shown and rendered before the user sees it.
 /// Returns `false` when cloaking is unsupported or failed.
 pub fn set_window_cloaked(raw_hwnd: isize, cloaked: bool) -> bool {

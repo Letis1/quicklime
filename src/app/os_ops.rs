@@ -389,11 +389,14 @@ impl QuicklimeApp {
                 height,
                 rgba,
             })) => {
+                let mut display_rgba = rgba.clone();
+                crate::codec::color::compile_rgba_transform(None, &self.color_target)
+                    .apply_in_place(&mut display_rgba);
                 let decoded = Arc::new(DecodedImage {
                     frames: vec![Arc::new(DecodedFrame {
                         width,
                         height,
-                        rgba: rgba.clone(),
+                        rgba: display_rgba,
                         delay: Duration::from_millis(100),
                     })],
                     overview: None,
@@ -402,6 +405,7 @@ impl QuicklimeApp {
                     is_multi_page: false,
                     truncated_frames: false,
                     metadata: ImageMetadata::default(),
+                    color_target: self.color_target.clone(),
                     stream: None,
                 });
                 let source: Arc<dyn ImageSource> = Arc::new(MemorySource::from_rgba_buffer(

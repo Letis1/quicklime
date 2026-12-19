@@ -649,7 +649,14 @@ impl QuicklimeApp {
                 continue;
             }
             let is_reload = self.source.pending_reload_notice_key.as_ref() == Some(&res.key);
-            if self.edit.has_unsaved_edits() || (self.media.active_image.is_some() && !is_reload) {
+            let color_profile_refresh = self
+                .media
+                .active_image
+                .as_ref()
+                .is_some_and(|cur| cur.color_target != self.color_target);
+            if self.edit.has_unsaved_edits()
+                || (self.media.active_image.is_some() && !is_reload && !color_profile_refresh)
+            {
                 if is_reload {
                     self.source.pending_reload_notice_key = None;
                 }

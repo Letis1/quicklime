@@ -1883,6 +1883,7 @@ dependencies = [
  "jxl-oxide-common",
  "jxl-render",
  "jxl-threadpool",
+ "moxcms",
  "tracing",
 ]
 
@@ -3078,6 +3079,7 @@ dependencies = [
  "jxl-oxide",
  "kamadak-exif",
  "libwebp-sys2 0.2.0",
+ "moxcms",
  "pcx",
  "png",
  "pollster",

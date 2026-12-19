@@ -1,5 +1,6 @@
 pub mod anim_encode;
 mod avif;
+pub mod color;
 pub mod encode;
 pub mod jpeg_lossless;
 pub mod metadata;
@@ -8,6 +9,7 @@ pub mod stream;
 mod wic;
 
 pub use anim_encode::{AnimatedFormat, transform_animation};
+pub use color::OutputColorProfile;
 pub use encode::{DEFAULT_JPEG_QUALITY, SaveFormat, encode_rgba_to_format, write_file_atomic};
 
 use std::io::{Cursor, Read, Seek};
@@ -66,6 +68,7 @@ pub struct DecodedImage {
     pub truncated_frames: bool,
     pub stream: Option<StreamingAnimationSpec>,
     pub metadata: ImageMetadata,
+    pub color_target: OutputColorProfile,
 }
 
 impl DecodedImage {
@@ -103,8 +106,18 @@ impl DecodedImage {
     }
 }
 
-/// Decodes raw image bytes into RGBA8 frames, streaming large animations without truncation.
+/// Decodes raw image bytes into sRGB RGBA8 frames, streaming large animations without truncation.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn decode_bytes(bytes: &[u8], ext_hint: Option<&str>) -> Result<DecodedImage, String> {
+    decode_bytes_with_profile(bytes, ext_hint, &OutputColorProfile::srgb())
+}
+
+/// Decodes raw image bytes into RGBA8 frames color-managed for `target_profile`.
+pub fn decode_bytes_with_profile(
+    bytes: &[u8],
+    ext_hint: Option<&str>,
+    target_profile: &OutputColorProfile,
+) -> Result<DecodedImage, String> {
     decode_bytes_with_budgets(
         bytes,
         ext_hint,
@@ -112,6 +125,7 @@ pub fn decode_bytes(bytes: &[u8], ext_hint: Option<&str>) -> Result<DecodedImage
             max_single_frame: MAX_DECODED_IMAGE_BYTES,
             max_anim_eager: ANIMATION_IN_MEMORY_BUDGET_BYTES,
         },
+        target_profile,
     )
 }
 
@@ -129,6 +143,7 @@ pub fn decode_bytes_with_limit(
             max_single_frame: max_bytes,
             max_anim_eager: max_bytes,
         },
+        &OutputColorProfile::srgb(),
     )
 }
 
@@ -136,6 +151,7 @@ fn decode_bytes_with_budgets(
     bytes: &[u8],
     ext_hint: Option<&str>,
     budgets: DecodeBudgets,
+    target_profile: &OutputColorProfile,
 ) -> Result<DecodedImage, String> {
     if bytes.is_empty() {
         return Err("File is empty (0 bytes)".to_owned());
@@ -144,8 +160,29 @@ fn decode_bytes_with_budgets(
     let ext_lower = ext_hint.map(str::to_ascii_lowercase);
     let ext = ext_lower.as_deref();
 
-    let mut decoded = decode_bytes_with_budgets_inner(bytes, ext, budgets)?;
-    decoded.metadata = metadata::extract_image_metadata(bytes, ext);
+    let (mut meta, source_color) = metadata::extract_image_metadata_and_color(bytes, ext);
+    let (mut decoded, already_color_managed) =
+        decode_bytes_with_budgets_inner(bytes, ext, budgets, target_profile)?;
+
+    if !already_color_managed {
+        let transform = color::compile_rgba_transform(source_color.as_ref(), target_profile);
+        if !transform.is_identity() {
+            for frame in &mut decoded.frames {
+                transform.apply_in_place(&mut Arc::make_mut(frame).rgba);
+            }
+        }
+        if let Some(spec) = &mut decoded.stream {
+            spec.color_source = source_color;
+            spec.color_target = target_profile.clone();
+        }
+        decoded.color_target = target_profile.clone();
+    }
+
+    if meta.icc_profile.is_none() && decoded.metadata.icc_profile.is_some() {
+        meta.icc_profile = decoded.metadata.icc_profile.take();
+    }
+    decoded.metadata = meta;
+
     if decoded.frames.len() == 1
         && let Some(frame) = decoded.frames.first()
         && crate::render::viewport::should_use_tiled_upload(frame.width, frame.height, 16_384)
@@ -176,45 +213,52 @@ fn decode_bytes_with_budgets_inner(
     bytes: &[u8],
     ext: Option<&str>,
     budgets: DecodeBudgets,
-) -> Result<DecodedImage, String> {
+    target_profile: &OutputColorProfile,
+) -> Result<(DecodedImage, bool), String> {
     if is_jxl_magic(bytes) {
-        return decode_jxl(bytes, budgets);
+        return decode_jxl(bytes, budgets, target_profile).map(|img| (img, true));
     }
 
     if is_avif_magic(bytes) {
-        return decode_with_wic_fallback(bytes, ext, budgets, || avif::decode_avif(bytes, budgets));
+        return decode_with_wic_fallback(bytes, ext, budgets, target_profile, || {
+            avif::decode_avif(bytes, budgets, target_profile).map(|img| (img, true))
+        });
     }
 
     if is_svg_content(bytes) {
-        return decode_svg(bytes, budgets.max_single_frame);
+        return decode_svg(bytes, budgets.max_single_frame).map(|img| (img, false));
     }
 
     if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
-        return decode_with_wic_fallback(bytes, ext, budgets, || decode_gif(bytes, budgets));
+        return decode_with_wic_fallback(bytes, ext, budgets, target_profile, || {
+            decode_gif(bytes, budgets).map(|img| (img, false))
+        });
     }
 
     if bytes.len() >= 12 && &bytes[0..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
-        return decode_with_wic_fallback(bytes, ext, budgets, || decode_webp(bytes, budgets));
+        return decode_with_wic_fallback(bytes, ext, budgets, target_profile, || {
+            decode_webp(bytes, budgets).map(|img| (img, false))
+        });
     }
 
     if bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
-        return decode_with_wic_fallback(bytes, ext, budgets, || {
-            decode_png_or_apng(bytes, budgets)
+        return decode_with_wic_fallback(bytes, ext, budgets, target_profile, || {
+            decode_png_or_apng(bytes, budgets).map(|img| (img, false))
         });
     }
 
     if is_tiff_magic(bytes)
-        && let Ok(decoded) = decode_tiff(bytes, budgets)
+        && let Ok(decoded) = decode_tiff(bytes, budgets, target_profile)
     {
-        return Ok(decoded);
+        return Ok((decoded, true));
     }
 
-    if let Some(specialty_res) = try_extension_specialty(bytes, ext, budgets) {
+    if let Some(specialty_res) = try_extension_specialty(bytes, ext, budgets, target_profile) {
         match specialty_res {
             Ok(img) => return Ok(img),
             Err(specialty_err) => {
                 // Misnamed files (e.g. a PNG saved with a .jxl or .svg extension) fall through to magic-byte / WIC decoding.
-                if let Ok(img) = decode_generic_and_wic(bytes, ext, budgets) {
+                if let Ok(img) = decode_generic_and_wic(bytes, ext, budgets, target_profile) {
                     return Ok(img);
                 }
                 return Err(specialty_err);
@@ -222,20 +266,27 @@ fn decode_bytes_with_budgets_inner(
         }
     }
 
-    decode_generic_and_wic(bytes, ext, budgets)
+    decode_generic_and_wic(bytes, ext, budgets, target_profile)
 }
 
 fn try_extension_specialty(
     bytes: &[u8],
     ext: Option<&str>,
     budgets: DecodeBudgets,
-) -> Option<Result<DecodedImage, String>> {
+    target_profile: &OutputColorProfile,
+) -> Option<Result<(DecodedImage, bool), String>> {
     match ext {
-        Some("jxl") => Some(decode_jxl(bytes, budgets)),
-        Some("avif") => Some(avif::decode_avif(bytes, budgets)),
-        Some("svg" | "svgz") => Some(decode_svg(bytes, budgets.max_single_frame)),
-        Some("pcx") => Some(decode_pcx(bytes, budgets.max_single_frame)),
-        Some("tif" | "tiff") => Some(decode_tiff(bytes, budgets)),
+        Some("jxl") => Some(decode_jxl(bytes, budgets, target_profile).map(|img| (img, true))),
+        Some("avif") => {
+            Some(avif::decode_avif(bytes, budgets, target_profile).map(|img| (img, true)))
+        }
+        Some("svg" | "svgz") => {
+            Some(decode_svg(bytes, budgets.max_single_frame).map(|img| (img, false)))
+        }
+        Some("pcx") => Some(decode_pcx(bytes, budgets.max_single_frame).map(|img| (img, false))),
+        Some("tif" | "tiff") => {
+            Some(decode_tiff(bytes, budgets, target_profile).map(|img| (img, true)))
+        }
         _ => None,
     }
 }
@@ -244,20 +295,21 @@ fn decode_with_wic_fallback(
     bytes: &[u8],
     ext: Option<&str>,
     budgets: DecodeBudgets,
-    primary: impl FnOnce() -> Result<DecodedImage, String>,
-) -> Result<DecodedImage, String> {
+    target_profile: &OutputColorProfile,
+    primary: impl FnOnce() -> Result<(DecodedImage, bool), String>,
+) -> Result<(DecodedImage, bool), String> {
     match primary() {
-        Ok(img) => Ok(img),
+        Ok(res) => Ok(res),
         Err(primary_err) => {
             #[cfg(windows)]
             {
-                wic::decode_with_wic(bytes, ext, budgets)
-                    .map(|img| apply_exif_if_static(img, bytes))
+                wic::decode_with_wic(bytes, ext, budgets, target_profile)
+                    .map(|img| (apply_exif_if_static(img, bytes), true))
                     .map_err(|_| primary_err)
             }
             #[cfg(not(windows))]
             {
-                let _ = (ext, budgets);
+                let _ = (ext, budgets, target_profile);
                 Err(primary_err)
             }
         }
@@ -268,18 +320,20 @@ fn decode_generic_and_wic(
     bytes: &[u8],
     ext: Option<&str>,
     budgets: DecodeBudgets,
-) -> Result<DecodedImage, String> {
+    target_profile: &OutputColorProfile,
+) -> Result<(DecodedImage, bool), String> {
     match decode_via_image_crate(bytes, ext, budgets.max_single_frame) {
-        Ok(decoded) => Ok(decoded),
+        Ok(decoded) => Ok((decoded, false)),
         Err(image_err) => {
             #[cfg(windows)]
             {
-                wic::decode_with_wic(bytes, ext, budgets)
-                    .map(|img| apply_exif_if_static(img, bytes))
+                wic::decode_with_wic(bytes, ext, budgets, target_profile)
+                    .map(|img| (apply_exif_if_static(img, bytes), true))
                     .map_err(|wic_err| format!("{image_err} (WIC fallback: {wic_err})"))
             }
             #[cfg(not(windows))]
             {
+                let _ = target_profile;
                 Err(image_err)
             }
         }
@@ -291,7 +345,7 @@ fn is_jxl_magic(bytes: &[u8]) -> bool {
         || (bytes.len() >= 12 && &bytes[0..12] == b"\x00\x00\x00\x0cJXL \x0d\x0a\x87\x0a")
 }
 
-fn is_avif_magic(bytes: &[u8]) -> bool {
+pub(super) fn is_avif_magic(bytes: &[u8]) -> bool {
     if bytes.len() < 12 || &bytes[4..8] != b"ftyp" {
         return false;
     }
@@ -314,7 +368,7 @@ fn is_avif_magic(bytes: &[u8]) -> bool {
         .any(|brand| brand == b"avif" || brand == b"avis")
 }
 
-fn is_tiff_magic(bytes: &[u8]) -> bool {
+pub(super) fn is_tiff_magic(bytes: &[u8]) -> bool {
     bytes.starts_with(b"II\x2A\x00")
         || bytes.starts_with(b"MM\x00\x2A")
         || bytes.starts_with(b"II\x2B\x00")
@@ -328,14 +382,49 @@ fn is_svg_content(bytes: &[u8]) -> bool {
     prefix.starts_with("<svg") || (prefix.starts_with("<?xml") && prefix.contains("<svg"))
 }
 
-fn decode_jxl(bytes: &[u8], budgets: DecodeBudgets) -> Result<DecodedImage, String> {
-    let mut image = jxl_oxide::JxlImage::builder()
-        .read(Cursor::new(bytes))
-        .map_err(|err| format!("JXL decode failed: {err}"))?;
+pub(crate) fn configure_jxl_color_management(
+    image: &mut jxl_oxide::JxlImage,
+    target_profile: &OutputColorProfile,
+) -> bool {
+    // Skip CMS request if an embedded ICC profile is malformed so decode falls back cleanly.
+    if let Some(embedded) = image.original_icc()
+        && !color::is_valid_icc_profile(embedded)
+    {
+        return false;
+    }
+
+    image.set_cms(jxl_oxide::Moxcms);
+    if let Some(raw_icc) = target_profile.raw_icc() {
+        if image.request_icc(raw_icc).is_ok() {
+            return true;
+        }
+        image.request_color_encoding(jxl_oxide::EnumColourEncoding::srgb(
+            jxl_oxide::RenderingIntent::Relative,
+        ));
+        return false;
+    }
 
     image.request_color_encoding(jxl_oxide::EnumColourEncoding::srgb(
         jxl_oxide::RenderingIntent::Relative,
     ));
+    true
+}
+
+fn decode_jxl(
+    bytes: &[u8],
+    budgets: DecodeBudgets,
+    target_profile: &OutputColorProfile,
+) -> Result<DecodedImage, String> {
+    let mut image = jxl_oxide::JxlImage::builder()
+        .read(Cursor::new(bytes))
+        .map_err(|err| format!("JXL decode failed: {err}"))?;
+
+    let jxl_handled_target = configure_jxl_color_management(&mut image, target_profile);
+    let post_transform = if jxl_handled_target {
+        color::CompiledRgbaTransform::Identity
+    } else {
+        color::compile_rgba_transform(None, target_profile)
+    };
 
     let header = image.image_header();
     let header_w = header.size.width;
@@ -396,7 +485,7 @@ fn decode_jxl(bytes: &[u8], budgets: DecodeBudgets) -> Result<DecodedImage, Stri
             let channels = fb.channels();
             let color_channels = channels.saturating_sub(ec_count);
             let alpha_channel = ec_alpha.map(|(ec_idx, assoc)| (color_channels + ec_idx, assoc));
-            let rgba = jxl_channels_to_rgba8(
+            let mut rgba = jxl_channels_to_rgba8(
                 fb.buf(),
                 width,
                 height,
@@ -404,6 +493,7 @@ fn decode_jxl(bytes: &[u8], budgets: DecodeBudgets) -> Result<DecodedImage, Stri
                 color_channels,
                 alpha_channel,
             );
+            post_transform.apply_in_place(&mut rgba);
             let ticks = render.duration();
             let ms = if keyframe_count > 1 {
                 let raw_ms = (f64::from(ticks) * f64::from(tps_den) / f64::from(tps_num) * 1000.0)
@@ -430,12 +520,15 @@ fn decode_jxl(bytes: &[u8], budgets: DecodeBudgets) -> Result<DecodedImage, Stri
             is_multi_page: false,
             truncated_frames: false,
             metadata: ImageMetadata::default(),
+            color_target: target_profile.clone(),
             stream: Some(StreamingAnimationSpec {
                 bytes: Arc::from(bytes),
                 format: StreamFormat::Jxl,
                 total_frames: keyframe_count,
                 is_multi_page: false,
                 max_frame_bytes: budgets.max_single_frame,
+                color_source: None,
+                color_target: target_profile.clone(),
             }),
         });
     }
@@ -454,12 +547,15 @@ fn decode_jxl(bytes: &[u8], budgets: DecodeBudgets) -> Result<DecodedImage, Stri
                 is_multi_page: false,
                 truncated_frames: false,
                 metadata: ImageMetadata::default(),
+                color_target: target_profile.clone(),
                 stream: Some(StreamingAnimationSpec {
                     bytes: Arc::from(bytes),
                     format: StreamFormat::Jxl,
                     total_frames: keyframe_count,
                     is_multi_page: false,
                     max_frame_bytes: budgets.max_single_frame,
+                    color_source: None,
+                    color_target: target_profile.clone(),
                 }),
             });
         }
@@ -475,12 +571,15 @@ fn decode_jxl(bytes: &[u8], budgets: DecodeBudgets) -> Result<DecodedImage, Stri
                 is_multi_page: false,
                 truncated_frames: false,
                 metadata: ImageMetadata::default(),
+                color_target: target_profile.clone(),
                 stream: Some(StreamingAnimationSpec {
                     bytes: Arc::from(bytes),
                     format: StreamFormat::Jxl,
                     total_frames: keyframe_count,
                     is_multi_page: false,
                     max_frame_bytes: budgets.max_single_frame,
+                    color_source: None,
+                    color_target: target_profile.clone(),
                 }),
             });
         }
@@ -496,6 +595,7 @@ fn decode_jxl(bytes: &[u8], budgets: DecodeBudgets) -> Result<DecodedImage, Stri
         is_multi_page: false,
         truncated_frames: false,
         metadata: ImageMetadata::default(),
+        color_target: target_profile.clone(),
         stream: None,
     })
 }
@@ -702,6 +802,7 @@ fn decode_svg(bytes: &[u8], max_bytes: usize) -> Result<DecodedImage, String> {
         is_multi_page: false,
         truncated_frames: false,
         metadata: ImageMetadata::default(),
+        color_target: OutputColorProfile::srgb(),
         stream: None,
     })
 }
@@ -770,6 +871,7 @@ fn decode_webp(bytes: &[u8], budgets: DecodeBudgets) -> Result<DecodedImage, Str
                 is_multi_page: false,
                 truncated_frames: false,
                 metadata: ImageMetadata::default(),
+                color_target: OutputColorProfile::srgb(),
                 stream: None,
             },
             bytes,
@@ -829,6 +931,7 @@ fn decode_png_or_apng(bytes: &[u8], budgets: DecodeBudgets) -> Result<DecodedIma
                 is_multi_page: false,
                 truncated_frames: false,
                 metadata: ImageMetadata::default(),
+                color_target: OutputColorProfile::srgb(),
                 stream: None,
             },
             bytes,
@@ -910,13 +1013,38 @@ fn decode_pcx(bytes: &[u8], max_bytes: usize) -> Result<DecodedImage, String> {
         is_multi_page: false,
         truncated_frames: false,
         metadata: ImageMetadata::default(),
+        color_target: OutputColorProfile::srgb(),
         stream: None,
     })
+}
+
+pub(crate) fn read_tiff_icc_profile<R: Read + Seek>(
+    decoder: &mut tiff::decoder::Decoder<R>,
+) -> Option<Vec<u8>> {
+    use tiff::decoder::ifd::Value;
+    use tiff::tags::Tag;
+
+    match decoder.get_tag(Tag::IccProfile).ok()? {
+        Value::List(items) => {
+            let mut bytes = Vec::with_capacity(items.len());
+            for item in items {
+                match item {
+                    Value::Byte(b) => bytes.push(b),
+                    Value::SignedByte(b) => bytes.push(b as u8),
+                    _ => return None,
+                }
+            }
+            (!bytes.is_empty()).then_some(bytes)
+        }
+        Value::Byte(b) => Some(vec![b]),
+        _ => None,
+    }
 }
 
 pub(crate) fn decode_current_tiff_page<R: Read + Seek>(
     decoder: &mut tiff::decoder::Decoder<R>,
     max_frame_bytes: usize,
+    target_profile: &OutputColorProfile,
 ) -> Result<DecodedFrame, String> {
     use tiff::ColorType as TiffColorType;
     use tiff::decoder::DecodingResult;
@@ -929,6 +1057,7 @@ pub(crate) fn decode_current_tiff_page<R: Read + Seek>(
         return Err("TIFF page exceeds decoded memory limit".to_owned());
     }
 
+    let page_icc = read_tiff_icc_profile(decoder);
     let colortype = decoder
         .colortype()
         .map_err(|err| format!("TIFF colortype failed: {err}"))?;
@@ -936,7 +1065,8 @@ pub(crate) fn decode_current_tiff_page<R: Read + Seek>(
         .read_image()
         .map_err(|err| format!("TIFF read failed: {err}"))?;
     let px_count = (width as usize) * (height as usize);
-    let rgba = match (colortype, result) {
+    let mut is_cmyk = false;
+    let mut rgba = match (colortype, result) {
         (TiffColorType::RGBA(8), DecodingResult::U8(v)) if v.len() >= px_count * 4 => {
             v[..px_count * 4].to_vec()
         }
@@ -993,8 +1123,22 @@ pub(crate) fn decode_current_tiff_page<R: Read + Seek>(
             }
             out
         }
+        (TiffColorType::CMYK(8), DecodingResult::U8(v)) if v.len() >= px_count * 4 => {
+            is_cmyk = true;
+            color::convert_cmyk8_to_rgba(&v[..px_count * 4], page_icc.as_deref(), target_profile)
+        }
+        (TiffColorType::CMYK(16), DecodingResult::U16(v)) if v.len() >= px_count * 4 => {
+            is_cmyk = true;
+            let cmyk8: Vec<u8> = v[..px_count * 4].iter().map(|&c| (c >> 8) as u8).collect();
+            color::convert_cmyk8_to_rgba(&cmyk8, page_icc.as_deref(), target_profile)
+        }
         (other, _) => return Err(format!("unsupported TIFF pixel format {other:?}")),
     };
+
+    if !is_cmyk {
+        let source = page_icc.map(|icc| color::SourceColorProfile::Icc(Arc::from(icc)));
+        color::compile_rgba_transform(source.as_ref(), target_profile).apply_in_place(&mut rgba);
+    }
 
     Ok(DecodedFrame {
         width,
@@ -1004,7 +1148,11 @@ pub(crate) fn decode_current_tiff_page<R: Read + Seek>(
     })
 }
 
-fn decode_tiff(bytes: &[u8], budgets: DecodeBudgets) -> Result<DecodedImage, String> {
+fn decode_tiff(
+    bytes: &[u8],
+    budgets: DecodeBudgets,
+    target_profile: &OutputColorProfile,
+) -> Result<DecodedImage, String> {
     use tiff::decoder::Decoder;
 
     let total_pages = count_tiff_pages(bytes).unwrap_or(1);
@@ -1013,6 +1161,7 @@ fn decode_tiff(bytes: &[u8], budgets: DecodeBudgets) -> Result<DecodedImage, Str
     let first_page = Arc::new(decode_current_tiff_page(
         &mut decoder,
         budgets.max_single_frame,
+        target_profile,
     )?);
     let first_bytes = first_page.rgba.len();
 
@@ -1025,12 +1174,15 @@ fn decode_tiff(bytes: &[u8], budgets: DecodeBudgets) -> Result<DecodedImage, Str
             is_multi_page: true,
             truncated_frames: false,
             metadata: ImageMetadata::default(),
+            color_target: target_profile.clone(),
             stream: Some(StreamingAnimationSpec {
                 bytes: Arc::from(bytes),
                 format: StreamFormat::Tiff,
                 total_frames: total_pages,
                 is_multi_page: true,
                 max_frame_bytes: budgets.max_single_frame,
+                color_source: None,
+                color_target: target_profile.clone(),
             }),
         });
     }
@@ -1056,17 +1208,21 @@ fn decode_tiff(bytes: &[u8], budgets: DecodeBudgets) -> Result<DecodedImage, Str
                 is_multi_page: true,
                 truncated_frames: false,
                 metadata: ImageMetadata::default(),
+                color_target: target_profile.clone(),
                 stream: Some(StreamingAnimationSpec {
                     bytes: Arc::from(bytes),
                     format: StreamFormat::Tiff,
                     total_frames: total_pages.max(frames.len() + 2),
                     is_multi_page: true,
                     max_frame_bytes: budgets.max_single_frame,
+                    color_source: None,
+                    color_target: target_profile.clone(),
                 }),
             });
         }
 
-        let page = decode_current_tiff_page(&mut decoder, budgets.max_single_frame)?;
+        let page =
+            decode_current_tiff_page(&mut decoder, budgets.max_single_frame, target_profile)?;
         total_bytes += page.rgba.len();
         frames.push(Arc::new(page));
     }
@@ -1080,6 +1236,7 @@ fn decode_tiff(bytes: &[u8], budgets: DecodeBudgets) -> Result<DecodedImage, Str
         is_multi_page,
         truncated_frames: false,
         metadata: ImageMetadata::default(),
+        color_target: target_profile.clone(),
         stream: None,
     };
     Ok(apply_exif_if_static(img, bytes))
@@ -1146,6 +1303,7 @@ fn decode_via_image_crate(
             is_multi_page: false,
             truncated_frames: false,
             metadata: ImageMetadata::default(),
+            color_target: OutputColorProfile::srgb(),
             stream: None,
         },
         bytes,
@@ -1261,12 +1419,15 @@ fn collect_animation_or_promote<'a>(
             is_multi_page: false,
             truncated_frames: false,
             metadata: ImageMetadata::default(),
+            color_target: OutputColorProfile::srgb(),
             stream: Some(StreamingAnimationSpec {
                 bytes: Arc::from(bytes),
                 format,
                 total_frames,
                 is_multi_page: false,
                 max_frame_bytes: budgets.max_single_frame,
+                color_source: None,
+                color_target: OutputColorProfile::srgb(),
             }),
         });
     }
@@ -1307,12 +1468,15 @@ fn collect_animation_or_promote<'a>(
                 is_multi_page: false,
                 truncated_frames: false,
                 metadata: ImageMetadata::default(),
+                color_target: OutputColorProfile::srgb(),
                 stream: Some(StreamingAnimationSpec {
                     bytes: Arc::from(bytes),
                     format,
                     total_frames,
                     is_multi_page: false,
                     max_frame_bytes: budgets.max_single_frame,
+                    color_source: None,
+                    color_target: OutputColorProfile::srgb(),
                 }),
             });
         }
@@ -1345,6 +1509,7 @@ fn collect_animation_or_promote<'a>(
         is_multi_page: false,
         truncated_frames: truncated,
         metadata: ImageMetadata::default(),
+        color_target: OutputColorProfile::srgb(),
         stream: None,
     })
 }
@@ -1810,6 +1975,7 @@ mod tests {
                 max_single_frame: 1024 * 1024,
                 max_anim_eager: 1024 * 1024,
             },
+            &super::OutputColorProfile::srgb(),
         )
         .expect("pure-Rust decode_avif");
         assert_eq!(decoded.format_name, "AVIF");

@@ -21,6 +21,7 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoopProxy};
 use winit::window::{Fullscreen, Window, WindowId};
 
 use crate::cache::{DEFAULT_CACHE_BUDGET_BYTES, ImageCache, SourceId};
+use crate::codec::OutputColorProfile;
 use crate::platform::{self, TouchpadPinchHook, WallpaperStyle};
 use crate::settings::{self, MonitorRect, Settings, clamp_window_rect_to_monitors};
 use crate::source::FolderSource;
@@ -74,6 +75,8 @@ pub(crate) struct QuicklimeApp {
     egui_state: Option<egui_winit::State>,
     ui_state: UiState,
     cache: ImageCache,
+    active_monitor_device: Option<String>,
+    color_target: OutputColorProfile,
     startup: StartupState,
     source: SourceState,
     media: MediaState,
@@ -124,10 +127,18 @@ impl QuicklimeApp {
             ..UiState::default()
         };
 
+        let initial_monitor_icc = platform::query_monitor_icc_profile(None);
+        let active_monitor_device = initial_monitor_icc
+            .as_ref()
+            .map(|m| m.device_name.clone())
+            .or_else(|| platform::query_monitor_device_name(None));
+        let color_target = OutputColorProfile::from_monitor(initial_monitor_icc.as_ref());
+
         let decode_proxy = proxy.clone();
-        let cache = ImageCache::new(DEFAULT_CACHE_BUDGET_BYTES, move || {
+        let mut cache = ImageCache::new(DEFAULT_CACHE_BUDGET_BYTES, move || {
             let _ = decode_proxy.send_event(AppEvent::DecodeReady);
         });
+        cache.set_color_target(color_target.clone());
 
         let camera = CameraState::new(loaded_settings.zoom_mode, loaded_settings.smooth_scaling);
         let settings = SettingsState::new(settings_path, loaded_settings, settings_load_error);
@@ -141,6 +152,8 @@ impl QuicklimeApp {
             egui_state: None,
             ui_state,
             cache,
+            active_monitor_device,
+            color_target,
             startup: StartupState::new(pending_fallback_fonts),
             source: SourceState::new(),
             media: MediaState::default(),
@@ -274,6 +287,32 @@ impl QuicklimeApp {
                 modifiers: egui::Modifiers::NONE,
             });
             input.events.push(egui::Event::PointerGone);
+        }
+    }
+
+    pub(super) fn refresh_monitor_color_profile(&mut self, force_requery: bool) {
+        let hwnd = self.owner_hwnd();
+        let new_device = platform::query_monitor_device_name(hwnd);
+        if !force_requery && new_device == self.active_monitor_device {
+            return;
+        }
+        self.active_monitor_device = new_device;
+        let monitor_icc = platform::query_monitor_icc_profile(hwnd);
+        let new_target = OutputColorProfile::from_monitor(monitor_icc.as_ref());
+        if new_target == self.color_target {
+            return;
+        }
+        self.color_target = new_target.clone();
+        self.cache.set_color_target(new_target);
+
+        if !self.edit.has_unsaved_edits()
+            && let Some(source) = self.source.source.clone()
+        {
+            self.cache.request_and_prefetch(
+                &source,
+                self.source.source_id,
+                self.source.active_index,
+            );
         }
     }
 
@@ -548,6 +587,7 @@ impl ApplicationHandler<AppEvent> for QuicklimeApp {
         self.gpu = Some(gpu);
         self.egui_state = Some(egui_state);
 
+        self.refresh_monitor_color_profile(true);
         self.apply_pending_fallback_fonts();
         self.handle_source_opened();
         self.wait_and_apply_startup_fast_decode(Duration::from_millis(80));
@@ -777,16 +817,19 @@ impl ApplicationHandler<AppEvent> for QuicklimeApp {
                 return;
             }
             WindowEvent::Moved(_) => {
+                self.refresh_monitor_color_profile(false);
                 self.sync_settings_from_runtime();
             }
             WindowEvent::Resized(new_size) => {
                 if let Some(gpu) = &mut self.gpu {
                     gpu.resize(new_size.width, new_size.height);
                 }
+                self.refresh_monitor_color_profile(false);
                 self.sync_settings_from_runtime();
                 needs_redraw = true;
             }
             WindowEvent::ScaleFactorChanged { .. } => {
+                self.refresh_monitor_color_profile(false);
                 needs_redraw = true;
             }
             WindowEvent::DroppedFile(path) => {

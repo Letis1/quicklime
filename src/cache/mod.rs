@@ -4,7 +4,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 
-use crate::codec::{self, DecodedImage};
+use crate::codec::{self, DecodedImage, OutputColorProfile};
 use crate::source::{EntryId, EntryRevision, ImageSource, SourceError};
 
 /// Default RAM budget for cached decoded images (512 MiB).
@@ -72,6 +72,7 @@ struct DecodeJob {
     generation: u64,
     is_prefetch: bool,
     source: Arc<dyn ImageSource>,
+    color_target: OutputColorProfile,
 }
 
 struct QueueState {
@@ -97,6 +98,7 @@ pub struct ImageCache {
     max_bytes: usize,
     access_tick: u64,
     latest_key: Option<CacheKey>,
+    color_target: OutputColorProfile,
     shared: Arc<SharedState>,
     workers: Vec<JoinHandle<()>>,
 }
@@ -147,9 +149,22 @@ impl ImageCache {
             max_bytes,
             access_tick: 0,
             latest_key: None,
+            color_target: OutputColorProfile::srgb(),
             shared,
             workers,
         }
+    }
+
+    /// Updates the target display color profile, invalidating cached images decoded for another profile.
+    pub fn set_color_target(&mut self, target: OutputColorProfile) -> bool {
+        if self.color_target == target {
+            return false;
+        }
+        self.color_target = target;
+        self.entries.clear();
+        self.total_bytes = 0;
+        self.cancel_pending();
+        true
     }
 
     /// Returns a cached decoded image if present and updates its LRU recency.
@@ -243,6 +258,7 @@ impl ImageCache {
                     generation,
                     is_prefetch: false,
                     source: Arc::clone(source),
+                    color_target: self.color_target.clone(),
                 });
                 added = true;
             }
@@ -267,6 +283,7 @@ impl ImageCache {
                     generation,
                     is_prefetch: true,
                     source: Arc::clone(source),
+                    color_target: self.color_target.clone(),
                 });
                 added = true;
             }
@@ -279,7 +296,7 @@ impl ImageCache {
 
     /// Drains completed background decodes, updates the LRU cache, and returns the results.
     pub fn poll_results(&mut self) -> Vec<DecodeResult> {
-        let drained = {
+        let mut drained = {
             let mut results = self
                 .shared
                 .results
@@ -288,12 +305,16 @@ impl ImageCache {
             std::mem::take(&mut *results)
         };
 
-        for res in &drained {
+        for res in &mut drained {
             self.in_flight.remove(&res.key);
             if !res.cancelled
                 && let Ok(img) = &res.result
             {
-                self.insert(res.key.clone(), Arc::clone(img));
+                if img.color_target == self.color_target {
+                    self.insert(res.key.clone(), Arc::clone(img));
+                } else {
+                    res.cancelled = true;
+                }
             }
         }
 
@@ -478,7 +499,7 @@ fn worker_loop(shared: Arc<SharedState>, notify: Arc<dyn Fn() + Send + Sync>) {
         }
 
         let decoded = match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            decode_from_source(&*job.source, job.index)
+            decode_from_source(&*job.source, job.index, &job.color_target)
         })) {
             Ok(res) => res.map(Arc::new),
             Err(_) => Err(DecodeError::Codec(
@@ -512,12 +533,17 @@ fn worker_loop(shared: Arc<SharedState>, notify: Arc<dyn Fn() + Send + Sync>) {
     }
 }
 
-fn decode_from_source(source: &dyn ImageSource, index: usize) -> Result<DecodedImage, DecodeError> {
+fn decode_from_source(
+    source: &dyn ImageSource,
+    index: usize,
+    color_target: &OutputColorProfile,
+) -> Result<DecodedImage, DecodeError> {
     let meta = source
         .entry_meta(index)
         .ok_or_else(|| DecodeError::Codec(format!("missing entry metadata at index {index}")))?;
     let bytes = source.read_bytes(index).map_err(DecodeError::Source)?;
-    codec::decode_bytes(&bytes, meta.extension.as_deref()).map_err(DecodeError::Codec)
+    codec::decode_bytes_with_profile(&bytes, meta.extension.as_deref(), color_target)
+        .map_err(DecodeError::Codec)
 }
 
 fn wrapped_index(current: usize, offset: isize, len: usize) -> Option<usize> {
@@ -537,7 +563,7 @@ mod tests {
 
     use super::{CacheKey, ImageCache, SourceId};
     use crate::codec::ImageMetadata;
-    use crate::codec::{DecodedFrame, DecodedImage, LoopCount};
+    use crate::codec::{DecodedFrame, DecodedImage, LoopCount, OutputColorProfile};
     use crate::source::{EntryId, EntryMeta, EntryRevision, ImageSource, SourceError};
 
     fn dummy_image(byte_len: usize) -> Arc<DecodedImage> {
@@ -554,6 +580,7 @@ mod tests {
             is_multi_page: false,
             truncated_frames: false,
             metadata: ImageMetadata::default(),
+            color_target: OutputColorProfile::srgb(),
             stream: None,
         })
     }

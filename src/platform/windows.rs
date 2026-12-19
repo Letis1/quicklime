@@ -68,8 +68,8 @@ use windows::core::{
 };
 
 use super::{
-    ClipboardContent, DragOutOutcome, RecycleOutcome, RecycledItem, RestoreError, WallpaperStyle,
-    WindowsIntegrationStatus, dib_to_rgba,
+    ClipboardContent, DragOutOutcome, MonitorIccProfile, RecycleOutcome, RecycledItem,
+    RestoreError, WallpaperStyle, WindowsIntegrationStatus, dib_to_rgba,
 };
 use crate::source::{
     FolderSortOrder, SUPPORTED_ARCHIVE_EXTENSIONS, SUPPORTED_IMAGE_EXTENSIONS, SortDirection,
@@ -1334,6 +1334,152 @@ unsafe extern "system" fn touchpad_pinch_subclass_proc(
         }
     }
     unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
+}
+
+const MAX_MONITOR_ICC_FILE_BYTES: u64 = 16 * 1024 * 1024;
+const MAX_ICC_PATH_WCHARS: usize = 32_768;
+
+fn monitor_device_info(window_hwnd: Option<isize>) -> Option<(String, Vec<u16>)> {
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::Graphics::Gdi::{
+        GetMonitorInfoW, MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MONITORINFOEXW, MonitorFromPoint,
+        MonitorFromWindow,
+    };
+
+    let hmonitor = unsafe {
+        match window_hwnd {
+            Some(raw) if raw != 0 => {
+                MonitorFromWindow(HWND(raw as *mut c_void), MONITOR_DEFAULTTOPRIMARY)
+            }
+            _ => MonitorFromPoint(POINT { x: 0, y: 0 }, MONITOR_DEFAULTTOPRIMARY),
+        }
+    };
+    if hmonitor.is_invalid() {
+        return None;
+    }
+
+    let mut info = MONITORINFOEXW::default();
+    info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+    let ok = unsafe { GetMonitorInfoW(hmonitor, (&raw mut info).cast::<MONITORINFO>()) };
+    if !ok.as_bool() {
+        return None;
+    }
+
+    let nul_pos = info
+        .szDevice
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(info.szDevice.len());
+    if nul_pos == 0 {
+        return None;
+    }
+    let slice = &info.szDevice[..nul_pos];
+    let device_name = String::from_utf16_lossy(slice);
+    let mut wide = Vec::with_capacity(nul_pos + 1);
+    wide.extend_from_slice(slice);
+    wide.push(0);
+    Some((device_name, wide))
+}
+
+pub fn query_monitor_device_name(window_hwnd: Option<isize>) -> Option<String> {
+    monitor_device_info(window_hwnd).map(|(name, _)| name)
+}
+
+fn query_windows_color_directory() -> Option<PathBuf> {
+    use windows::Win32::UI::ColorSystem::GetColorDirectoryW;
+
+    let mut byte_len: u32 = 0;
+    let _ = unsafe { GetColorDirectoryW(PCWSTR::null(), None, &mut byte_len) };
+    if byte_len == 0 {
+        return None;
+    }
+    let wchar_len = (byte_len as usize).div_ceil(2).min(MAX_ICC_PATH_WCHARS);
+    let mut buf = vec![0u16; wchar_len];
+    let mut actual_bytes = (buf.len() * 2) as u32;
+    let ok = unsafe {
+        GetColorDirectoryW(
+            PCWSTR::null(),
+            Some(PWSTR(buf.as_mut_ptr())),
+            &mut actual_bytes,
+        )
+    };
+    if !ok.as_bool() {
+        return None;
+    }
+    let nul_pos = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    if nul_pos == 0 {
+        return None;
+    }
+    Some(PathBuf::from(OsString::from_wide(&buf[..nul_pos])))
+}
+
+pub fn query_monitor_icc_profile(window_hwnd: Option<isize>) -> Option<MonitorIccProfile> {
+    use windows::Win32::Graphics::Gdi::{CreateDCW, DeleteDC, HDC};
+    use windows::Win32::UI::ColorSystem::GetICMProfileW;
+
+    let (device_name, device_wide) = monitor_device_info(window_hwnd)?;
+
+    struct DcGuard(HDC);
+    impl Drop for DcGuard {
+        fn drop(&mut self) {
+            if !self.0.is_invalid() {
+                let _ = unsafe { DeleteDC(self.0) };
+            }
+        }
+    }
+
+    let hdc = unsafe {
+        CreateDCW(
+            w!("DISPLAY"),
+            PCWSTR(device_wide.as_ptr()),
+            PCWSTR::null(),
+            None,
+        )
+    };
+    if hdc.is_invalid() {
+        return None;
+    }
+    let _dc_guard = DcGuard(hdc);
+
+    let mut wchar_len: u32 = 0;
+    let _ = unsafe { GetICMProfileW(hdc, &mut wchar_len, None) };
+    if wchar_len == 0 || (wchar_len as usize) > MAX_ICC_PATH_WCHARS {
+        return None;
+    }
+
+    let mut buf = vec![0u16; wchar_len as usize];
+    let ok = unsafe { GetICMProfileW(hdc, &mut wchar_len, Some(PWSTR(buf.as_mut_ptr()))) };
+    if !ok.as_bool() {
+        return None;
+    }
+
+    let nul_pos = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+    if nul_pos == 0 {
+        return None;
+    }
+    let raw_path = PathBuf::from(OsString::from_wide(&buf[..nul_pos]));
+    let profile_path = if raw_path.is_absolute() {
+        raw_path
+    } else if let Some(color_dir) = query_windows_color_directory() {
+        color_dir.join(raw_path)
+    } else {
+        raw_path
+    };
+
+    let meta = std::fs::metadata(&profile_path).ok()?;
+    if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_MONITOR_ICC_FILE_BYTES {
+        return None;
+    }
+    let icc_bytes = std::fs::read(&profile_path).ok()?;
+    if icc_bytes.is_empty() {
+        return None;
+    }
+
+    Some(MonitorIccProfile {
+        device_name,
+        profile_path,
+        icc_bytes,
+    })
 }
 
 pub fn format_open_command(exe: &Path, arg: &str) -> String {

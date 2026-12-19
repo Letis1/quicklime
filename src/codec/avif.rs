@@ -20,6 +20,7 @@ use rav1d::src::lib::{
 };
 use yuv::{YuvPlanarImage, YuvRange, YuvStandardMatrix};
 
+use super::color::{CicpColorInfo, OutputColorProfile, SourceColorProfile, compile_rgba_transform};
 use super::metadata::ImageMetadata;
 use super::{DecodeBudgets, DecodedFrame, DecodedImage, LoopCount, check_frame_byte_limit};
 
@@ -559,30 +560,56 @@ fn iter_iso_boxes(mut data: &[u8]) -> impl Iterator<Item = IsoBox<'_>> {
     })
 }
 
-#[derive(Clone, Copy)]
-enum IpcoProperty {
+#[derive(Clone)]
+enum IpcoProperty<'a> {
     Irot(u8),
     Imir(u8),
+    ColrIcc(&'a [u8]),
+    ColrCicp(CicpColorInfo),
     Other,
 }
 
 #[derive(Default)]
-struct AvifTransforms {
+struct AvifProperties<'a> {
     rotation: Option<u8>,
     mirror: Option<u8>,
+    icc_profile: Option<&'a [u8]>,
+    cicp: Option<CicpColorInfo>,
 }
 
-pub(super) fn parse_avif_transforms(bytes: &[u8]) -> (Option<u8>, Option<u8>) {
+fn parse_colr_box(payload: &[u8]) -> Option<IpcoProperty<'_>> {
+    if payload.len() < 4 {
+        return None;
+    }
+    match &payload[0..4] {
+        b"prof" | b"rICC" if payload.len() > 4 => Some(IpcoProperty::ColrIcc(&payload[4..])),
+        b"nclx" if payload.len() >= 11 => {
+            let color_primaries = u16::from_be_bytes([payload[4], payload[5]]);
+            let transfer_characteristics = u16::from_be_bytes([payload[6], payload[7]]);
+            let matrix_coefficients = u16::from_be_bytes([payload[8], payload[9]]);
+            let full_range = (payload[10] & 0x80) != 0;
+            Some(IpcoProperty::ColrCicp(CicpColorInfo {
+                color_primaries: u8::try_from(color_primaries).ok()?,
+                transfer_characteristics: u8::try_from(transfer_characteristics).ok()?,
+                matrix_coefficients: u8::try_from(matrix_coefficients).ok()?,
+                full_range,
+            }))
+        }
+        _ => None,
+    }
+}
+
+fn parse_avif_properties(bytes: &[u8]) -> AvifProperties<'_> {
     let Some(meta) = iter_iso_boxes(bytes).find(|b| &b.kind == b"meta") else {
-        return (None, None);
+        return AvifProperties::default();
     };
     if meta.payload.len() < 4 {
-        return (None, None);
+        return AvifProperties::default();
     }
     let meta_body = &meta.payload[4..];
 
     let mut primary_item_id: Option<u32> = None;
-    let mut ipco_props: Vec<IpcoProperty> = Vec::new();
+    let mut ipco_props: Vec<IpcoProperty<'_>> = Vec::new();
     let mut ipma_bytes: Vec<&[u8]> = Vec::new();
 
     for child in iter_iso_boxes(meta_body) {
@@ -614,6 +641,9 @@ pub(super) fn parse_avif_transforms(bytes: &[u8]) -> (Option<u8>, Option<u8>) {
                                     b"imir" if !prop.payload.is_empty() => {
                                         IpcoProperty::Imir(prop.payload[0] & 0x01)
                                     }
+                                    b"colr" => {
+                                        parse_colr_box(prop.payload).unwrap_or(IpcoProperty::Other)
+                                    }
                                     _ => IpcoProperty::Other,
                                 };
                                 ipco_props.push(entry);
@@ -628,22 +658,48 @@ pub(super) fn parse_avif_transforms(bytes: &[u8]) -> (Option<u8>, Option<u8>) {
         }
     }
 
-    let Some(target_id) = primary_item_id else {
-        return (None, None);
-    };
-
-    let mut out = AvifTransforms::default();
-    for ipma in ipma_bytes {
-        parse_ipma_associations(ipma, target_id, &ipco_props, &mut out);
+    let mut out = AvifProperties::default();
+    if let Some(target_id) = primary_item_id {
+        for ipma in ipma_bytes {
+            parse_ipma_associations(ipma, target_id, &ipco_props, &mut out);
+        }
     }
-    (out.rotation, out.mirror)
+    // If no `colr` box was explicitly associated via `ipma`, check top-level `ipco` entries.
+    if out.icc_profile.is_none() && out.cicp.is_none() {
+        for prop in &ipco_props {
+            match *prop {
+                IpcoProperty::ColrIcc(icc) if out.icc_profile.is_none() => {
+                    out.icc_profile = Some(icc);
+                }
+                IpcoProperty::ColrCicp(cicp) if out.cicp.is_none() => {
+                    out.cicp = Some(cicp);
+                }
+                _ => {}
+            }
+        }
+    }
+    out
 }
 
-fn parse_ipma_associations(
+pub(super) fn parse_avif_transforms(bytes: &[u8]) -> (Option<u8>, Option<u8>) {
+    let props = parse_avif_properties(bytes);
+    (props.rotation, props.mirror)
+}
+
+pub(super) fn parse_avif_color_profile(bytes: &[u8]) -> Option<SourceColorProfile> {
+    let props = parse_avif_properties(bytes);
+    if let Some(icc) = props.icc_profile {
+        Some(SourceColorProfile::Icc(std::sync::Arc::from(icc)))
+    } else {
+        props.cicp.map(SourceColorProfile::Cicp)
+    }
+}
+
+fn parse_ipma_associations<'a>(
     payload: &[u8],
     target_id: u32,
-    ipco_props: &[IpcoProperty],
-    out: &mut AvifTransforms,
+    ipco_props: &[IpcoProperty<'a>],
+    out: &mut AvifProperties<'a>,
 ) {
     if payload.len() < 8 {
         return;
@@ -705,6 +761,8 @@ fn parse_ipma_associations(
                 match *prop {
                     IpcoProperty::Irot(angle) => out.rotation = Some(angle),
                     IpcoProperty::Imir(axis) => out.mirror = Some(axis),
+                    IpcoProperty::ColrIcc(icc) => out.icc_profile = Some(icc),
+                    IpcoProperty::ColrCicp(cicp) => out.cicp = Some(cicp),
                     IpcoProperty::Other => {}
                 }
             }
@@ -712,7 +770,31 @@ fn parse_ipma_associations(
     }
 }
 
-pub(super) fn decode_avif(bytes: &[u8], budgets: DecodeBudgets) -> Result<DecodedImage, String> {
+fn picture_cicp(pic: &Dav1dPicture) -> Option<CicpColorInfo> {
+    let hdr = picture_seq_hdr(pic)?;
+    if hdr.color_description_present == 0 {
+        return None;
+    }
+    let pri = u8::try_from(hdr.pri).ok()?;
+    let trc = u8::try_from(hdr.trc).ok()?;
+    let mtrx = u8::try_from(hdr.mtrx).ok().unwrap_or(2);
+    // Skip unspecified (2) primaries/transfer so standard untagged AVIFs stay sRGB.
+    if pri == 2 || trc == 2 {
+        return None;
+    }
+    Some(CicpColorInfo {
+        color_primaries: pri,
+        transfer_characteristics: trc,
+        matrix_coefficients: mtrx,
+        full_range: hdr.color_range != 0,
+    })
+}
+
+pub(super) fn decode_avif(
+    bytes: &[u8],
+    budgets: DecodeBudgets,
+    target_profile: &OutputColorProfile,
+) -> Result<DecodedImage, String> {
     let avif = avif_parse::read_avif(&mut Cursor::new(bytes))
         .map_err(|err| format!("AVIF decode failed: {err}"))?;
     if let Ok(meta) = avif.primary_item_metadata() {
@@ -725,6 +807,7 @@ pub(super) fn decode_avif(bytes: &[u8], budgets: DecodeBudgets) -> Result<Decode
 
     let mut decoder = Rav1dDecoder::new()?;
     let primary = decoder.decode_frame(&avif.primary_item)?;
+    let bitstream_cicp = picture_cicp(&primary.0);
     let (w, h, mut rgba) = picture_to_rgba8(&primary.0, budgets)?;
     drop(primary);
 
@@ -732,6 +815,10 @@ pub(super) fn decode_avif(bytes: &[u8], budgets: DecodeBudgets) -> Result<Decode
         let alpha = decoder.decode_frame(alpha_av1)?;
         apply_alpha_plane(&alpha.0, w, h, &mut rgba, avif.premultiplied_alpha)?;
     }
+
+    let source_color =
+        parse_avif_color_profile(bytes).or_else(|| bitstream_cicp.map(SourceColorProfile::Cicp));
+    compile_rgba_transform(source_color.as_ref(), target_profile).apply_in_place(&mut rgba);
 
     let mut frame = DecodedFrame {
         width: w,
@@ -766,5 +853,6 @@ pub(super) fn decode_avif(bytes: &[u8], budgets: DecodeBudgets) -> Result<Decode
         truncated_frames: false,
         stream: None,
         metadata: ImageMetadata::default(),
+        color_target: target_profile.clone(),
     })
 }
