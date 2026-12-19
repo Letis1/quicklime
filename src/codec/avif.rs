@@ -847,6 +847,7 @@ pub(super) fn decode_avif(
     Ok(DecodedImage {
         frames: vec![std::sync::Arc::new(frame)],
         overview: None,
+        svg: None,
         format_name: "AVIF",
         loop_count: LoopCount::Finite(1),
         is_multi_page: false,

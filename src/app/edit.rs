@@ -320,6 +320,7 @@ impl QuicklimeApp {
         prev_dims: (u32, u32),
         crop_op: Option<CropTransform>,
     ) {
+        self.cancel_and_clear_svg_zoom();
         // Pause and detach multi-frame streaming when pixel edits alter the active frame.
         self.media.anim_stream = None;
         self.media.anim_waiting_frame = None;
@@ -492,6 +493,7 @@ impl QuicklimeApp {
         self.media.anim.playing = false;
         self.ui_state.anim_playing = false;
         self.ui_state.crop = Some(CropUiState::empty());
+        self.cancel_and_clear_svg_zoom();
         self.sync_camera_transform();
         self.request_redraw();
     }
@@ -592,6 +594,7 @@ impl QuicklimeApp {
             self.edit.last_censor_mode,
             self.edit.last_censor_strength,
         ));
+        self.cancel_and_clear_svg_zoom();
         self.sync_camera_transform();
         self.request_redraw();
     }

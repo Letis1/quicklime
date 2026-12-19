@@ -575,6 +575,7 @@ mod tests {
                 delay: Duration::from_millis(100),
             })],
             overview: None,
+            svg: None,
             format_name: "PNG",
             loop_count: LoopCount::Infinite,
             is_multi_page: false,

@@ -5,15 +5,20 @@ pub mod encode;
 pub mod jpeg_lossless;
 pub mod metadata;
 pub mod stream;
+pub mod svg;
 #[cfg(windows)]
 mod wic;
 
 pub use anim_encode::{AnimatedFormat, transform_animation};
 pub use color::OutputColorProfile;
 pub use encode::{DEFAULT_JPEG_QUALITY, SaveFormat, encode_rgba_to_format, write_file_atomic};
+pub use svg::{
+    SVG_MAX_TEXTURE_DIM, SVG_RERASTER_MIN_ZOOM, SvgRasterizedRegion, SvgVectorSource,
+    SvgZoomRegion, compute_svg_zoom_region, compute_visible_image_rect,
+};
 
 use std::io::{Cursor, Read, Seek};
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use std::time::Duration;
 
 use image::metadata::LoopCount as ImageLoopCount;
@@ -62,6 +67,7 @@ pub struct DecodedFrame {
 pub struct DecodedImage {
     pub frames: Vec<Arc<DecodedFrame>>,
     pub overview: Option<Arc<DecodedFrame>>,
+    pub svg: Option<Arc<SvgVectorSource>>,
     pub format_name: &'static str,
     pub loop_count: LoopCount,
     pub is_multi_page: bool,
@@ -99,9 +105,11 @@ impl DecodedImage {
     pub fn approx_byte_size(&self) -> usize {
         let frames_bytes: usize = self.frames.iter().map(|f| f.rgba.len()).sum();
         let overview_bytes = self.overview.as_ref().map_or(0, |o| o.rgba.len());
+        let svg_bytes = self.svg.as_ref().map_or(0, |s| s.approx_bytes());
         let stream_bytes = self.stream.as_ref().map_or(0, |s| s.bytes.len());
         frames_bytes
             .saturating_add(overview_bytes)
+            .saturating_add(svg_bytes)
             .saturating_add(stream_bytes)
     }
 }
@@ -226,7 +234,7 @@ fn decode_bytes_with_budgets_inner(
     }
 
     if is_svg_content(bytes) {
-        return decode_svg(bytes, budgets.max_single_frame).map(|img| (img, false));
+        return svg::decode_svg(bytes, budgets.max_single_frame).map(|img| (img, false));
     }
 
     if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
@@ -281,7 +289,7 @@ fn try_extension_specialty(
             Some(avif::decode_avif(bytes, budgets, target_profile).map(|img| (img, true)))
         }
         Some("svg" | "svgz") => {
-            Some(decode_svg(bytes, budgets.max_single_frame).map(|img| (img, false)))
+            Some(svg::decode_svg(bytes, budgets.max_single_frame).map(|img| (img, false)))
         }
         Some("pcx") => Some(decode_pcx(bytes, budgets.max_single_frame).map(|img| (img, false))),
         Some("tif" | "tiff") => {
@@ -515,6 +523,7 @@ fn decode_jxl(
         return Ok(DecodedImage {
             frames: vec![first],
             overview: None,
+            svg: None,
             format_name: "JXL",
             loop_count,
             is_multi_page: false,
@@ -542,6 +551,7 @@ fn decode_jxl(
             return Ok(DecodedImage {
                 frames: vec![first],
                 overview: None,
+                svg: None,
                 format_name: "JXL",
                 loop_count,
                 is_multi_page: false,
@@ -566,6 +576,7 @@ fn decode_jxl(
             return Ok(DecodedImage {
                 frames: vec![first],
                 overview: None,
+                svg: None,
                 format_name: "JXL",
                 loop_count,
                 is_multi_page: false,
@@ -590,6 +601,7 @@ fn decode_jxl(
     Ok(DecodedImage {
         frames,
         overview: None,
+        svg: None,
         format_name: "JXL",
         loop_count,
         is_multi_page: false,
@@ -663,150 +675,6 @@ fn checked_rgba_bytes(width: u32, height: u32) -> Result<usize, String> {
         .ok_or_else(|| "image dimensions overflow RGBA byte count".to_owned())
 }
 
-fn find_installed_family(
-    db: &resvg::usvg::fontdb::Database,
-    candidates: &[&str],
-) -> Option<String> {
-    for &candidate in candidates {
-        if db.faces().any(|face| {
-            face.families
-                .iter()
-                .any(|(name, _)| name.eq_ignore_ascii_case(candidate))
-        }) {
-            return Some(candidate.to_owned());
-        }
-    }
-    None
-}
-
-fn svg_fonts() -> &'static (resvg::usvg::FontdbResolver, String) {
-    static FONTS: OnceLock<(resvg::usvg::FontdbResolver, String)> = OnceLock::new();
-    FONTS.get_or_init(|| {
-        let mut db = resvg::usvg::fontdb::Database::new();
-        db.load_system_fonts();
-
-        let (sans_candidates, serif_candidates, mono_candidates): (&[&str], &[&str], &[&str]) =
-            if cfg!(target_os = "windows") {
-                (
-                    &["Segoe UI", "Arial", "Calibri"],
-                    &["Times New Roman", "Georgia"],
-                    &["Consolas", "Courier New"],
-                )
-            } else {
-                (
-                    &[
-                        "DejaVu Sans",
-                        "Liberation Sans",
-                        "Noto Sans",
-                        "Ubuntu",
-                        "Helvetica",
-                        "Arial",
-                    ],
-                    &["DejaVu Serif", "Liberation Serif", "Noto Serif", "Times"],
-                    &[
-                        "DejaVu Sans Mono",
-                        "Liberation Mono",
-                        "Noto Sans Mono",
-                        "Menlo",
-                        "Courier",
-                    ],
-                )
-            };
-
-        let sans = find_installed_family(&db, sans_candidates);
-        if let Some(family) = &sans {
-            db.set_sans_serif_family(family);
-        }
-        if let Some(family) = find_installed_family(&db, serif_candidates) {
-            db.set_serif_family(family);
-        }
-        if let Some(family) = find_installed_family(&db, mono_candidates) {
-            db.set_monospace_family(family);
-        }
-
-        let default_family = sans
-            .or_else(|| {
-                db.faces()
-                    .find_map(|face| face.families.first().map(|(name, _)| name.clone()))
-            })
-            .unwrap_or_else(|| "sans-serif".to_owned());
-
-        (resvg::usvg::FontdbResolver::new(move || db), default_family)
-    })
-}
-
-fn decode_svg(bytes: &[u8], max_bytes: usize) -> Result<DecodedImage, String> {
-    let (font_resolver, default_family) = svg_fonts();
-    let opt = resvg::usvg::Options {
-        font_family: default_family.clone(),
-        ..Default::default()
-    };
-    let mut resolvers = resvg::usvg::Resolvers {
-        font: font_resolver,
-        ..Default::default()
-    };
-    // Disallow relative filesystem image href resolution so untrusted/archive SVGs never probe CWD.
-    resolvers.image_href.resolve_string = Box::new(|_, _, _| None);
-    let tree = resvg::usvg::Tree::from_data(bytes, &opt, &resolvers)
-        .map_err(|err| format!("SVG parse failed: {err}"))?;
-
-    let size = tree.size();
-    let src_w = size.width().max(1.0);
-    let src_h = size.height().max(1.0);
-    let max_side = 4096.0f32;
-    let mut scale = (max_side / src_w).min(max_side / src_h).min(1.0);
-
-    let mut width = (src_w * scale).round().max(1.0) as u32;
-    let mut height = (src_h * scale).round().max(1.0) as u32;
-    let needed = (width as usize)
-        .saturating_mul(height as usize)
-        .saturating_mul(4);
-    if needed > max_bytes && needed > 0 {
-        let shrink = (max_bytes as f32 / needed as f32).sqrt();
-        scale *= shrink;
-        width = (src_w * scale).round().max(1.0) as u32;
-        height = (src_h * scale).round().max(1.0) as u32;
-    }
-
-    let mut pixmap = resvg::tiny_skia::Pixmap::new(width, height)
-        .ok_or_else(|| "failed to allocate SVG raster pixmap".to_owned())?;
-    let transform = resvg::tiny_skia::Transform::from_scale(scale, scale);
-    resvg::render(&tree, transform, &mut pixmap.as_mut());
-
-    let mut rgba = pixmap.take();
-    // tiny_skia renders premultiplied RGBA; convert back to straight alpha for sRGB compositing.
-    for px in rgba.as_chunks_mut::<4>().0 {
-        let a = px[3];
-        if a == 0 {
-            px[0] = 0;
-            px[1] = 0;
-            px[2] = 0;
-        } else if a < 255 {
-            let a16 = u16::from(a);
-            px[0] = ((u16::from(px[0]) * 255 + a16 / 2) / a16).min(255) as u8;
-            px[1] = ((u16::from(px[1]) * 255 + a16 / 2) / a16).min(255) as u8;
-            px[2] = ((u16::from(px[2]) * 255 + a16 / 2) / a16).min(255) as u8;
-        }
-    }
-
-    Ok(DecodedImage {
-        frames: vec![Arc::new(DecodedFrame {
-            width,
-            height,
-            rgba,
-            delay: Duration::from_millis(100),
-        })],
-        overview: None,
-        format_name: "SVG",
-        loop_count: LoopCount::Infinite,
-        is_multi_page: false,
-        truncated_frames: false,
-        metadata: ImageMetadata::default(),
-        color_target: OutputColorProfile::srgb(),
-        stream: None,
-    })
-}
-
 fn decode_gif(bytes: &[u8], budgets: DecodeBudgets) -> Result<DecodedImage, String> {
     let decoder = image::codecs::gif::GifDecoder::new(Cursor::new(bytes))
         .map_err(|err| format!("GIF decode failed: {err}"))?;
@@ -866,6 +734,7 @@ fn decode_webp(bytes: &[u8], budgets: DecodeBudgets) -> Result<DecodedImage, Str
                     delay: Duration::from_millis(100),
                 })],
                 overview: None,
+                svg: None,
                 format_name: "WebP",
                 loop_count: LoopCount::Infinite,
                 is_multi_page: false,
@@ -926,6 +795,7 @@ fn decode_png_or_apng(bytes: &[u8], budgets: DecodeBudgets) -> Result<DecodedIma
                     delay: Duration::from_millis(100),
                 })],
                 overview: None,
+                svg: None,
                 format_name: "PNG",
                 loop_count: LoopCount::Infinite,
                 is_multi_page: false,
@@ -1008,6 +878,7 @@ fn decode_pcx(bytes: &[u8], max_bytes: usize) -> Result<DecodedImage, String> {
             delay: Duration::from_millis(100),
         })],
         overview: None,
+        svg: None,
         format_name: "PCX",
         loop_count: LoopCount::Infinite,
         is_multi_page: false,
@@ -1169,6 +1040,7 @@ fn decode_tiff(
         return Ok(DecodedImage {
             frames: vec![first_page],
             overview: None,
+            svg: None,
             format_name: "TIFF",
             loop_count: LoopCount::Finite(1),
             is_multi_page: true,
@@ -1203,6 +1075,7 @@ fn decode_tiff(
             return Ok(DecodedImage {
                 frames: vec![first],
                 overview: None,
+                svg: None,
                 format_name: "TIFF",
                 loop_count: LoopCount::Finite(1),
                 is_multi_page: true,
@@ -1231,6 +1104,7 @@ fn decode_tiff(
     let img = DecodedImage {
         frames,
         overview: None,
+        svg: None,
         format_name: "TIFF",
         loop_count: LoopCount::Finite(1),
         is_multi_page,
@@ -1298,6 +1172,7 @@ fn decode_via_image_crate(
                 delay: Duration::from_millis(100),
             })],
             overview: None,
+            svg: None,
             format_name: image_format_label(fmt, ext),
             loop_count: LoopCount::Infinite,
             is_multi_page: false,
@@ -1414,6 +1289,7 @@ fn collect_animation_or_promote<'a>(
         return Ok(DecodedImage {
             frames: vec![Arc::new(first)],
             overview: None,
+            svg: None,
             format_name,
             loop_count,
             is_multi_page: false,
@@ -1463,6 +1339,7 @@ fn collect_animation_or_promote<'a>(
             return Ok(DecodedImage {
                 frames: vec![first],
                 overview: None,
+                svg: None,
                 format_name,
                 loop_count,
                 is_multi_page: false,
@@ -1504,6 +1381,7 @@ fn collect_animation_or_promote<'a>(
     Ok(DecodedImage {
         frames: out,
         overview: None,
+        svg: None,
         format_name,
         loop_count,
         is_multi_page: false,

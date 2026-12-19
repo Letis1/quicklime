@@ -168,6 +168,7 @@ pub fn decode_with_wic(
             return Ok(DecodedImage {
                 frames: vec![first],
                 overview: None,
+                svg: None,
                 format_name,
                 loop_count: LoopCount::Infinite,
                 is_multi_page: true,
@@ -212,6 +213,7 @@ pub fn decode_with_wic(
                 return Ok(DecodedImage {
                     frames: vec![first_only],
                     overview: None,
+                    svg: None,
                     format_name,
                     loop_count: LoopCount::Infinite,
                     is_multi_page: true,
@@ -238,6 +240,7 @@ pub fn decode_with_wic(
         Ok(DecodedImage {
             frames,
             overview: None,
+            svg: None,
             format_name,
             loop_count: LoopCount::Infinite,
             is_multi_page,

@@ -400,6 +400,7 @@ impl QuicklimeApp {
                         delay: Duration::from_millis(100),
                     })],
                     overview: None,
+                    svg: None,
                     format_name: "Clipboard",
                     loop_count: LoopCount::Infinite,
                     is_multi_page: false,

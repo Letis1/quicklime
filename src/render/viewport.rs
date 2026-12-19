@@ -562,7 +562,7 @@ struct ViewportUniforms {
     image_size: [f32; 2],
     pan_offset: [f32; 2],
     zoom: f32,
-    /// Bit 0 = has_image, Bit 1 = smooth scaling, Bit 2 = monochrome Rec.709 luma, Bit 3 = tiled detail, Bit 4 = overlay patch, Bit 5 = color adjustments.
+    /// Bit 0 = has_image, Bit 1 = smooth scaling, Bit 2 = monochrome Rec.709 luma, Bit 3 = tiled detail, Bit 4 = overlay patch, Bit 5 = color adjustments, Bit 6 = vector detail.
     flags: u32,
     tile_origin: [f32; 2],
     tile_size: [f32; 2],
@@ -602,6 +602,15 @@ struct OverlayPatch {
     size: [u32; 2],
     tex_size: [u32; 2],
     mip_count: u32,
+    texture: wgpu::Texture,
+    uniform_buffer: wgpu::Buffer,
+    bind_group: wgpu::BindGroup,
+}
+
+struct VectorDetailLayer {
+    origin: [f32; 2],
+    size: [f32; 2],
+    tex_size: [u32; 2],
     texture: wgpu::Texture,
     uniform_buffer: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
@@ -681,6 +690,7 @@ pub struct ViewportRenderer {
     image_size: [u32; 2],
     has_image: bool,
     tiled: Option<TiledImageState>,
+    vector_detail: Option<VectorDetailLayer>,
     overlay_patch: Option<OverlayPatch>,
     overview_scale: f32,
     #[cfg(test)]
@@ -868,6 +878,7 @@ impl ViewportRenderer {
             image_size: [1, 1],
             has_image: false,
             tiled: None,
+            vector_detail: None,
             overlay_patch: None,
             overview_scale: 1.0,
             #[cfg(test)]
@@ -957,6 +968,7 @@ impl ViewportRenderer {
         precomputed_overview: Option<Arc<DecodedFrame>>,
     ) -> Result<Option<(u32, u32)>, String> {
         self.overlay_patch = None;
+        self.vector_detail = None;
         let width = frame.width;
         let height = frame.height;
         if width == 0 || height == 0 {
@@ -1229,7 +1241,100 @@ impl ViewportRenderer {
     pub fn clear_image(&mut self) {
         self.has_image = false;
         self.tiled = None;
+        self.vector_detail = None;
         self.overlay_patch = None;
+    }
+
+    /// Returns whether a high-resolution vector detail layer is currently uploaded.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub fn has_vector_detail(&self) -> bool {
+        self.vector_detail.is_some()
+    }
+
+    /// Removes any active vector detail layer, falling back cleanly to the base raster.
+    pub fn clear_vector_detail(&mut self) {
+        self.vector_detail = None;
+    }
+
+    /// Uploads or updates a high-resolution RGBA8 vector detail texture covering image-space `origin..origin + size`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn set_vector_detail(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        origin: [f32; 2],
+        size: [f32; 2],
+        tex_w: u32,
+        tex_h: u32,
+        rgba: &[u8],
+    ) -> Result<(), String> {
+        if !origin[0].is_finite()
+            || !origin[1].is_finite()
+            || !size[0].is_finite()
+            || !size[1].is_finite()
+            || size[0] <= 0.0
+            || size[1] <= 0.0
+            || tex_w == 0
+            || tex_h == 0
+        {
+            return Err("vector detail dimensions must be positive and finite".to_owned());
+        }
+        let max_dim = self.effective_max_dim(device);
+        if tex_w > max_dim || tex_h > max_dim {
+            return Err(format!(
+                "vector detail texture {tex_w}x{tex_h} exceeds GPU max texture dimension {max_dim}"
+            ));
+        }
+        let expected = (tex_w as usize)
+            .checked_mul(tex_h as usize)
+            .and_then(|px| px.checked_mul(4))
+            .ok_or_else(|| "vector detail byte count overflow".to_owned())?;
+        if rgba.len() != expected {
+            return Err("vector detail RGBA buffer length mismatch".to_owned());
+        }
+
+        if let Some(detail) = &mut self.vector_detail
+            && detail.tex_size == [tex_w, tex_h]
+        {
+            Self::write_mip_level(queue, &detail.texture, 0, tex_w, tex_h, rgba);
+            detail.origin = origin;
+            detail.size = size;
+            return Ok(());
+        }
+
+        let texture = self.create_rgba_texture(
+            device,
+            queue,
+            "viewport_vector_detail_texture",
+            [tex_w, tex_h],
+            1,
+            rgba,
+        );
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("viewport_vector_detail_uniforms"),
+            size: std::mem::size_of::<ViewportUniforms>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let bind_group = Self::create_bind_group(
+            device,
+            &self.bind_group_layout,
+            &uniform_buffer,
+            &view,
+            &self.linear_sampler,
+            &self.nearest_sampler,
+        );
+
+        self.vector_detail = Some(VectorDetailLayer {
+            origin,
+            size,
+            tex_size: [tex_w, tex_h],
+            texture,
+            uniform_buffer,
+            bind_group,
+        });
+        Ok(())
     }
 
     /// Returns whether a live GPU overlay patch is currently active.
@@ -1407,10 +1512,13 @@ impl ViewportRenderer {
             self.has_image && self.tiled.is_some() && transform.zoom > self.overview_scale;
 
         let mut visible_tiles: Vec<((u32, u32, u32), [u32; 4])> = Vec::new();
+        let mut vector_detail_scissor: Option<[u32; 4]> = None;
         let mut overlay_scissor: Option<[u32; 4]> = None;
         let mut needs_more_tiles = false;
 
-        if use_tiles || (self.has_image && self.overlay_patch.is_some()) {
+        if use_tiles
+            || (self.has_image && (self.vector_detail.is_some() || self.overlay_patch.is_some()))
+        {
             let vp_w = rect.width as f32;
             let vp_h = rect.height as f32;
             let scaled_w = self.image_size[0] as f32 * transform.zoom;
@@ -1682,6 +1790,47 @@ impl ViewportRenderer {
             }
 
             if self.has_image
+                && let Some(detail) = &self.vector_detail
+            {
+                let s_min_x = tl_x + detail.origin[0] * transform.zoom;
+                let s_min_y = tl_y + detail.origin[1] * transform.zoom;
+                let s_max_x = tl_x + (detail.origin[0] + detail.size[0]) * transform.zoom;
+                let s_max_y = tl_y + (detail.origin[1] + detail.size[1]) * transform.zoom;
+
+                let sc_x0 = s_min_x.floor().clamp(0.0, vp_w);
+                let sc_y0 = s_min_y.floor().clamp(0.0, vp_h);
+                let sc_x1 = s_max_x.ceil().clamp(0.0, vp_w);
+                let sc_y1 = s_max_y.ceil().clamp(0.0, vp_h);
+                if sc_x1 > sc_x0 && sc_y1 > sc_y0 {
+                    let detail_uniforms = ViewportUniforms {
+                        viewport_size: [vp_w, vp_h],
+                        image_size: [self.image_size[0] as f32, self.image_size[1] as f32],
+                        pan_offset: transform.pan_offset,
+                        zoom: transform.zoom,
+                        flags: base_flags | 64u32,
+                        tile_origin: detail.origin,
+                        tile_size: detail.size,
+                        tile_apron: [0.0, 0.0],
+                        tile_lod: 1.0,
+                        _pad: 0.0,
+                        color_tone,
+                        color_balance,
+                    };
+                    queue.write_buffer(
+                        &detail.uniform_buffer,
+                        0,
+                        bytemuck::bytes_of(&detail_uniforms),
+                    );
+                    vector_detail_scissor = Some([
+                        rect.x + sc_x0 as u32,
+                        rect.y + sc_y0 as u32,
+                        (sc_x1 as u32 - sc_x0 as u32).max(1),
+                        (sc_y1 as u32 - sc_y0 as u32).max(1),
+                    ]);
+                }
+            }
+
+            if self.has_image
                 && let Some(patch) = &self.overlay_patch
             {
                 let s_min_x = tl_x + patch.origin[0] as f32 * transform.zoom;
@@ -1762,6 +1911,13 @@ impl ViewportRenderer {
                     pass.draw(0..3, 0..1);
                 }
             }
+        }
+
+        if let (Some(detail), Some([sx, sy, sw, sh])) = (&self.vector_detail, vector_detail_scissor)
+        {
+            pass.set_scissor_rect(sx, sy, sw, sh);
+            pass.set_bind_group(0, &detail.bind_group, &[]);
+            pass.draw(0..3, 0..1);
         }
 
         if let (Some(patch), Some([sx, sy, sw, sh])) = (&self.overlay_patch, overlay_scissor) {

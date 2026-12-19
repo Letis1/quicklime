@@ -2780,4 +2780,242 @@ mod tests {
         let one_to_one_loaded = render_case("large_jpeg_1to1", 1.0, ZoomMode::ActualSize);
         assert!(one_to_one_loaded - lod4_loaded <= 4);
     }
+
+    #[test]
+    fn headless_render_svg_zoom_rerasterization_sharpness() {
+        let svg = br##"<svg xmlns="http://www.w3.org/2000/svg" width="160" height="120" viewBox="0 0 160 120">
+            <rect width="160" height="120" fill="#18202c"/>
+            <polygon points="0,120 160,0 160,120" fill="#eef4ff"/>
+            <circle cx="80" cy="60" r="34" fill="none" stroke="#ff5a36" stroke-width="2.5"/>
+            <circle cx="80" cy="60" r="22" fill="rgb(32, 180, 145)" fill-opacity="0.78"/>
+            <polygon points="80,32 86,52 107,52 90,64 96,84 80,72 64,84 70,64 53,52 74,52" fill="#101826"/>
+            <line x1="20" y1="15" x2="140" y2="105" stroke="#ffd447" stroke-width="1.2"/>
+            <text x="58" y="106" font-family="Segoe UI, Arial, sans-serif" font-size="14" font-weight="bold" fill="#101826">SVG 8x</text>
+        </svg>"##;
+
+        let decoded = crate::codec::decode_bytes(svg, Some("svg")).expect("decode test SVG");
+        let base_frame = std::sync::Arc::clone(&decoded.frames[0]);
+        let svg_source = decoded.svg.expect("retained SVG vector source");
+        assert_eq!(svg_source.base_size(), [160, 120]);
+
+        let width = 1280u32;
+        let height = 800u32;
+        let zoom = 8.0f32;
+        let transform = ViewportTransform {
+            zoom,
+            pan_offset: [0.0, 0.0],
+            smooth: true,
+            monochrome: false,
+            ..ViewportTransform::default()
+        };
+
+        let (device, queue) = create_headless_device();
+        let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+        let target_texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("svg_zoom_offscreen_target"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let target_view = target_texture.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let egui_ctx = egui::Context::default();
+        ui::apply_theme(&egui_ctx);
+        let mut renderer = FrameRenderer::new(&device, &queue, format);
+        renderer
+            .viewport_mut()
+            .set_image_frame(&device, &queue, std::sync::Arc::clone(&base_frame), None)
+            .expect("upload base SVG frame");
+
+        let render_and_readback = |renderer: &mut FrameRenderer,
+                                   state: &mut UiState|
+         -> (Vec<u8>, crate::render::ViewportRect) {
+            let mut last_rect = crate::render::ViewportRect::default();
+            for _ in 0..2 {
+                let raw_input = egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::Vec2::new(width as f32, height as f32),
+                    )),
+                    ..Default::default()
+                };
+                let mut frame_output = None;
+                let full_output = egui_ctx.run_ui(raw_input, |ui| {
+                    frame_output = Some(ui::build_ui(ui, state));
+                });
+                let ui_output = frame_output.expect("egui closure runs");
+                let ppp = full_output.pixels_per_point;
+                let to_free =
+                    renderer.apply_texture_updates(&device, &queue, full_output.textures_delta);
+                let paint_jobs = egui_ctx.tessellate(full_output.shapes, ppp);
+                let (rect, _) = renderer.render_into_view(
+                    &device,
+                    &queue,
+                    &target_view,
+                    [width, height],
+                    ppp,
+                    ui_output.central_rect,
+                    transform,
+                    &paint_jobs,
+                );
+                last_rect = rect;
+                renderer.free_textures(&to_free);
+            }
+
+            let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+            let padded_row = (width * 4).div_ceil(align) * align;
+            let readback = device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("svg_zoom_readback"),
+                size: u64::from(padded_row) * u64::from(height),
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+            let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+                label: Some("svg_zoom_copy"),
+            });
+            encoder.copy_texture_to_buffer(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &target_texture,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &readback,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(padded_row),
+                        rows_per_image: Some(height),
+                    },
+                },
+                wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+            );
+            queue.submit(std::iter::once(encoder.finish()));
+            let slice = readback.slice(..);
+            let (tx, rx) = std::sync::mpsc::channel();
+            slice.map_async(wgpu::MapMode::Read, move |res| {
+                let _ = tx.send(res);
+            });
+            device
+                .poll(wgpu::PollType::wait_indefinitely())
+                .expect("poll device");
+            rx.recv().expect("map recv").expect("map ok");
+            let mapped = slice.get_mapped_range().expect("mapped range");
+            let mut rgba = Vec::with_capacity((width * height * 4) as usize);
+            for row in 0..height as usize {
+                let start = row * padded_row as usize;
+                rgba.extend_from_slice(&mapped[start..start + (width * 4) as usize]);
+            }
+            drop(mapped);
+            readback.unmap();
+            (rgba, last_rect)
+        };
+
+        let mut ui_state = UiState {
+            active_path: Some(PathBuf::from(r"C:\Vectors\sharp_emblem.svg")),
+            display_name: Some("sharp_emblem.svg".to_owned()),
+            entry_index: 0,
+            entry_count: 1,
+            image_dimensions: Some((base_frame.width, base_frame.height)),
+            format_name: Some("SVG"),
+            zoom_mode: crate::render::ZoomMode::Manual(zoom),
+            zoom_percent: zoom * 100.0,
+            ..Default::default()
+        };
+
+        // 1. Render upscaled base raster without vector detail.
+        assert!(!renderer.viewport().has_vector_detail());
+        let (base_rgba, rect) = render_and_readback(&mut renderer, &mut ui_state);
+        maybe_dump_png("svg_zoom_8x_base_upscaled", width, height, &base_rgba);
+
+        // 2. Plan and rasterize the zoomed viewport region from SvgVectorSource and upload it.
+        let region = crate::codec::compute_svg_zoom_region(
+            svg_source.base_size(),
+            [rect.width, rect.height],
+            transform.pan_offset,
+            transform.zoom,
+            transform.smooth,
+            device.limits().max_texture_dimension_2d,
+        )
+        .expect("svg zoom region");
+        let raster = svg_source
+            .rasterize_region(region)
+            .expect("svg region rasterize");
+        renderer
+            .viewport_mut()
+            .set_vector_detail(
+                &device,
+                &queue,
+                raster.region.origin,
+                raster.region.size,
+                raster.region.tex_size[0],
+                raster.region.tex_size[1],
+                &raster.rgba,
+            )
+            .expect("upload vector detail");
+        assert!(renderer.viewport().has_vector_detail());
+
+        let (vector_rgba, _) = render_and_readback(&mut renderer, &mut ui_state);
+        maybe_dump_png("svg_zoom_8x_vector_crisp", width, height, &vector_rgba);
+
+        // Measure edge sharpness across the high-contrast diagonal near the upper-right of the viewport
+        // (well outside the center emblem, where #18202c meets #eef4ff cleanly).
+        let sample_row = rect.y + rect.height / 5;
+        let x_start = rect.x + rect.width / 2;
+        let x_end = rect.x + rect.width - 40;
+        let max_horizontal_step = |fb: &[u8]| -> i32 {
+            let mut max_diff = 0i32;
+            for x in x_start..x_end {
+                let i0 = ((sample_row * width + x) * 4) as usize;
+                let i1 = ((sample_row * width + x + 1) * 4) as usize;
+                let diff = (i32::from(fb[i1]) - i32::from(fb[i0])).abs();
+                max_diff = max_diff.max(diff);
+            }
+            max_diff
+        };
+        let base_peak_grad = max_horizontal_step(&base_rgba);
+        let vector_peak_grad = max_horizontal_step(&vector_rgba);
+        assert!(
+            vector_peak_grad > base_peak_grad * 2,
+            "expected zoomed vector detail edge gradient ({vector_peak_grad}) to be >2x sharper than upscaled base raster ({base_peak_grad})"
+        );
+
+        // 3. Clearing or replacing the base frame removes vector_detail cleanly (no stale overlay).
+        renderer.viewport_mut().clear_vector_detail();
+        assert!(!renderer.viewport().has_vector_detail());
+
+        renderer
+            .viewport_mut()
+            .set_vector_detail(
+                &device,
+                &queue,
+                raster.region.origin,
+                raster.region.size,
+                raster.region.tex_size[0],
+                raster.region.tex_size[1],
+                &raster.rgba,
+            )
+            .expect("re-upload vector detail");
+        assert!(renderer.viewport().has_vector_detail());
+        renderer
+            .viewport_mut()
+            .set_image_frame(&device, &queue, base_frame, None)
+            .expect("replace base frame");
+        assert!(
+            !renderer.viewport().has_vector_detail(),
+            "set_image_frame must clear any prior vector detail overlay"
+        );
+    }
 }

@@ -183,6 +183,7 @@ pub(super) struct MediaState {
 
 impl QuicklimeApp {
     pub(super) fn clear_active_media(&mut self) {
+        self.cancel_and_clear_svg_zoom();
         self.media.active_image = None;
         self.media.active_displayed_frame = None;
         self.edit.session = None;
@@ -215,6 +216,7 @@ impl QuicklimeApp {
     }
 
     pub(super) fn activate_decoded_image(&mut self, img: Arc<DecodedImage>) {
+        self.cancel_and_clear_svg_zoom();
         self.media.anim_stream = None;
         self.media.anim_waiting_frame = None;
         self.edit.session = None;

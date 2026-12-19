@@ -8,6 +8,7 @@ mod playback;
 mod settings_sync;
 mod source;
 mod startup;
+mod svg_zoom;
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
@@ -36,6 +37,7 @@ use self::playback::MediaState;
 use self::settings_sync::SettingsState;
 use self::source::SourceState;
 use self::startup::StartupState;
+use self::svg_zoom::SvgZoomState;
 
 const INITIAL_WINDOW_SIZE: (f64, f64) = (1280.0, 800.0);
 const MIN_WINDOW_SIZE: (f64, f64) = (480.0, 320.0);
@@ -45,6 +47,7 @@ const ZOOM_STEP_FACTOR: f32 = 1.18;
 pub(crate) enum AppEvent {
     DecodeReady,
     AnimFrameReady,
+    SvgRasterReady,
     FontsLoaded,
     StartupFastDecodeReady,
     SourceOpened,
@@ -82,6 +85,7 @@ pub(crate) struct QuicklimeApp {
     media: MediaState,
     edit: EditState,
     camera: CameraState,
+    svg_zoom: SvgZoomState,
     os_ops: OsOpsState,
     settings: SettingsState,
     next_repaint_at: Option<Instant>,
@@ -141,6 +145,10 @@ impl QuicklimeApp {
         cache.set_color_target(color_target.clone());
 
         let camera = CameraState::new(loaded_settings.zoom_mode, loaded_settings.smooth_scaling);
+        let svg_proxy = proxy.clone();
+        let svg_zoom = SvgZoomState::new(move || {
+            let _ = svg_proxy.send_event(AppEvent::SvgRasterReady);
+        });
         let settings = SettingsState::new(settings_path, loaded_settings, settings_load_error);
 
         let mut app = Self {
@@ -159,6 +167,7 @@ impl QuicklimeApp {
             media: MediaState::default(),
             edit: EditState::new(),
             camera,
+            svg_zoom,
             os_ops: OsOpsState::new(),
             settings,
             next_repaint_at: None,
@@ -361,6 +370,7 @@ impl QuicklimeApp {
             self.camera.pan_offset[1] += ui_output.canvas_drag_delta.y * pixels_per_point;
         }
         self.sync_camera_transform();
+        self.sync_svg_zoom_state();
         self.sync_censor_preview_overlay();
 
         let mut actions = ui_output.actions;
@@ -459,6 +469,7 @@ impl QuicklimeApp {
 impl Drop for QuicklimeApp {
     fn drop(&mut self) {
         self.touchpad_pinch_hook = None;
+        self.cancel_and_clear_svg_zoom();
         self.cancel_anim_pre_encode();
         self.source.folder_watcher = None;
         self.sync_settings_from_runtime();
@@ -612,6 +623,7 @@ impl ApplicationHandler<AppEvent> for QuicklimeApp {
         match event {
             AppEvent::DecodeReady => self.handle_decode_ready(),
             AppEvent::AnimFrameReady => self.handle_anim_frame_ready(),
+            AppEvent::SvgRasterReady => self.handle_svg_raster_ready(),
             AppEvent::FontsLoaded => {
                 if self.apply_pending_fallback_fonts() {
                     self.request_redraw();
@@ -891,6 +903,11 @@ impl ApplicationHandler<AppEvent> for QuicklimeApp {
         {
             self.start_anim_pre_encode();
         }
+        if let Some(svg_at) = self.svg_zoom.debounce_at
+            && now >= svg_at
+        {
+            self.dispatch_pending_svg_reraster();
+        }
 
         let tick = self.advance_animation_if_due(now);
         if tick.frame_changed || tick.playback_changed {
@@ -920,6 +937,12 @@ impl ApplicationHandler<AppEvent> for QuicklimeApp {
             soonest_deadline = Some(match soonest_deadline {
                 Some(d) => d.min(encode_at),
                 None => encode_at,
+            });
+        }
+        if let Some(svg_at) = self.svg_zoom.debounce_at {
+            soonest_deadline = Some(match soonest_deadline {
+                Some(d) => d.min(svg_at),
+                None => svg_at,
             });
         }
 

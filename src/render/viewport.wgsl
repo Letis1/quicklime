@@ -306,6 +306,7 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     let tiled_detail = (uniforms.flags & 8u) != 0u;
     let overlay_patch = (uniforms.flags & 16u) != 0u;
     let color_adjust_enabled = (uniforms.flags & 32u) != 0u;
+    let vector_detail = (uniforms.flags & 64u) != 0u;
 
     if !has_image {
         return vec4<f32>(backdrop, 1.0);
@@ -319,13 +320,15 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
     // Snap image origin to physical pixels at 1:1 and when nearest-neighbor pixel grid is active.
     let top_left = select(raw_top_left, floor(raw_top_left + 0.5), is_one_to_one || !smooth_enabled);
 
-    if tiled_detail || overlay_patch {
+    if tiled_detail || overlay_patch || vector_detail {
         let img_px = (pixel_pos - top_left) / uniforms.zoom;
         let tile_end = uniforms.tile_origin + uniforms.tile_size;
-        if img_px.x < uniforms.tile_origin.x
-            || img_px.x >= tile_end.x
-            || img_px.y < uniforms.tile_origin.y
-            || img_px.y >= tile_end.y
+        let clip_min = max(uniforms.tile_origin, vec2<f32>(0.0));
+        let clip_max = min(tile_end, uniforms.image_size);
+        if img_px.x < clip_min.x
+            || img_px.x >= clip_max.x
+            || img_px.y < clip_min.y
+            || img_px.y >= clip_max.y
         {
             discard;
         }
@@ -334,21 +337,22 @@ fn fs_main(in: VertexOutput) -> @location(0) vec4<f32> {
         let max_coord = tex_dims - vec2<i32>(1, 1);
         let full_res_patch =
             tex_dims.x == i32(uniforms.tile_size.x) && tex_dims.y == i32(uniforms.tile_size.y);
+        let mapped_patch = vector_detail || (overlay_patch && !full_res_patch);
         let local_px = select(
             (img_px - uniforms.tile_origin + uniforms.tile_apron) / lod,
-            ((img_px - uniforms.tile_origin) / max(uniforms.tile_size, vec2<f32>(1.0)))
+            ((img_px - uniforms.tile_origin) / max(uniforms.tile_size, vec2<f32>(1e-5)))
                 * vec2<f32>(tex_dims),
-            overlay_patch && !full_res_patch,
+            mapped_patch,
         );
         var sample: vec4<f32>;
-        if is_one_to_one && lod <= 1.0 && (!overlay_patch || full_res_patch) {
+        if is_one_to_one && lod <= 1.0 && !mapped_patch {
             let texel_coord = vec2<i32>(floor(pixel_pos - top_left))
                 - vec2<i32>(uniforms.tile_origin)
                 + vec2<i32>(uniforms.tile_apron);
             sample = load_premul(texel_coord, max_coord, 0);
         } else if !smooth_enabled {
             sample = sample_nearest_texel_premul(local_px);
-        } else if uniforms.zoom * lod < 1.0 && (!overlay_patch || full_res_patch) {
+        } else if uniforms.zoom * lod < 1.0 && !mapped_patch {
             sample = sample_catmull_rom_texel(local_px, uniforms.zoom * lod);
         } else {
             sample = sample_bilinear_texel_premul(local_px);

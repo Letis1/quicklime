@@ -1706,6 +1706,11 @@ impl EditSession {
         self.current_rev != self.saved_rev
     }
 
+    /// Returns true when the active frame matches the original unedited frame.
+    pub fn is_at_initial(&self) -> bool {
+        self.current_rev == 0
+    }
+
     /// Returns true when at least one edit step can be undone.
     pub fn can_undo(&self) -> bool {
         !self.undo_stack.is_empty()
