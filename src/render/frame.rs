@@ -2317,6 +2317,144 @@ mod tests {
     }
 
     #[test]
+    fn headless_render_save_as_panel() {
+        use crate::codec::{AnimatedFormat, SaveFormat, SaveOptions};
+        use crate::render::ZoomMode;
+        use crate::ui::SavePanelState;
+
+        let width = 1280u32;
+        let height = 800u32;
+        let img_w = 512u32;
+        let img_h = 340u32;
+
+        let mut rgba_img = Vec::with_capacity((img_w * img_h * 4) as usize);
+        for y in 0..img_h {
+            for x in 0..img_w {
+                let dx = x.abs_diff(img_w / 2);
+                let dy = y.abs_diff(img_h / 2);
+                let (r, g, b) = if dx < 64 && dy < 64 {
+                    (82, 188, 128)
+                } else {
+                    (
+                        ((x * 180) / img_w + 30) as u8,
+                        ((y * 160) / img_h + 45) as u8,
+                        (((img_w - x) * 190) / img_w + 40) as u8,
+                    )
+                };
+                rgba_img.extend_from_slice(&[r, g, b, 255]);
+            }
+        }
+
+        let mut jpeg_state = UiState {
+            source_label: Some(r"C:\Photos\Travel".to_owned()),
+            active_path: Some(PathBuf::from(r"C:\Photos\Travel\sunset_04.jpg")),
+            display_name: Some("sunset_04.jpg".to_owned()),
+            entry_index: 3,
+            entry_count: 18,
+            image_dimensions: Some((img_w, img_h)),
+            file_size: Some(612_480),
+            format_name: Some("JPEG"),
+            zoom_mode: ZoomMode::ShrinkToFit,
+            zoom_percent: 100.0,
+            save_panel: Some(SavePanelState {
+                title: "Save As",
+                default_stem: "sunset_04".to_owned(),
+                format: SaveFormat::Jpeg,
+                options: SaveOptions {
+                    jpeg_quality: 82,
+                    jpeg_lossless: false,
+                    ..SaveOptions::default()
+                },
+                image_dimensions: (img_w, img_h),
+                has_alpha: false,
+                original_file_size: Some(612_480),
+                jpeg_lossless_eligible: true,
+                anim_format: None,
+                anim_frame_count: 1,
+                save_animated: false,
+                estimated_bytes: Some(168_942),
+                estimating: false,
+                estimate_error: None,
+                used_lossless_jpeg: false,
+                used_animated: false,
+            }),
+            ..Default::default()
+        };
+        let (rgba_jpeg, rect_jpeg) = render_offscreen_frame(
+            width,
+            height,
+            &mut jpeg_state,
+            Some((img_w, img_h, &rgba_img)),
+            ViewportTransform::default(),
+        );
+        maybe_dump_png("save_preview_jpeg", width, height, &rgba_jpeg);
+
+        assert!(
+            rect_jpeg.width < width && rect_jpeg.width >= width - 330,
+            "expected right Save As panel to reserve space outside central_rect, got {rect_jpeg:?}"
+        );
+
+        let cx = rect_jpeg.x + rect_jpeg.width / 2;
+        let cy = rect_jpeg.y + rect_jpeg.height / 2;
+        let idx = ((cy * width + cx) * 4) as usize;
+        let center_px = &rgba_jpeg[idx..idx + 4];
+        assert!(
+            (i16::from(center_px[0]) - 82).abs() <= 4
+                && (i16::from(center_px[1]) - 188).abs() <= 4
+                && (i16::from(center_px[2]) - 128).abs() <= 4,
+            "expected unobstructed center viewport pixels while Save As panel is open, got {center_px:?}"
+        );
+
+        let mut webp_anim_state = UiState {
+            source_label: Some(r"C:\Clips".to_owned()),
+            active_path: Some(PathBuf::from(r"C:\Clips\loop_demo.webp")),
+            display_name: Some("loop_demo.webp".to_owned()),
+            entry_index: 0,
+            entry_count: 6,
+            image_dimensions: Some((img_w, img_h)),
+            file_size: Some(1_248_000),
+            format_name: Some("WebP"),
+            anim_frame_count: 24,
+            anim_frame_index: 5,
+            anim_playing: true,
+            zoom_mode: ZoomMode::ShrinkToFit,
+            zoom_percent: 100.0,
+            save_panel: Some(SavePanelState {
+                title: "Save As",
+                default_stem: "loop_demo".to_owned(),
+                format: SaveFormat::WebP,
+                options: SaveOptions {
+                    webp_lossless: false,
+                    webp_quality: 75,
+                    ..SaveOptions::default()
+                },
+                image_dimensions: (img_w, img_h),
+                has_alpha: true,
+                original_file_size: Some(1_248_000),
+                jpeg_lossless_eligible: false,
+                anim_format: Some(AnimatedFormat::WebP),
+                anim_frame_count: 24,
+                save_animated: true,
+                estimated_bytes: Some(418_520),
+                estimating: false,
+                estimate_error: None,
+                used_lossless_jpeg: false,
+                used_animated: true,
+            }),
+            ..Default::default()
+        };
+        let (rgba_webp, rect_webp) = render_offscreen_frame(
+            width,
+            height,
+            &mut webp_anim_state,
+            Some((img_w, img_h, &rgba_img)),
+            ViewportTransform::default(),
+        );
+        maybe_dump_png("save_preview_webp_anim", width, height, &rgba_webp);
+        assert_eq!(rect_webp.width, rect_jpeg.width);
+    }
+
+    #[test]
     fn headless_lazy_tiles_skip_overview_and_upload_only_visible_tiles() {
         use crate::render::ZoomMode;
 

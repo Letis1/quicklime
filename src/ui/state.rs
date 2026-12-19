@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 
 use egui::{Pos2, Vec2};
 
-use crate::codec::ImageMetadata;
+use crate::codec::{AnimatedFormat, ImageMetadata, SaveFormat, SaveOptions};
 use crate::ops::{
     CensorMode, ColorAdjustments, CropAspectPreset, CropHandle, CropRect, PrintSettings,
     ResizeFilter,
@@ -97,6 +97,9 @@ pub enum UiAction {
     EditRedo,
     SaveImage,
     SaveImageAs,
+    SavePanelOptionsChanged,
+    ConfirmSavePanel,
+    CancelSavePanel,
     UnsavedSave,
     UnsavedSaveAs,
     UnsavedDiscard,
@@ -220,6 +223,53 @@ impl CensorUiState {
 pub struct ColorAdjustUiState {
     pub params: ColorAdjustments,
     pub compare_original: bool,
+}
+
+/// Non-occluding Save As / Export options panel state with live estimated byte size.
+#[derive(Debug, Clone)]
+pub struct SavePanelState {
+    pub title: &'static str,
+    pub default_stem: String,
+    pub format: SaveFormat,
+    pub options: SaveOptions,
+    pub image_dimensions: (u32, u32),
+    pub has_alpha: bool,
+    pub original_file_size: Option<u64>,
+    pub jpeg_lossless_eligible: bool,
+    pub anim_format: Option<AnimatedFormat>,
+    pub anim_frame_count: usize,
+    pub save_animated: bool,
+    pub estimated_bytes: Option<u64>,
+    pub estimating: bool,
+    pub estimate_error: Option<String>,
+    pub used_lossless_jpeg: bool,
+    pub used_animated: bool,
+}
+
+impl SavePanelState {
+    /// Returns true if the selected format matches the active image's editable animation container.
+    pub fn is_anim_format_selected(&self) -> bool {
+        self.anim_format
+            .is_some_and(|af| af.to_save_format() == self.format)
+    }
+
+    /// Returns true when the current export configuration outputs a multi-frame animation.
+    pub fn effective_animated(&self) -> bool {
+        self.save_animated && self.is_anim_format_selected()
+    }
+
+    /// Returns true when JPEG export will use the lossless DCT fast-path instead of re-encoding.
+    pub fn effective_jpeg_lossless(&self) -> bool {
+        self.format == SaveFormat::Jpeg
+            && self.jpeg_lossless_eligible
+            && self.options.jpeg_lossless
+            && !self.effective_animated()
+    }
+
+    /// Returns the suggested output filename for the currently chosen format.
+    pub fn output_filename(&self) -> String {
+        format!("{}.{}", self.default_stem, self.format.extension())
+    }
 }
 
 /// Modal prompt state for resizing the active image.
@@ -426,6 +476,7 @@ pub struct UiState {
     pub crop: Option<CropUiState>,
     pub censor: Option<CensorUiState>,
     pub color_adjust: Option<ColorAdjustUiState>,
+    pub save_panel: Option<SavePanelState>,
     pub opening_label: Option<String>,
     pub loading: bool,
     pub error_title: Option<String>,
@@ -499,6 +550,7 @@ impl Default for UiState {
             crop: None,
             censor: None,
             color_adjust: None,
+            save_panel: None,
             opening_label: None,
             loading: false,
             error_title: None,

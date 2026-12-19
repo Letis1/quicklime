@@ -9,9 +9,15 @@ pub mod svg;
 #[cfg(windows)]
 mod wic;
 
-pub use anim_encode::{AnimatedFormat, WEBP_MAX_DIMENSION, transform_animation};
+pub use anim_encode::{
+    AnimatedFormat, WEBP_MAX_DIMENSION, WebpAnimOptions, transform_animation,
+    transform_animation_with_options,
+};
 pub use color::OutputColorProfile;
-pub use encode::{DEFAULT_JPEG_QUALITY, SaveFormat, encode_rgba_to_format, write_file_atomic};
+pub use encode::{
+    DEFAULT_JPEG_QUALITY, PngCompressionLevel, SaveFormat, SaveOptions, TiffCompression,
+    detect_webp_is_lossless, encode_rgba_to_format, encode_rgba_with_options, write_file_atomic,
+};
 pub use svg::{
     SVG_MAX_TEXTURE_DIM, SVG_RERASTER_MIN_ZOOM, SvgRasterizedRegion, SvgVectorSource,
     SvgZoomRegion, compute_svg_zoom_region, compute_visible_image_rect,

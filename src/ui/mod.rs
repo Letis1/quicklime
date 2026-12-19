@@ -7,6 +7,7 @@ mod info_panel;
 mod menus;
 mod modals;
 mod print_modal;
+mod save_panel;
 mod state;
 mod theme;
 mod top_bar;
@@ -17,7 +18,7 @@ pub use info_panel::format_file_size;
 pub use state::{
     CensorUiState, ColorAdjustUiState, CropDragState, CropUiState, DeleteConfirmState,
     FileTreeNode, PasswordPromptState, PermanentDeleteReason, PrintModalState, RenameState,
-    ResizeModalState, Toast, UiAction, UiFrameOutput, UiState, UnsavedModalState,
+    ResizeModalState, SavePanelState, Toast, UiAction, UiFrameOutput, UiState, UnsavedModalState,
     WallpaperModalState, WindowsIntegrationState, build_wallpaper_preview_image,
 };
 #[allow(unused_imports)]
@@ -79,7 +80,9 @@ pub fn build_ui(ui: &mut egui::Ui, state: &mut UiState) -> UiFrameOutput {
             }
         }
 
-        if state.color_adjust.is_some() {
+        if state.save_panel.is_some() {
+            save_panel::build_save_panel(ui, state, &mut actions, has_modal);
+        } else if state.color_adjust.is_some() {
             color_adjust::build_color_adjust_panel(ui, state, &mut actions, has_modal);
         } else if state.info_panel_open {
             let info_frame = Frame::NONE
@@ -107,6 +110,8 @@ pub fn build_ui(ui: &mut egui::Ui, state: &mut UiState) -> UiFrameOutput {
                 state.info_panel_width = measured.clamp(INFO_PANEL_MIN_WIDTH, INFO_PANEL_MAX_WIDTH);
             }
         }
+    } else if state.save_panel.is_some() {
+        save_panel::build_save_panel(ui, state, &mut actions, has_modal);
     } else if state.crop.is_some() {
         crop_censor::build_crop_bar(ui, state, &mut actions, has_modal);
     } else if state.censor.is_some() {

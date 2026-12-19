@@ -229,6 +229,9 @@ impl QuicklimeApp {
                 UiAction::SaveImageAs => {
                     self.save_active_image(true);
                 }
+                UiAction::SavePanelOptionsChanged => self.schedule_save_estimate(),
+                UiAction::ConfirmSavePanel => self.confirm_save_panel(),
+                UiAction::CancelSavePanel => self.close_save_panel(true),
                 UiAction::UnsavedSave => {
                     self.ui_state.unsaved_modal = None;
                     if self.save_active_image(false)
@@ -239,11 +242,7 @@ impl QuicklimeApp {
                 }
                 UiAction::UnsavedSaveAs => {
                     self.ui_state.unsaved_modal = None;
-                    if self.save_active_image(true)
-                        && let Some(action) = self.edit.pending_unsaved_action.take()
-                    {
-                        self.execute_pending_unsaved_action(action);
-                    }
+                    self.open_save_as_panel();
                 }
                 UiAction::UnsavedDiscard => {
                     self.ui_state.unsaved_modal = None;
@@ -253,6 +252,7 @@ impl QuicklimeApp {
                     self.ui_state.crop = None;
                     self.ui_state.censor = None;
                     self.ui_state.color_adjust = None;
+                    self.close_save_panel(false);
                     self.sync_edit_ui_state();
                     self.update_window_title();
                     if let Some(action) = self.edit.pending_unsaved_action.take() {
@@ -281,7 +281,36 @@ impl QuicklimeApp {
         let alt = self.camera.modifiers.alt_key();
         let shift = self.camera.modifiers.shift_key();
 
-        if self.ui_state.crop.is_some() {
+        if self.ui_state.save_panel.is_some() {
+            match code {
+                KeyCode::Enter | KeyCode::NumpadEnter if !key_event.repeat => {
+                    self.confirm_save_panel();
+                    return true;
+                }
+                KeyCode::Escape if !key_event.repeat => {
+                    if self.ui_state.context_menu_pos.is_some() {
+                        self.ui_state.context_menu_pos = None;
+                        self.request_redraw();
+                    } else {
+                        self.close_save_panel(true);
+                    }
+                    return true;
+                }
+                KeyCode::ArrowLeft
+                | KeyCode::ArrowRight
+                | KeyCode::Space
+                | KeyCode::PageUp
+                | KeyCode::PageDown
+                | KeyCode::Home
+                | KeyCode::End
+                | KeyCode::Backspace
+                | KeyCode::Delete
+                | KeyCode::F2 => {
+                    return false;
+                }
+                _ => {}
+            }
+        } else if self.ui_state.crop.is_some() {
             match code {
                 KeyCode::Enter | KeyCode::NumpadEnter if !key_event.repeat => {
                     self.apply_crop();
@@ -675,6 +704,9 @@ impl QuicklimeApp {
         } else {
             if self.ui_state.color_adjust.take().is_some() {
                 self.sync_camera_transform();
+            }
+            if self.ui_state.save_panel.is_some() {
+                self.close_save_panel(true);
             }
             self.ui_state.info_panel_open = true;
         }

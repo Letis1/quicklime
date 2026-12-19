@@ -6,8 +6,8 @@ use std::time::{Duration, Instant};
 
 use crate::codec::jpeg_lossless::transform_jpeg_lossless;
 use crate::codec::{
-    ANIMATION_IN_MEMORY_BUDGET_BYTES, AnimatedFormat, DEFAULT_JPEG_QUALITY, DecodedFrame,
-    SaveFormat, WEBP_MAX_DIMENSION, encode_rgba_to_format, transform_animation, write_file_atomic,
+    ANIMATION_IN_MEMORY_BUDGET_BYTES, AnimatedFormat, DecodedFrame, SaveFormat, SaveOptions,
+    WEBP_MAX_DIMENSION, encode_rgba_with_options, transform_animation, write_file_atomic,
 };
 use crate::ops::{
     AnimEditSession, AnimEditState, AnimGeometricOp, CensorMode, CropRect, CropTransform,
@@ -22,6 +22,7 @@ use crate::ui::{
     CensorUiState, ColorAdjustUiState, CropUiState, ResizeModalState, UnsavedModalState,
 };
 
+use super::save_preview::SavePreviewRuntime;
 use super::{AppEvent, QuicklimeApp};
 
 #[derive(Debug, Clone)]
@@ -213,11 +214,12 @@ pub(super) struct EditState {
     pub(super) censor_preview_key: Option<(usize, CropRect, CensorMode, u32)>,
     pub(super) pending_unsaved_action: Option<PendingUnsavedAction>,
     pub(super) last_self_save: Option<(PathBuf, Instant)>,
-    pub(super) jpeg_quality: u8,
+    pub(super) save_options: SaveOptions,
+    pub(super) save_preview: SavePreviewRuntime,
 }
 
 impl EditState {
-    pub(super) fn new() -> Self {
+    pub(super) fn new(on_save_estimate_ready: impl Fn() + Send + Sync + 'static) -> Self {
         Self {
             session: None,
             jpeg_lossless: None,
@@ -236,7 +238,8 @@ impl EditState {
             censor_preview_key: None,
             pending_unsaved_action: None,
             last_self_save: None,
-            jpeg_quality: DEFAULT_JPEG_QUALITY,
+            save_options: SaveOptions::default(),
+            save_preview: SavePreviewRuntime::new(on_save_estimate_ready),
         }
     }
 
@@ -608,6 +611,9 @@ impl QuicklimeApp {
         }
         self.ui_state.color_adjust = None;
         self.edit.anim_resume_after_crop = self.media.anim.playing;
+        if self.ui_state.save_panel.is_some() {
+            self.close_save_panel(true);
+        }
         self.media.anim.playing = false;
         self.ui_state.anim_playing = false;
         self.ui_state.crop = Some(CropUiState::empty());
@@ -708,6 +714,9 @@ impl QuicklimeApp {
         self.ui_state.crop = None;
         self.edit.anim_resume_after_crop = false;
         self.ui_state.color_adjust = None;
+        if self.ui_state.save_panel.is_some() {
+            self.close_save_panel(true);
+        }
         self.media.anim.playing = false;
         self.ui_state.anim_playing = false;
         self.ui_state.censor = Some(CensorUiState::new(
@@ -771,6 +780,9 @@ impl QuicklimeApp {
         if let Some(censor) = self.ui_state.censor.take() {
             self.edit.last_censor_mode = censor.mode;
             self.edit.last_censor_strength = censor.strength;
+        }
+        if self.ui_state.save_panel.is_some() {
+            self.close_save_panel(true);
         }
         if self.ui_state.info_panel_open {
             self.ui_state.info_panel_open = false;
@@ -994,28 +1006,7 @@ impl QuicklimeApp {
                 &img.color_target,
             );
         }
-        let (default_stem, default_dir, default_ext) = self.default_save_location("_crop");
-        if let Some((saved_path, _fmt, _bytes, lossless)) = self.prompt_save_as_rgba(
-            "Save Cropped Region",
-            &default_stem,
-            default_dir.as_deref(),
-            &default_ext,
-            cropped.width,
-            cropped.height,
-            &cropped.rgba,
-            Some(rect),
-        ) {
-            let name = saved_path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("crop");
-            let suffix = if lossless { " (lossless)" } else { "" };
-            self.ui_state.show_toast(
-                format!("Saved crop to {name}{suffix}"),
-                Duration::from_secs(2),
-            );
-            self.request_redraw();
-        }
+        self.open_crop_save_panel(cropped.width, cropped.height, cropped.rgba, rect);
     }
 
     pub(super) fn open_resize_dialog(&mut self) {
@@ -1029,6 +1020,9 @@ impl QuicklimeApp {
             self.edit.last_censor_strength = censor.strength;
         }
         self.ui_state.color_adjust = None;
+        if self.ui_state.save_panel.is_some() {
+            self.close_save_panel(true);
+        }
         self.ui_state.resize_modal = Some(ResizeModalState::new(w, h));
         self.request_redraw();
     }
@@ -1568,24 +1562,27 @@ impl QuicklimeApp {
         {
             self.apply_color_adjust();
         }
+        if force_save_as {
+            self.open_save_as_panel();
+            return false;
+        }
+
         if self.edit.session.is_none()
             && let Some((anim_fmt, _)) = &self.edit.anim_edit
         {
-            return self.save_edited_animation(*anim_fmt, force_save_as);
+            return self.save_edited_animation_in_place(*anim_fmt);
         }
 
-        let Some((img_w, img_h, rgba)) = self.export_active_rgba() else {
-            self.ui_state
-                .show_toast("No image loaded to save", Duration::from_secs(2));
-            self.request_redraw();
-            return false;
-        };
-
-        if !force_save_as
-            && self.ui_state.can_save_in_place
+        if self.ui_state.can_save_in_place
             && let Some(target_path) = self.ui_state.active_path.clone()
             && let Some(format) = SaveFormat::from_path(&target_path)
         {
+            let Some((img_w, img_h, rgba)) = self.export_active_rgba() else {
+                self.ui_state
+                    .show_toast("No image loaded to save", Duration::from_secs(2));
+                self.request_redraw();
+                return false;
+            };
             let mut used_lossless = false;
             let encoded = if format == SaveFormat::Jpeg
                 && let Some(lossless) = self.try_encode_lossless_jpeg(None)
@@ -1593,7 +1590,14 @@ impl QuicklimeApp {
                 used_lossless = true;
                 lossless
             } else {
-                match encode_rgba_to_format(img_w, img_h, &rgba, format, self.edit.jpeg_quality) {
+                match encode_rgba_with_options(
+                    img_w,
+                    img_h,
+                    &rgba,
+                    format,
+                    &self.edit.save_options,
+                    None,
+                ) {
                     Ok(bytes) => bytes,
                     Err(err) => {
                         self.ui_state
@@ -1624,88 +1628,12 @@ impl QuicklimeApp {
             return true;
         }
 
-        let (default_stem, default_dir, default_ext) = self.default_save_location("");
-        let Some((saved_path, _format, byte_len, used_lossless)) = self.prompt_save_as_rgba(
-            "Save Image As",
-            &default_stem,
-            default_dir.as_deref(),
-            &default_ext,
-            img_w,
-            img_h,
-            &rgba,
-            None,
-        ) else {
-            return false;
-        };
-
-        if let Some(session) = &mut self.edit.session {
-            session.mark_saved();
-        }
-        self.record_saved_active_path(&saved_path, byte_len as u64);
-        self.sync_edit_ui_state();
-        self.update_window_title();
-        let name = saved_path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("image");
-        let suffix = if used_lossless { " (lossless)" } else { "" };
-        self.ui_state
-            .show_toast(format!("Saved {name}{suffix}"), Duration::from_secs(2));
-        self.request_redraw();
-        true
+        self.open_save_as_panel();
+        false
     }
 
-    fn prompt_anim_save_path(
-        &self,
-        title: &str,
-        anim_fmt: AnimatedFormat,
-        default_stem: &str,
-        default_dir: Option<&Path>,
-        default_ext: &str,
-    ) -> Option<PathBuf> {
-        let mut dialog = rfd::FileDialog::new()
-            .set_title(title)
-            .set_file_name(format!("{default_stem}.{default_ext}"));
-        dialog = match anim_fmt {
-            AnimatedFormat::Gif => dialog.add_filter("Animated GIF (*.gif)", &["gif"]),
-            AnimatedFormat::Apng => {
-                dialog.add_filter("Animated PNG (*.png;*.apng)", &["png", "apng"])
-            }
-            AnimatedFormat::WebP => dialog.add_filter("Animated WebP (*.webp)", &["webp"]),
-        };
-        dialog = dialog
-            .add_filter("PNG Image (*.png)", &["png"])
-            .add_filter("JPEG Image (*.jpg;*.jpeg)", &["jpg", "jpeg"])
-            .add_filter("WebP Image (*.webp)", &["webp"])
-            .add_filter("AVIF Image (*.avif)", &["avif"])
-            .add_filter("JPEG XL Image (*.jxl)", &["jxl"])
-            .add_filter("GIF Image (*.gif)", &["gif"])
-            .add_filter("TIFF Image (*.tif;*.tiff)", &["tif", "tiff"])
-            .add_filter("BMP Image (*.bmp)", &["bmp"])
-            .add_filter("TGA Image (*.tga)", &["tga"])
-            .add_filter("QOI Image (*.qoi)", &["qoi"]);
-        if let Some(dir) = default_dir
-            && dir.is_dir()
-        {
-            dialog = dialog.set_directory(dir);
-        }
-        if let Some(window) = &self.window {
-            dialog = dialog.set_parent(window.as_ref());
-        }
-        let mut target_path = dialog.save_file()?;
-        if target_path.extension().is_none() {
-            target_path.set_extension(default_ext);
-        }
-        Some(target_path)
-    }
-
-    pub(super) fn save_edited_animation(
-        &mut self,
-        anim_fmt: AnimatedFormat,
-        force_save_as: bool,
-    ) -> bool {
-        if !force_save_as
-            && self.ui_state.can_save_in_place
+    pub(super) fn save_edited_animation_in_place(&mut self, anim_fmt: AnimatedFormat) -> bool {
+        if self.ui_state.can_save_in_place
             && let Some(target_path) = self.ui_state.active_path.clone()
             && anim_fmt.matches_path(&target_path)
         {
@@ -1738,161 +1666,8 @@ impl QuicklimeApp {
             return true;
         }
 
-        let (default_stem, default_dir, _) = self.default_save_location("");
-        let default_ext = anim_fmt.extension();
-        let Some(target_path) = self.prompt_anim_save_path(
-            "Save Animation As",
-            anim_fmt,
-            &default_stem,
-            default_dir.as_deref(),
-            default_ext,
-        ) else {
-            return false;
-        };
-
-        let byte_len = if anim_fmt.matches_path(&target_path) {
-            let encoded = match self.resolve_anim_bytes_for_save() {
-                Ok(bytes) => bytes,
-                Err(err) => {
-                    self.ui_state
-                        .show_toast(format!("Save failed: {err}"), Duration::from_secs(4));
-                    self.request_redraw();
-                    return false;
-                }
-            };
-            if let Err(err) = write_file_atomic(&target_path, &encoded) {
-                self.ui_state
-                    .show_toast(format!("Save failed: {err}"), Duration::from_secs(4));
-                self.request_redraw();
-                return false;
-            }
-            encoded.len() as u64
-        } else {
-            let Some(static_fmt) = SaveFormat::from_path(&target_path) else {
-                self.ui_state.show_toast(
-                    format!(
-                        "Unsupported save format (use {} or PNG/JPEG/WebP/AVIF/JXL/GIF/TIFF/BMP/TGA/QOI)",
-                        anim_fmt.display_name()
-                    ),
-                    Duration::from_secs(4),
-                );
-                self.request_redraw();
-                return false;
-            };
-            let Some((img_w, img_h, rgba)) = self.export_active_rgba() else {
-                return false;
-            };
-            let encoded = match encode_rgba_to_format(
-                img_w,
-                img_h,
-                &rgba,
-                static_fmt,
-                self.edit.jpeg_quality,
-            ) {
-                Ok(bytes) => bytes,
-                Err(err) => {
-                    self.ui_state
-                        .show_toast(format!("Save failed: {err}"), Duration::from_secs(4));
-                    self.request_redraw();
-                    return false;
-                }
-            };
-            if let Err(err) = write_file_atomic(&target_path, &encoded) {
-                self.ui_state
-                    .show_toast(format!("Save failed: {err}"), Duration::from_secs(4));
-                self.request_redraw();
-                return false;
-            }
-            encoded.len() as u64
-        };
-
-        if let Some((_, session)) = &mut self.edit.anim_edit {
-            session.mark_saved();
-        }
-        self.record_saved_active_path(&target_path, byte_len);
-        self.sync_edit_ui_state();
-        self.update_window_title();
-        let name = target_path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("animation");
-        self.ui_state
-            .show_toast(format!("Saved {name}"), Duration::from_secs(2));
-        self.request_redraw();
-        true
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(super) fn prompt_save_as_rgba(
-        &mut self,
-        title: &str,
-        default_stem: &str,
-        default_dir: Option<&Path>,
-        default_ext: &str,
-        width: u32,
-        height: u32,
-        rgba: &[u8],
-        lossless_crop_override: Option<CropRect>,
-    ) -> Option<(PathBuf, SaveFormat, usize, bool)> {
-        let mut dialog = rfd::FileDialog::new()
-            .set_title(title)
-            .set_file_name(format!("{default_stem}.{default_ext}"))
-            .add_filter("PNG Image (*.png)", &["png"])
-            .add_filter("JPEG Image (*.jpg;*.jpeg)", &["jpg", "jpeg"])
-            .add_filter("WebP Image (*.webp)", &["webp"])
-            .add_filter("AVIF Image (*.avif)", &["avif"])
-            .add_filter("JPEG XL Image (*.jxl)", &["jxl"])
-            .add_filter("GIF Image (*.gif)", &["gif"])
-            .add_filter("TIFF Image (*.tif;*.tiff)", &["tif", "tiff"])
-            .add_filter("BMP Image (*.bmp)", &["bmp"])
-            .add_filter("TGA Image (*.tga)", &["tga"])
-            .add_filter("QOI Image (*.qoi)", &["qoi"]);
-        if let Some(dir) = default_dir
-            && dir.is_dir()
-        {
-            dialog = dialog.set_directory(dir);
-        }
-        if let Some(window) = &self.window {
-            dialog = dialog.set_parent(window.as_ref());
-        }
-        let mut target_path = dialog.save_file()?;
-        if target_path.extension().is_none() {
-            target_path.set_extension(default_ext);
-        }
-        let Some(format) = SaveFormat::from_path(&target_path) else {
-            self.ui_state.show_toast(
-                "Unsupported save format (use PNG, JPEG, WebP, AVIF, JXL, GIF, TIFF, BMP, TGA, or QOI)",
-                Duration::from_secs(4),
-            );
-            self.request_redraw();
-            return None;
-        };
-
-        let mut used_lossless = false;
-        let encoded = if format == SaveFormat::Jpeg
-            && let Some(lossless) = self.try_encode_lossless_jpeg(lossless_crop_override)
-        {
-            used_lossless = true;
-            lossless
-        } else {
-            match encode_rgba_to_format(width, height, rgba, format, self.edit.jpeg_quality) {
-                Ok(bytes) => bytes,
-                Err(err) => {
-                    self.ui_state
-                        .show_toast(format!("Save failed: {err}"), Duration::from_secs(4));
-                    self.request_redraw();
-                    return None;
-                }
-            }
-        };
-        let byte_len = encoded.len();
-        if let Err(err) = write_file_atomic(&target_path, &encoded) {
-            self.ui_state
-                .show_toast(format!("Save failed: {err}"), Duration::from_secs(4));
-            self.request_redraw();
-            return None;
-        }
-        Some((target_path, format, byte_len, used_lossless))
+        self.open_save_as_panel();
+        false
     }
 
     pub(super) fn guard_unsaved(&mut self, action: PendingUnsavedAction) -> bool {
@@ -1900,6 +1675,9 @@ impl QuicklimeApp {
             self.ui_state.crop = None;
             self.ui_state.censor = None;
             self.ui_state.color_adjust = None;
+            if self.ui_state.save_panel.is_some() {
+                self.close_save_panel(true);
+            }
             return true;
         }
 

@@ -5,6 +5,7 @@ mod gpu;
 mod input;
 mod os_ops;
 mod playback;
+mod save_preview;
 mod settings_sync;
 mod source;
 mod startup;
@@ -34,6 +35,7 @@ use self::gesture::{ScrollAxis, TouchContext, classify_mouse_wheel};
 use self::gpu::GpuState;
 use self::os_ops::{ClipboardEncodedResult, FileOpOutcome, OsOpsState, should_ignore_self_drop};
 use self::playback::MediaState;
+use self::save_preview::save_preview_event_notifier;
 use self::settings_sync::SettingsState;
 use self::source::SourceState;
 use self::startup::StartupState;
@@ -56,6 +58,7 @@ pub(crate) enum AppEvent {
     OpenPrinterProperties,
     ClipboardEncoded(Box<ClipboardEncodedResult>),
     AnimEncoded,
+    SaveEstimateReady,
     WallpaperFinished(Result<WallpaperStyle, String>),
     PrintFinished(Result<PrintJobOutcome, String>),
     FileOpFinished(Box<FileOpOutcome>),
@@ -152,6 +155,7 @@ impl QuicklimeApp {
             let _ = svg_proxy.send_event(AppEvent::SvgRasterReady);
         });
         let settings = SettingsState::new(settings_path, loaded_settings, settings_load_error);
+        let save_notifier = save_preview_event_notifier(proxy.clone());
 
         let mut app = Self {
             proxy,
@@ -167,7 +171,7 @@ impl QuicklimeApp {
             startup: StartupState::new(pending_fallback_fonts),
             source: SourceState::new(),
             media: MediaState::default(),
-            edit: EditState::new(),
+            edit: EditState::new(save_notifier),
             camera,
             svg_zoom,
             os_ops: OsOpsState::new(),
@@ -638,6 +642,7 @@ impl ApplicationHandler<AppEvent> for QuicklimeApp {
             AppEvent::OpenPrinterProperties => self.open_printer_properties(),
             AppEvent::ClipboardEncoded(result) => self.handle_clipboard_encoded(*result),
             AppEvent::AnimEncoded => self.handle_anim_encoded(),
+            AppEvent::SaveEstimateReady => self.handle_save_estimate_ready(),
             AppEvent::WallpaperFinished(outcome) => self.handle_wallpaper_finished(outcome),
             AppEvent::PrintFinished(outcome) => self.handle_print_finished(outcome),
             AppEvent::FileOpFinished(outcome) => self.handle_file_op_finished(*outcome),
@@ -695,7 +700,8 @@ impl ApplicationHandler<AppEvent> for QuicklimeApp {
         let overlay_blocks_gesture = self.overlay_blocks_viewport_gesture();
         let allow_nav = self.ui_state.crop.is_none()
             && self.ui_state.censor.is_none()
-            && self.ui_state.color_adjust.is_none();
+            && self.ui_state.color_adjust.is_none()
+            && self.ui_state.save_panel.is_none();
 
         if let WindowEvent::PinchGesture { delta, .. } = &event
             && should_route_wheel_to_viewport(
@@ -912,6 +918,11 @@ impl ApplicationHandler<AppEvent> for QuicklimeApp {
         {
             self.dispatch_pending_svg_reraster();
         }
+        if let Some(est_at) = self.edit.save_preview.estimate_at
+            && now >= est_at
+        {
+            self.start_save_estimate_now();
+        }
 
         let tick = self.advance_animation_if_due(now);
         if tick.frame_changed || tick.playback_changed {
@@ -947,6 +958,12 @@ impl ApplicationHandler<AppEvent> for QuicklimeApp {
             soonest_deadline = Some(match soonest_deadline {
                 Some(d) => d.min(svg_at),
                 None => svg_at,
+            });
+        }
+        if let Some(est_at) = self.edit.save_preview.estimate_at {
+            soonest_deadline = Some(match soonest_deadline {
+                Some(d) => d.min(est_at),
+                None => est_at,
             });
         }
 

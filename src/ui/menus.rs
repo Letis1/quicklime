@@ -184,7 +184,7 @@ fn build_edit_menu_section(
         "Save As...",
         "Ctrl+Shift+S",
         has_image,
-        false,
+        state.save_panel.is_some(),
     )
     .clicked()
     {

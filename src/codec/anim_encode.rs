@@ -10,6 +10,7 @@ use std::time::Duration;
 use image::AnimationDecoder;
 use image::metadata::LoopCount as ImageLoopCount;
 
+use super::encode::{PngCompressionLevel, SaveFormat};
 use super::{DecodedFrame, DecodedImage};
 use crate::ops::{AnimEditState, CropRect, Orientation, srgb_rgb_to_luma_u8};
 
@@ -48,6 +49,7 @@ impl AnimatedFormat {
     }
 
     /// Human-readable container label for UI dialogs and status messages.
+    #[allow(dead_code)]
     pub fn display_name(self) -> &'static str {
         match self {
             Self::Gif => "GIF",
@@ -67,6 +69,23 @@ impl AnimatedFormat {
             Self::WebP => ext.eq_ignore_ascii_case("webp"),
         }
     }
+
+    /// Corresponding container entry in `SaveFormat`.
+    pub fn to_save_format(self) -> SaveFormat {
+        match self {
+            Self::Gif => SaveFormat::Gif,
+            Self::Apng => SaveFormat::Png,
+            Self::WebP => SaveFormat::WebP,
+        }
+    }
+}
+
+/// Optional encoding override for animated WebP exports.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct WebpAnimOptions {
+    pub lossless: bool,
+    pub quality: u8,
+    pub effort: u8,
 }
 
 /// Re-encodes an animated GIF, APNG, or WebP with `state` applied to every frame.
@@ -76,7 +95,24 @@ pub fn transform_animation(
     state: &AnimEditState,
     cancel: &AtomicBool,
 ) -> Result<Vec<u8>, String> {
-    if state.is_identity() {
+    transform_animation_with_options(raw_bytes, format, state, None, None, cancel)
+}
+
+/// Re-encodes an animation with `state` applied and optional format-specific compression overrides.
+pub fn transform_animation_with_options(
+    raw_bytes: &[u8],
+    format: AnimatedFormat,
+    state: &AnimEditState,
+    webp_options: Option<WebpAnimOptions>,
+    apng_compression: Option<PngCompressionLevel>,
+    cancel: &AtomicBool,
+) -> Result<Vec<u8>, String> {
+    let has_override = match format {
+        AnimatedFormat::Gif => false,
+        AnimatedFormat::Apng => apng_compression.is_some(),
+        AnimatedFormat::WebP => webp_options.is_some(),
+    };
+    if state.is_identity() && !has_override {
         return Ok(raw_bytes.to_vec());
     }
     if cancel.load(Ordering::Relaxed) {
@@ -91,8 +127,16 @@ pub fn transform_animation(
                 transform_gif_rgba(raw_bytes, state, cancel)
             }
         }
-        AnimatedFormat::Apng => transform_apng_lossless(raw_bytes, state, cancel),
-        AnimatedFormat::WebP => transform_webp_animated(raw_bytes, state, cancel),
+        AnimatedFormat::Apng => transform_apng_lossless(
+            raw_bytes,
+            state,
+            apng_compression.map_or(
+                png::Compression::Fast,
+                PngCompressionLevel::to_png_compression,
+            ),
+            cancel,
+        ),
+        AnimatedFormat::WebP => transform_webp_animated(raw_bytes, state, webp_options, cancel),
     }
 }
 
@@ -405,6 +449,7 @@ fn delay_fraction_for_apng(delay_ms: u32) -> (u16, u16) {
 fn transform_apng_lossless(
     raw_bytes: &[u8],
     state: &AnimEditState,
+    compression: png::Compression,
     cancel: &AtomicBool,
 ) -> Result<Vec<u8>, String> {
     let num_frames = crate::codec::stream::count_apng_frames(raw_bytes)
@@ -445,7 +490,7 @@ fn transform_apng_lossless(
             png::Encoder::new(&mut out, first_transformed.width, first_transformed.height);
         encoder.set_color(png::ColorType::Rgba);
         encoder.set_depth(png::BitDepth::Eight);
-        encoder.set_compression(png::Compression::Fast);
+        encoder.set_compression(compression);
         encoder
             .set_animated(num_frames_u32, num_plays)
             .map_err(|err| format!("APNG animated setup failed: {err}"))?;
@@ -715,7 +760,11 @@ impl Drop for WebpAnimEncoder {
     }
 }
 
-fn webp_frame_config(lossless: bool, quality: f32) -> Result<libwebp_sys::WebPConfig, String> {
+fn webp_frame_config(
+    lossless: bool,
+    quality: f32,
+    lossless_effort: Option<u8>,
+) -> Result<libwebp_sys::WebPConfig, String> {
     let mut cfg = MaybeUninit::<libwebp_sys::WebPConfig>::uninit();
     // SAFETY: `cfg` is a valid out-pointer for `WebPConfigInit`.
     if unsafe { libwebp_sys::WebPConfigInit(cfg.as_mut_ptr()) } == 0 {
@@ -723,14 +772,23 @@ fn webp_frame_config(lossless: bool, quality: f32) -> Result<libwebp_sys::WebPCo
     }
     // SAFETY: `WebPConfigInit` initialized all fields of `cfg`.
     let mut cfg = unsafe { cfg.assume_init() };
-    cfg.method = 2;
     if lossless {
-        cfg.lossless = 1;
-        cfg.quality = 75.0;
+        if let Some(effort) = lossless_effort {
+            let level = c_int::from(effort.min(9));
+            // SAFETY: `cfg` is initialized and `level` is in 0..=9.
+            if unsafe { libwebp_sys::WebPConfigLosslessPreset(&mut cfg, level) } == 0 {
+                return Err("WebPConfigLosslessPreset failed".to_owned());
+            }
+        } else {
+            cfg.method = 2;
+            cfg.lossless = 1;
+            cfg.quality = 75.0;
+        }
         cfg.exact = 1;
     } else {
+        cfg.method = 2;
         cfg.lossless = 0;
-        cfg.quality = quality;
+        cfg.quality = quality.clamp(1.0, 100.0);
     }
     // SAFETY: `cfg` is initialized.
     if unsafe { libwebp_sys::WebPValidateConfig(&cfg) } == 0 {
@@ -742,6 +800,7 @@ fn webp_frame_config(lossless: bool, quality: f32) -> Result<libwebp_sys::WebPCo
 fn transform_webp_animated(
     raw_bytes: &[u8],
     state: &AnimEditState,
+    webp_options: Option<WebpAnimOptions>,
     cancel: &AtomicBool,
 ) -> Result<Vec<u8>, String> {
     let decoder = image::codecs::webp::WebPDecoder::new(Cursor::new(raw_bytes))
@@ -754,8 +813,13 @@ fn transform_webp_animated(
         ImageLoopCount::Infinite => 0,
         ImageLoopCount::Finite(n) => n.get().min(u32::from(u16::MAX)) as c_int,
     };
-    let is_lossless = detect_webp_animation_lossless(raw_bytes);
-    let frame_cfg = webp_frame_config(is_lossless, 88.0)?;
+    let frame_cfg = match webp_options {
+        Some(opts) => webp_frame_config(opts.lossless, f32::from(opts.quality), Some(opts.effort))?,
+        None => {
+            let is_lossless = detect_webp_animation_lossless(raw_bytes);
+            webp_frame_config(is_lossless, 88.0, None)?
+        }
+    };
 
     let frames = decoder.into_frames();
     let mut encoder: Option<(WebpAnimEncoder, u32)> = None;
@@ -908,7 +972,7 @@ mod tests {
     fn sample_webp_anim_bytes(lossless: bool) -> Vec<u8> {
         use super::{WebpAnimEncoder, webp_frame_config};
 
-        let frame_cfg = webp_frame_config(lossless, 95.0).expect("webp cfg");
+        let frame_cfg = webp_frame_config(lossless, 95.0, None).expect("webp cfg");
         let mut enc = WebpAnimEncoder::new(4, 3, 0, false).expect("webp anim");
         let f0: Vec<u8> = (0..(4 * 3))
             .flat_map(|i| {
