@@ -8,9 +8,6 @@ The old phase numbers have been retired. Below is the complete flat backlog of r
 
 | Feature | Description | Priority |
 |---|---|---|
-| Quick Preset Filters | Negative (Invert), Sepia, Auto-Contrast / Auto-Levels | P1 |
-| Blur, Sharpen & Edge Filters | Gaussian Blur, Sharpen / Unsharp Mask, Edge Detect / Emboss | P1 |
-| Levels Adjustment | Input/output black, midtone, and white point Levels control *(Brightness, Contrast, Gamma, Hue, Saturation, and RGB balance completed)* | P1 |
 | Global View Filters | Session-scoped display-only GPU filters (e.g., monochrome, invert, tone tweaks) that stay active across all viewed images until toggled off or the app closes — strictly a viewing mode, distinct from per-image undoable edits (never marks images dirty or alters saves/exports) | Maybe |
 
 ---
@@ -19,10 +16,8 @@ The old phase numbers have been retired. Below is the complete flat backlog of r
 
 | Feature | Description | Priority |
 |---|---|---|
-| Save / Save As Quality & Size Preview | Quality/compression sliders with live estimated output byte size before saving | P1 |
 | Arbitrary-Angle Rotation | Free straightening / custom angle rotation | P2 |
 | Fixed Pixel-Size Crop Presets | Fixed `W × H` crop dimension presets alongside existing aspect-ratio presets | P2 |
-| Crop & Resize Full Animations | Apply Crop and Resize across every frame of GIF, APNG, and animated WebP (currently Rotate/Flip stays animated while Crop/Resize freezes to the current frame) | P1 |
 | Vector / Markup Draw Annotations | Non-destructive vector/raster overlay tools for text callouts, arrows, rectangles/ellipses, highlighter, and stamps *(Blur/Pixelate Censor Tool completed)* | P2 |
 
 ---
@@ -41,37 +36,25 @@ The old phase numbers have been retired. Below is the complete flat backlog of r
 
 ---
 
-## 4. Formats, Color & Rendering
+## 4. Windows Integration & Workflow
 
 | Feature | Description | Priority |
 |---|---|---|
-| ICC Color Management | Convert embedded ICC profiles (Display P3, Adobe RGB, ProPhoto, etc.) to monitor color space via `moxcms` (profiles are currently parsed and displayed only) | P1 |
-| Zoom-Aware SVG Re-Rasterization | Dynamically re-rasterize vector SVGs at high zoom instead of upscaling the initial ≤4096 px bitmap | P1 |
-
----
-
-## 5. Windows Integration & Workflow
-
-| Feature | Description | Priority |
-|---|---|---|
-| External Editor Launcher | Launch configured external editor(s) via `E` (automatic reload on external save already works) | P2|
+| External Editor Launcher | Launch configured external editor(s) via `E` (automatic reload on external save already works) | P2 |
 | Copy File / Path Shortcuts | Global `Ctrl+Shift+C` shortcut to copy active file path or file object (`CF_HDROP`) to clipboard | P2 |
-| Print Dialog | Windows print workflow with layout, scaling, and page setup | P1 |
-| Touch & Precision Trackpad Gestures | Pinch-to-zoom and horizontal swipe navigation on touchscreens and precision touchpads | P1 |
 | Preferences & Keybinding Editor UI | Graphical settings dialog, custom keybindings, and optional single-instance window toggle | P2 |
 
 ---
 
-## 6. Polish & Known Issues
+## 5. Polish & Known Issues
 
 | Feature | Description | Priority |
 |---|---|---|
-| Browser Drag-and-Drop `%TEMP%` Fix | Snapshot drops originating from `%TEMP%` into `MemorySource` so images dropped from browsers do not vanish after ~1 second (see [known-issues.md](known-issues.md)) | P1 |
 | Final App & File-Type Icons | Replace placeholder half-lime app icon and generic per-format `.ico` resources with final artwork | P2 |
 
 ---
 
-## 7. Rudimentary Video Playback (Scope Widening)
+## 6. Rudimentary Video Playback (Scope Widening)
 
 | Feature | Description | Priority |
 |---|---|---|
@@ -91,7 +74,7 @@ The old phase numbers have been retired. Below is the complete flat backlog of r
 
 ---
 
-## 8. Image Analysis (Scope Widening)
+## 7. Image Analysis (Scope Widening)
 
 | Feature | Description | Priority |
 |---|---|---|
