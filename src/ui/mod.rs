@@ -6,6 +6,7 @@ pub mod icons;
 mod info_panel;
 mod menus;
 mod modals;
+mod print_modal;
 mod state;
 mod theme;
 mod top_bar;
@@ -15,9 +16,9 @@ pub use info_panel::format_file_size;
 #[allow(unused_imports)]
 pub use state::{
     CensorUiState, ColorAdjustUiState, CropDragState, CropUiState, DeleteConfirmState,
-    FileTreeNode, PasswordPromptState, PermanentDeleteReason, RenameState, ResizeModalState, Toast,
-    UiAction, UiFrameOutput, UiState, UnsavedModalState, WallpaperModalState,
-    WindowsIntegrationState, build_wallpaper_preview_image,
+    FileTreeNode, PasswordPromptState, PermanentDeleteReason, PrintModalState, RenameState,
+    ResizeModalState, Toast, UiAction, UiFrameOutput, UiState, UnsavedModalState,
+    WallpaperModalState, WindowsIntegrationState, build_wallpaper_preview_image,
 };
 #[allow(unused_imports)]
 pub use theme::{
@@ -245,6 +246,7 @@ pub fn build_ui(ui: &mut egui::Ui, state: &mut UiState) -> UiFrameOutput {
     modals::build_resize_modal(ui, state, &mut actions);
     modals::build_unsaved_modal(ui, state, &mut actions);
     modals::build_wallpaper_modal(ui, state, &mut actions);
+    print_modal::build_print_modal(ui, state, &mut actions);
     modals::build_windows_integration_modal(ui, state, &mut actions);
 
     UiFrameOutput {

@@ -7,9 +7,10 @@ use egui::{Pos2, Vec2};
 
 use crate::codec::ImageMetadata;
 use crate::ops::{
-    CensorMode, ColorAdjustments, CropAspectPreset, CropHandle, CropRect, ResizeFilter,
+    CensorMode, ColorAdjustments, CropAspectPreset, CropHandle, CropRect, PrintSettings,
+    ResizeFilter,
 };
-use crate::platform::{FileSystemMeta, WallpaperStyle, WindowsIntegrationStatus};
+use crate::platform::{FileSystemMeta, PrinterInfo, WallpaperStyle, WindowsIntegrationStatus};
 use crate::render::ZoomMode;
 use crate::settings::{FILES_SIDEBAR_DEFAULT_WIDTH, INFO_PANEL_DEFAULT_WIDTH};
 use crate::source::{
@@ -33,6 +34,10 @@ pub enum UiAction {
     OpenWallpaperDialog,
     SetWallpaper(WallpaperStyle),
     CancelWallpaperDialog,
+    OpenPrintDialog,
+    OpenPrinterProperties,
+    SubmitPrint,
+    CancelPrintDialog,
     CopyImage,
     PasteImage,
     StartDragOut,
@@ -293,6 +298,41 @@ impl WallpaperModalState {
     }
 }
 
+/// Modal prompt state for configuring and previewing a print job.
+#[derive(Clone)]
+pub struct PrintModalState {
+    pub printers: Vec<PrinterInfo>,
+    pub settings: PrintSettings,
+    pub custom_devmode: Option<Vec<u8>>,
+    pub image_size: (u32, u32),
+    pub document_name: String,
+    pub preview_image: Option<Arc<egui::ColorImage>>,
+    pub(super) preview_tex: Option<egui::TextureHandle>,
+    pub error_message: Option<String>,
+}
+
+impl PrintModalState {
+    /// Creates a new Print dialog prefilled with available printers, settings, and preview image.
+    pub fn new(
+        printers: Vec<PrinterInfo>,
+        settings: PrintSettings,
+        image_size: (u32, u32),
+        document_name: String,
+        preview_image: Option<Arc<egui::ColorImage>>,
+    ) -> Self {
+        Self {
+            printers,
+            settings,
+            custom_devmode: None,
+            image_size: (image_size.0.max(1), image_size.1.max(1)),
+            document_name,
+            preview_image,
+            preview_tex: None,
+            error_message: None,
+        }
+    }
+}
+
 /// Builds a bounded-resolution `egui::ColorImage` suitable for the wallpaper preview widget.
 pub fn build_wallpaper_preview_image(
     width: u32,
@@ -415,6 +455,7 @@ pub struct UiState {
     pub resize_modal: Option<ResizeModalState>,
     pub unsaved_modal: Option<UnsavedModalState>,
     pub wallpaper_modal: Option<WallpaperModalState>,
+    pub print_modal: Option<PrintModalState>,
     pub windows_integration: Option<WindowsIntegrationState>,
 }
 
@@ -487,6 +528,7 @@ impl Default for UiState {
             resize_modal: None,
             unsaved_modal: None,
             wallpaper_modal: None,
+            print_modal: None,
             windows_integration: None,
         }
     }
@@ -501,6 +543,7 @@ impl UiState {
             || self.resize_modal.is_some()
             || self.unsaved_modal.is_some()
             || self.wallpaper_modal.is_some()
+            || self.print_modal.is_some()
             || self.windows_integration.is_some()
     }
 

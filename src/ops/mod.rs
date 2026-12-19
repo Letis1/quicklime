@@ -1,4 +1,5 @@
 pub mod edit;
+pub mod print;
 
 use std::path::{Path, PathBuf};
 
@@ -12,6 +13,14 @@ pub use edit::{
     fit_crop_to_aspect, flip_horizontal, flip_vertical, is_rgba_monochrome, nudge_crop_rect,
     render_censor_preview_rgba, resize_rgba, rotate_90_ccw, rotate_90_cw, rotate_180,
     srgb_rgb_to_luma_u8,
+};
+#[allow(unused_imports)]
+pub use print::{
+    DEFAULT_SOURCE_DPI, DevicePixelRect, HorizontalAlign, MAX_CUSTOM_SCALE_PCT, MAX_MARGIN_MM,
+    MAX_PRINT_COPIES, MIN_CUSTOM_SCALE_PCT, MM_PER_INCH, PaperSize, PrintAlignment, PrintLayout,
+    PrintMarginsMm, PrintOrientation, PrintScaleMode, PrintSettings, PrintUnit,
+    PrinterDeviceMetrics, RectMm, SourcePixelRect, SourceUvRect, VerticalAlign,
+    compute_print_layout, extract_dpi_from_metadata,
 };
 
 use crate::platform::RecycledItem;

@@ -1,4 +1,6 @@
 #[cfg(windows)]
+mod print_windows;
+#[cfg(windows)]
 mod windows;
 
 use std::fmt;
@@ -8,6 +10,7 @@ use std::path::{Path, PathBuf};
 use image::codecs::png::PngEncoder;
 use image::{ColorType, ImageEncoder};
 
+use crate::ops::{PaperSize, PrintOrientation, PrintSettings, SourcePixelRect};
 use crate::source::FolderSortOrder;
 
 /// Filesystem attributes and local timestamps displayed in the File Info panel.
@@ -157,6 +160,134 @@ pub fn query_desktop_background_color() -> Option<[u8; 3]> {
     {
         None
     }
+}
+
+/// Installed OS printer descriptor.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrinterInfo {
+    pub name: String,
+    pub is_default: bool,
+}
+
+/// Complete payload submitted to the background OS printing worker.
+#[derive(Debug, Clone)]
+pub struct PrintJob {
+    pub document_name: String,
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+    pub settings: PrintSettings,
+    pub devmode: Option<Vec<u8>>,
+}
+
+/// Result of submitting a print job to the OS spooler.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PrintJobOutcome {
+    Submitted { printer_name: String, copies: u16 },
+    Cancelled,
+}
+
+/// Updated native printer configuration returned from the OS Printer Properties dialog.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PrinterPropertiesResult {
+    pub devmode: Vec<u8>,
+    pub orientation: Option<PrintOrientation>,
+    pub paper_size: Option<PaperSize>,
+    pub copies: Option<u16>,
+}
+
+/// Enumerates locally installed and connected printers, with the default printer first.
+pub fn enumerate_printers() -> Vec<PrinterInfo> {
+    #[cfg(windows)]
+    {
+        print_windows::enumerate_printers()
+    }
+    #[cfg(not(windows))]
+    {
+        Vec::new()
+    }
+}
+
+/// Opens the native OS printer preferences dialog for `printer_name`.
+pub fn open_printer_properties(
+    owner_hwnd: Option<isize>,
+    printer_name: &str,
+    settings: &PrintSettings,
+    existing_devmode: Option<&[u8]>,
+) -> Result<Option<PrinterPropertiesResult>, String> {
+    #[cfg(windows)]
+    {
+        print_windows::open_printer_properties(owner_hwnd, printer_name, settings, existing_devmode)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (owner_hwnd, printer_name, settings, existing_devmode);
+        Err("Printer Properties is only supported on Windows".to_owned())
+    }
+}
+
+/// Submits an RGBA8 image print job to the selected OS printer (safe to run off the UI thread).
+pub fn print_image(job: PrintJob) -> Result<PrintJobOutcome, String> {
+    #[cfg(windows)]
+    {
+        print_windows::print_image(job)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = job;
+        Err("Printing is only supported on Windows".to_owned())
+    }
+}
+
+/// Converts a sub-rectangle of `RGBA8` pixels into bottom-up 4-byte-padded 24-bit BGR composited over white.
+pub fn rgba_subrect_to_bgr24(
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+    rect: SourcePixelRect,
+) -> Result<Vec<u8>, String> {
+    let _expected = validated_rgba_len(width, height, rgba)?;
+    if rect.width == 0
+        || rect.height == 0
+        || rect.x.saturating_add(rect.width) > width
+        || rect.y.saturating_add(rect.height) > height
+    {
+        return Err("print crop sub-rectangle is out of image bounds".to_owned());
+    }
+
+    let row_bytes = (rect.width as usize)
+        .checked_mul(3)
+        .ok_or_else(|| "print DIB row width overflow".to_owned())?;
+    let row_stride = (row_bytes + 3) & !3;
+    let total_size = row_stride
+        .checked_mul(rect.height as usize)
+        .ok_or_else(|| "print DIB byte size overflow".to_owned())?;
+    let mut bgr = Vec::with_capacity(total_size);
+
+    let padding = row_stride - row_bytes;
+    let src_w = width as usize;
+    let rx = rect.x as usize;
+    let rw = rect.width as usize;
+    let ry_start = rect.y as usize;
+    let ry_end = ry_start + rect.height as usize;
+
+    for y in (ry_start..ry_end).rev() {
+        let row_offset = (y * src_w + rx) * 4;
+        let src_row = &rgba[row_offset..row_offset + rw * 4];
+        for px in src_row.as_chunks::<4>().0 {
+            let a = u16::from(px[3]);
+            let inv = 255 - a;
+            let r = ((u16::from(px[0]) * a + 255 * inv + 127) / 255) as u8;
+            let g = ((u16::from(px[1]) * a + 255 * inv + 127) / 255) as u8;
+            let b = ((u16::from(px[2]) * a + 255 * inv + 127) / 255) as u8;
+            bgr.push(b);
+            bgr.push(g);
+            bgr.push(r);
+        }
+        bgr.extend(std::iter::repeat_n(0u8, padding));
+    }
+
+    Ok(bgr)
 }
 
 /// Applies an image file on disk as the current user's desktop wallpaper.
@@ -1080,5 +1211,34 @@ mod tests {
         assert_eq!(parse_windows_rgb("30 256 95"), None);
         assert_eq!(parse_windows_rgb("-1 0 0"), None);
         assert_eq!(parse_windows_rgb(""), None);
+    }
+
+    #[test]
+    fn rgba_subrect_to_bgr24_crops_pads_and_composites_over_white() {
+        use super::rgba_subrect_to_bgr24;
+        use crate::ops::SourcePixelRect;
+
+        // 3x2 RGBA image; crop right 2x2 subrect -> width 2 => 6 bytes/row padded to 8 bytes.
+        let rgba = vec![
+            1, 2, 3, 255, 10, 20, 30, 255, 255, 0, 0,
+            0, // row 0: [skip, (10,20,30), transparent->white]
+            4, 5, 6, 255, 0, 128, 255, 255, 0, 0, 0, 255, // row 1: [skip, (0,128,255), black]
+        ];
+        let bgr = rgba_subrect_to_bgr24(
+            3,
+            2,
+            &rgba,
+            SourcePixelRect {
+                x: 1,
+                y: 0,
+                width: 2,
+                height: 2,
+            },
+        )
+        .expect("subrect BGR24");
+        assert_eq!(bgr.len(), 16);
+        // Bottom-up: row 1 first, then row 0.
+        assert_eq!(&bgr[0..8], &[255, 128, 0, 0, 0, 0, 0, 0]);
+        assert_eq!(&bgr[8..16], &[30, 20, 10, 255, 255, 255, 0, 0]);
     }
 }

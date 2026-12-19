@@ -23,7 +23,7 @@ use winit::window::{Fullscreen, Window, WindowId};
 
 use crate::cache::{DEFAULT_CACHE_BUDGET_BYTES, ImageCache, SourceId};
 use crate::codec::OutputColorProfile;
-use crate::platform::{self, TouchpadPinchHook, WallpaperStyle};
+use crate::platform::{self, PrintJobOutcome, TouchpadPinchHook, WallpaperStyle};
 use crate::settings::{self, MonitorRect, Settings, clamp_window_rect_to_monitors};
 use crate::source::FolderSource;
 use crate::ui::{self, UiAction, UiState};
@@ -53,9 +53,11 @@ pub(crate) enum AppEvent {
     SourceOpened,
     OpenFileDialog,
     StartDragOut,
+    OpenPrinterProperties,
     ClipboardEncoded(Box<ClipboardEncodedResult>),
     AnimEncoded,
     WallpaperFinished(Result<WallpaperStyle, String>),
+    PrintFinished(Result<PrintJobOutcome, String>),
     FileOpFinished(Box<FileOpOutcome>),
     FolderWatchDirty(SourceId),
     FolderRescanned {
@@ -633,9 +635,11 @@ impl ApplicationHandler<AppEvent> for QuicklimeApp {
             AppEvent::SourceOpened => self.handle_source_opened(),
             AppEvent::OpenFileDialog => self.open_file_dialog(),
             AppEvent::StartDragOut => self.run_drag_out(),
+            AppEvent::OpenPrinterProperties => self.open_printer_properties(),
             AppEvent::ClipboardEncoded(result) => self.handle_clipboard_encoded(*result),
             AppEvent::AnimEncoded => self.handle_anim_encoded(),
             AppEvent::WallpaperFinished(outcome) => self.handle_wallpaper_finished(outcome),
+            AppEvent::PrintFinished(outcome) => self.handle_print_finished(outcome),
             AppEvent::FileOpFinished(outcome) => self.handle_file_op_finished(*outcome),
             AppEvent::FolderWatchDirty(source_id) => self.schedule_folder_rescan(source_id),
             AppEvent::FolderRescanned { source_id, result } => {

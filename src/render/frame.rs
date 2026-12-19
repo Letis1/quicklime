@@ -1908,6 +1908,169 @@ mod tests {
     }
 
     #[test]
+    fn headless_render_print_modal() {
+        use crate::ops::{
+            HorizontalAlign, PaperSize, PrintAlignment, PrintMarginsMm, PrintOrientation,
+            PrintScaleMode, PrintSettings, PrintUnit, VerticalAlign,
+        };
+        use crate::platform::PrinterInfo;
+        use crate::ui::{PrintModalState, build_wallpaper_preview_image};
+
+        let width = 1280u32;
+        let height = 800u32;
+        let img_w = 600u32;
+        let img_h = 400u32;
+
+        // Distinct framed test pattern: amber border, teal interior, coral center badge.
+        let mut rgba_img = Vec::with_capacity((img_w * img_h * 4) as usize);
+        for y in 0..img_h {
+            for x in 0..img_w {
+                if x < 26 || y < 26 || x >= img_w - 26 || y >= img_h - 26 {
+                    rgba_img.extend_from_slice(&[235, 165, 55, 255]);
+                } else if x.abs_diff(img_w / 2) < 56 && y.abs_diff(img_h / 2) < 56 {
+                    rgba_img.extend_from_slice(&[230, 80, 95, 255]);
+                } else {
+                    rgba_img.extend_from_slice(&[45, 175, 145, 255]);
+                }
+            }
+        }
+        let preview =
+            build_wallpaper_preview_image(img_w, img_h, rgba_img.clone()).expect("preview build");
+
+        let printers = vec![
+            PrinterInfo {
+                name: "Microsoft Print to PDF".to_owned(),
+                is_default: true,
+            },
+            PrinterInfo {
+                name: "Canon PIXMA Pro-200".to_owned(),
+                is_default: false,
+            },
+        ];
+
+        let render_case = |settings: PrintSettings, dump_name: &str| -> Vec<u8> {
+            let mut state = UiState {
+                source_label: Some(r"C:\Photos\Studio".to_owned()),
+                active_path: Some(PathBuf::from(r"C:\Photos\Studio\sunset_042.png")),
+                display_name: Some("sunset_042.png".to_owned()),
+                entry_index: 2,
+                entry_count: 15,
+                image_dimensions: Some((img_w, img_h)),
+                file_size: Some(1_240_500),
+                format_name: Some("PNG"),
+                print_modal: Some(PrintModalState::new(
+                    printers.clone(),
+                    settings,
+                    (img_w, img_h),
+                    "sunset_042.png".to_owned(),
+                    Some(preview.clone()),
+                )),
+                ..Default::default()
+            };
+            let (rgba, _) = render_offscreen_frame(
+                width,
+                height,
+                &mut state,
+                Some((img_w, img_h, &rgba_img)),
+                ViewportTransform::default(),
+            );
+            maybe_dump_png(dump_name, width, height, &rgba);
+            rgba
+        };
+
+        let rgba_fit = render_case(
+            PrintSettings {
+                printer_name: "Microsoft Print to PDF".to_owned(),
+                paper_size: PaperSize::A4,
+                orientation: PrintOrientation::Landscape,
+                margins_mm: PrintMarginsMm::uniform(12.7),
+                scale_mode: PrintScaleMode::Fit,
+                custom_scale_pct: 100.0,
+                source_dpi: 96.0,
+                alignment: PrintAlignment::CENTER,
+                copies: 1,
+                unit: PrintUnit::Millimeters,
+            },
+            "print_modal_fit_landscape",
+        );
+
+        let rgba_fill = render_case(
+            PrintSettings {
+                printer_name: "Microsoft Print to PDF".to_owned(),
+                paper_size: PaperSize::Letter,
+                orientation: PrintOrientation::Portrait,
+                margins_mm: PrintMarginsMm::uniform(6.35),
+                scale_mode: PrintScaleMode::Fill,
+                custom_scale_pct: 100.0,
+                source_dpi: 96.0,
+                alignment: PrintAlignment::CENTER,
+                copies: 2,
+                unit: PrintUnit::Inches,
+            },
+            "print_modal_fill_portrait",
+        );
+
+        let rgba_custom = render_case(
+            PrintSettings {
+                printer_name: "Canon PIXMA Pro-200".to_owned(),
+                paper_size: PaperSize::A4,
+                orientation: PrintOrientation::Portrait,
+                margins_mm: PrintMarginsMm::uniform(12.7),
+                scale_mode: PrintScaleMode::CustomScale,
+                custom_scale_pct: 60.0,
+                source_dpi: 96.0,
+                alignment: PrintAlignment::new(HorizontalAlign::Left, VerticalAlign::Top),
+                copies: 1,
+                unit: PrintUnit::Millimeters,
+            },
+            "print_modal_custom_scale",
+        );
+
+        // Inspect left preview stage region inside centered modal.
+        let count_matching = |rgba: &[u8], target: [u8; 3], tol: i16| -> usize {
+            let mut hits = 0usize;
+            for y in 180..620usize {
+                for x in 260..690usize {
+                    let i = (y * width as usize + x) * 4;
+                    if (i16::from(rgba[i]) - i16::from(target[0])).abs() <= tol
+                        && (i16::from(rgba[i + 1]) - i16::from(target[1])).abs() <= tol
+                        && (i16::from(rgba[i + 2]) - i16::from(target[2])).abs() <= tol
+                    {
+                        hits += 1;
+                    }
+                }
+            }
+            hits
+        };
+
+        let paper_white = [246u8, 247, 249];
+        let teal = [45u8, 175, 145];
+
+        let fit_paper = count_matching(&rgba_fit, paper_white, 10);
+        let fit_teal = count_matching(&rgba_fit, teal, 20);
+        let fill_teal = count_matching(&rgba_fill, teal, 20);
+        let custom_paper = count_matching(&rgba_custom, paper_white, 10);
+        let custom_teal = count_matching(&rgba_custom, teal, 20);
+
+        assert!(
+            fit_paper > 2000,
+            "expected visible white paper margins in Fit mode, got {fit_paper}"
+        );
+        assert!(
+            fit_teal > 4000,
+            "expected rendered preview image on paper in Fit mode, got {fit_teal}"
+        );
+        assert!(
+            fill_teal > custom_teal,
+            "Fill mode ({fill_teal}) should cover more image pixels than 60% CustomScale ({custom_teal})"
+        );
+        assert!(
+            custom_paper > fit_paper,
+            "60% CustomScale ({custom_paper}) should expose more white paper than Fit ({fit_paper})"
+        );
+    }
+
+    #[test]
     fn headless_color_adjust_gpu_matches_cpu_bake() {
         use crate::codec::DecodedFrame;
         use crate::ops::{ColorAdjustments, apply_color_adjustments_rgba};

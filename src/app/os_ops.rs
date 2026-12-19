@@ -9,10 +9,12 @@ use crate::codec::{
     encode_rgba_to_format, write_file_atomic,
 };
 use crate::ops::{
-    DeletedFileRecord, FileUndoStack, dirs_match, next_index_after_delete, validate_rename_filename,
+    DEFAULT_SOURCE_DPI, DeletedFileRecord, FileUndoStack, PrintOrientation, PrintSettings,
+    dirs_match, extract_dpi_from_metadata, next_index_after_delete, validate_rename_filename,
 };
 use crate::platform::{
-    self, ClipboardContent, DragOutOutcome, RecycleOutcome, RestoreError, WallpaperStyle,
+    self, ClipboardContent, DragOutOutcome, PrintJob, PrintJobOutcome, RecycleOutcome,
+    RestoreError, WallpaperStyle,
 };
 use crate::settings;
 use crate::source::folder::{MAX_ENCODED_FILE_BYTES, read_bytes_and_revision_with_limit};
@@ -21,7 +23,7 @@ use crate::source::{
     SUPPORTED_IMAGE_EXTENSIONS, is_archive_path,
 };
 use crate::ui::{
-    DeleteConfirmState, PermanentDeleteReason, RenameState, WallpaperModalState,
+    DeleteConfirmState, PermanentDeleteReason, PrintModalState, RenameState, WallpaperModalState,
     build_wallpaper_preview_image,
 };
 
@@ -92,6 +94,7 @@ pub(super) struct OsOpsState {
     pub(super) drag_temp_seq: u64,
     pub(super) last_drag_out: Option<(PathBuf, Instant)>,
     pub(super) last_wallpaper_style: Option<WallpaperStyle>,
+    pub(super) last_print_settings: Option<PrintSettings>,
 }
 
 impl OsOpsState {
@@ -105,6 +108,7 @@ impl OsOpsState {
             drag_temp_seq: 0,
             last_drag_out: None,
             last_wallpaper_style: None,
+            last_print_settings: None,
         }
     }
 }
@@ -116,6 +120,174 @@ impl QuicklimeApp {
 
     pub(super) fn request_drag_out(&self) {
         let _ = self.proxy.send_event(AppEvent::StartDragOut);
+    }
+
+    pub(super) fn request_open_printer_properties(&self) {
+        let _ = self.proxy.send_event(AppEvent::OpenPrinterProperties);
+    }
+
+    pub(super) fn open_print_dialog(&mut self) {
+        if self.ui_state.has_modal() {
+            return;
+        }
+        let Some((img_w, img_h, rgba)) = self.export_active_rgba() else {
+            self.ui_state
+                .show_toast("No image loaded", Duration::from_secs(2));
+            self.request_redraw();
+            return;
+        };
+
+        let printers = platform::enumerate_printers();
+        let mut settings = self.os_ops.last_print_settings.clone().unwrap_or_default();
+        settings.orientation = PrintOrientation::auto_for_image(img_w, img_h);
+        settings.copies = 1;
+        settings.source_dpi =
+            extract_dpi_from_metadata(&self.ui_state.image_metadata).unwrap_or(DEFAULT_SOURCE_DPI);
+
+        let printer_still_installed = !settings.printer_name.is_empty()
+            && printers
+                .iter()
+                .any(|p| p.name.eq_ignore_ascii_case(&settings.printer_name));
+        if !printer_still_installed {
+            settings.printer_name = printers
+                .iter()
+                .find(|p| p.is_default)
+                .or_else(|| printers.first())
+                .map(|p| p.name.clone())
+                .unwrap_or_default();
+        }
+
+        let document_name = self
+            .ui_state
+            .display_name
+            .clone()
+            .or_else(|| {
+                self.ui_state
+                    .active_path
+                    .as_deref()
+                    .and_then(|p| p.file_name())
+                    .and_then(|n| n.to_str())
+                    .map(ToOwned::to_owned)
+            })
+            .unwrap_or_else(|| "Quicklime Image".to_owned());
+
+        let preview_image = build_wallpaper_preview_image(img_w, img_h, rgba);
+        self.ui_state.print_modal = Some(PrintModalState::new(
+            printers,
+            settings,
+            (img_w, img_h),
+            document_name,
+            preview_image,
+        ));
+        self.request_redraw();
+    }
+
+    pub(super) fn open_printer_properties(&mut self) {
+        let Some((printer_name, settings, existing_devmode)) =
+            self.ui_state.print_modal.as_ref().map(|m| {
+                (
+                    m.settings.printer_name.clone(),
+                    m.settings.clone(),
+                    m.custom_devmode.clone(),
+                )
+            })
+        else {
+            return;
+        };
+
+        let res = platform::open_printer_properties(
+            self.owner_hwnd(),
+            &printer_name,
+            &settings,
+            existing_devmode.as_deref(),
+        );
+        if let Some(modal) = &mut self.ui_state.print_modal {
+            match res {
+                Ok(Some(updated)) => {
+                    modal.custom_devmode = Some(updated.devmode);
+                    if let Some(ori) = updated.orientation {
+                        modal.settings.orientation = ori;
+                    }
+                    if let Some(paper) = updated.paper_size {
+                        modal.settings.paper_size = paper;
+                    }
+                    if let Some(copies) = updated.copies {
+                        modal.settings.copies = copies;
+                    }
+                    modal.error_message = None;
+                }
+                Ok(None) => {}
+                Err(err) => {
+                    modal.error_message = Some(err);
+                }
+            }
+        }
+        self.request_redraw();
+    }
+
+    pub(super) fn submit_print_from_modal(&mut self) {
+        let Some(modal) = self.ui_state.print_modal.take() else {
+            return;
+        };
+        if modal.settings.printer_name.trim().is_empty() {
+            self.ui_state.print_modal = Some(modal);
+            self.ui_state
+                .show_toast("No printer selected", Duration::from_secs(3));
+            self.request_redraw();
+            return;
+        }
+        let Some((width, height, rgba)) = self.export_active_rgba() else {
+            self.ui_state
+                .show_toast("No image loaded", Duration::from_secs(2));
+            self.request_redraw();
+            return;
+        };
+
+        self.os_ops.last_print_settings = Some(modal.settings.clone());
+        let job = PrintJob {
+            document_name: modal.document_name,
+            width,
+            height,
+            rgba,
+            settings: modal.settings,
+            devmode: modal.custom_devmode,
+        };
+        self.request_redraw();
+
+        let proxy = self.proxy.clone();
+        if let Err(err) = std::thread::Builder::new()
+            .name("quicklime-print".to_owned())
+            .spawn(move || {
+                let outcome = platform::print_image(job);
+                let _ = proxy.send_event(AppEvent::PrintFinished(outcome));
+            })
+        {
+            self.ui_state
+                .show_toast(format!("Print failed: {err}"), Duration::from_secs(3));
+            self.request_redraw();
+        }
+    }
+
+    pub(super) fn handle_print_finished(&mut self, outcome: Result<PrintJobOutcome, String>) {
+        match outcome {
+            Ok(PrintJobOutcome::Submitted {
+                printer_name,
+                copies,
+            }) => {
+                let msg = if copies > 1 {
+                    format!("Sent {copies} copies to {printer_name}")
+                } else {
+                    format!("Sent to {printer_name}")
+                };
+                self.ui_state.show_toast(msg, Duration::from_secs(2));
+            }
+            Ok(PrintJobOutcome::Cancelled) => {}
+            Err(err) => {
+                self.ui_state
+                    .show_toast(format!("Print failed: {err}"), Duration::from_secs(4));
+            }
+        }
+        self.request_redraw();
     }
 
     pub(super) fn open_wallpaper_dialog(&mut self) {

@@ -33,6 +33,13 @@ impl QuicklimeApp {
                     self.ui_state.wallpaper_modal = None;
                     self.request_redraw();
                 }
+                UiAction::OpenPrintDialog => self.open_print_dialog(),
+                UiAction::OpenPrinterProperties => self.request_open_printer_properties(),
+                UiAction::SubmitPrint => self.submit_print_from_modal(),
+                UiAction::CancelPrintDialog => {
+                    self.ui_state.print_modal = None;
+                    self.request_redraw();
+                }
                 UiAction::CopyImage => self.copy_active_image_to_clipboard(),
                 UiAction::PasteImage => self.paste_from_clipboard(),
                 UiAction::StartDragOut => self.request_drag_out(),
@@ -604,6 +611,10 @@ impl QuicklimeApp {
             }
             'v' if !key_event.repeat && !ctrl && !alt && !shift => {
                 self.apply_orientation_edit("Flipped Vertical", CropTransform::FlipVertical);
+                true
+            }
+            'p' if !key_event.repeat && ctrl && !alt && !shift => {
+                self.open_print_dialog();
                 true
             }
             'p' if !key_event.repeat && !ctrl && !alt => {

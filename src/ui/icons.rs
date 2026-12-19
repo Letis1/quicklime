@@ -45,6 +45,7 @@ pub enum Icon {
     Save,
     Swap,
     Sliders,
+    Printer,
 }
 
 const ELEVATED_BG: Color32 = Color32::from_rgb(35, 38, 46);
@@ -168,6 +169,9 @@ fn icon_svg(icon: Icon) -> &'static str {
         }
         Icon::Sliders => {
             r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><line x1="4" y1="6" x2="7.5" y2="6"/><line x1="12.5" y1="6" x2="20" y2="6"/><circle cx="10" cy="6" r="2.2"/><line x1="4" y1="12" x2="13.5" y2="12"/><line x1="18.5" y1="12" x2="20" y2="12"/><circle cx="16" cy="12" r="2.2"/><line x1="4" y1="18" x2="5.5" y2="18"/><line x1="10.5" y1="18" x2="20" y2="18"/><circle cx="8" cy="18" r="2.2"/></svg>"##
+        }
+        Icon::Printer => {
+            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M7 9V4h10v5"/><path d="M6 17H4.5A1.5 1.5 0 0 1 3 15.5v-5A1.5 1.5 0 0 1 4.5 9h15a1.5 1.5 0 0 1 1.5 1.5v5a1.5 1.5 0 0 1-1.5 1.5H18"/><rect x="7" y="14" width="10" height="6" rx="1"/><circle cx="17.5" cy="12" r="0.8" fill="#ffffff" stroke="none"/></svg>"##
         }
     }
 }
