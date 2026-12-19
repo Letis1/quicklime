@@ -1,4 +1,5 @@
 pub mod edit;
+pub mod filters;
 pub mod print;
 
 use std::path::{Path, PathBuf};
@@ -14,6 +15,13 @@ pub use edit::{
 };
 #[allow(unused_imports)]
 pub use edit::{AnimResize, apply_color_adjustments_rgb};
+#[allow(unused_imports)]
+pub use filters::{
+    QuickFilter, SpatialFilter, SpatialFilterKind, apply_auto_contrast_rgba,
+    apply_auto_levels_rgba, apply_negative_rgba, apply_quick_filter_rgba, apply_sepia_rgba,
+    apply_spatial_filter_rgba, bake_spatial_filter_rgba_in_place, compute_auto_contrast_bounds,
+    compute_auto_levels_bounds, gaussian_kernel_weights,
+};
 #[allow(unused_imports)]
 pub use print::{
     DEFAULT_SOURCE_DPI, DevicePixelRect, HorizontalAlign, MAX_CUSTOM_SCALE_PCT, MAX_MARGIN_MM,

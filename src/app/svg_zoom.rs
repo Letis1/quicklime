@@ -222,7 +222,10 @@ impl SvgZoomState {
 
 impl QuicklimeApp {
     fn active_svg_source(&self) -> Option<Arc<SvgVectorSource>> {
-        if self.ui_state.crop.is_some() || self.ui_state.censor.is_some() {
+        if self.ui_state.crop.is_some()
+            || self.ui_state.censor.is_some()
+            || self.ui_state.filter_panel.is_some()
+        {
             return None;
         }
         if self

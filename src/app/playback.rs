@@ -196,6 +196,7 @@ impl QuicklimeApp {
         self.ui_state.censor = None;
         self.ui_state.color_adjust = None;
         self.close_save_panel(true);
+        self.clear_filter_panel();
         self.ui_state.resize_modal = None;
         self.ui_state.wallpaper_modal = None;
         self.ui_state.image_metadata = ImageMetadata::default();
@@ -228,6 +229,7 @@ impl QuicklimeApp {
         self.ui_state.censor = None;
         self.ui_state.color_adjust = None;
         self.close_save_panel(true);
+        self.clear_filter_panel();
         self.ui_state.resize_modal = None;
         self.ui_state.wallpaper_modal = None;
         self.sync_anim_seeking_ui();

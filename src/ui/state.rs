@@ -8,7 +8,7 @@ use egui::{Pos2, Vec2};
 use crate::codec::{AnimatedFormat, ImageMetadata, SaveFormat, SaveOptions};
 use crate::ops::{
     CensorMode, ColorAdjustments, CropAspectPreset, CropHandle, CropRect, PrintSettings,
-    ResizeFilter,
+    QuickFilter, ResizeFilter, SpatialFilter,
 };
 use crate::platform::{FileSystemMeta, PrinterInfo, WallpaperStyle, WindowsIntegrationStatus};
 use crate::render::ZoomMode;
@@ -31,6 +31,8 @@ pub enum UiAction {
     ZoomActual,
     ToggleSmooth,
     ApplyMonochrome,
+    ApplyQuickFilter(QuickFilter),
+    AutoFillLevels,
     OpenWallpaperDialog,
     SetWallpaper(WallpaperStyle),
     CancelWallpaperDialog,
@@ -81,6 +83,9 @@ pub enum UiAction {
     ToggleColorAdjustMode,
     ApplyColorAdjust,
     CancelColorAdjust,
+    ToggleFilterPanel,
+    ApplySpatialFilter,
+    CancelFilterPanel,
     RotateCw,
     RotateCcw,
     Rotate180,
@@ -270,6 +275,13 @@ impl SavePanelState {
     pub fn output_filename(&self) -> String {
         format!("{}.{}", self.default_stem, self.format.extension())
     }
+}
+
+/// Interactive non-occluding Filters panel state for live GPU blur, sharpen, edge, and emboss.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct FilterUiState {
+    pub active: Option<SpatialFilter>,
+    pub compare_original: bool,
 }
 
 /// Modal prompt state for resizing the active image.
@@ -477,6 +489,7 @@ pub struct UiState {
     pub censor: Option<CensorUiState>,
     pub color_adjust: Option<ColorAdjustUiState>,
     pub save_panel: Option<SavePanelState>,
+    pub filter_panel: Option<FilterUiState>,
     pub opening_label: Option<String>,
     pub loading: bool,
     pub error_title: Option<String>,
@@ -551,6 +564,7 @@ impl Default for UiState {
             censor: None,
             color_adjust: None,
             save_panel: None,
+            filter_panel: None,
             opening_label: None,
             loading: false,
             error_title: None,

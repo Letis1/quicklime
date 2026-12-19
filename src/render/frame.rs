@@ -2134,6 +2134,25 @@ mod tests {
                 },
             ),
             (
+                "levels",
+                ColorAdjustments {
+                    levels_in_black: 24.0,
+                    levels_midtone: 1.45,
+                    levels_in_white: 220.0,
+                    levels_out_black: 15.0,
+                    levels_out_white: 240.0,
+                    ..ColorAdjustments::IDENTITY
+                },
+            ),
+            (
+                "levels_inverted_output",
+                ColorAdjustments {
+                    levels_out_black: 240.0,
+                    levels_out_white: 20.0,
+                    ..ColorAdjustments::IDENTITY
+                },
+            ),
+            (
                 "combined",
                 ColorAdjustments {
                     brightness: -8.0,
@@ -2144,6 +2163,11 @@ mod tests {
                     red: 12.0,
                     green: 6.0,
                     blue: -10.0,
+                    levels_in_black: 16.0,
+                    levels_midtone: 1.2,
+                    levels_in_white: 236.0,
+                    levels_out_black: 8.0,
+                    levels_out_white: 248.0,
                 },
             ),
         ];
@@ -2169,6 +2193,7 @@ mod tests {
                     smooth: true,
                     monochrome: false,
                     color_adjust: adj,
+                    spatial_filter: None,
                 },
             );
             assert_eq!(vp_rect.width, vp_w);
@@ -2245,6 +2270,11 @@ mod tests {
             red: 15.0,
             green: -5.0,
             blue: 10.0,
+            levels_in_black: 18.0,
+            levels_midtone: 1.30,
+            levels_in_white: 235.0,
+            levels_out_black: 8.0,
+            levels_out_white: 248.0,
         };
 
         let mut baseline_state = UiState {
@@ -2452,6 +2482,258 @@ mod tests {
         );
         maybe_dump_png("save_preview_webp_anim", width, height, &rgba_webp);
         assert_eq!(rect_webp.width, rect_jpeg.width);
+    }
+
+    #[test]
+    fn headless_spatial_filters_gpu_matches_cpu_bake() {
+        use std::time::Duration;
+
+        use crate::codec::DecodedFrame;
+        use crate::ops::{SpatialFilter, apply_spatial_filter_rgba};
+        use crate::render::ZoomMode;
+
+        let vp_w = 64u32;
+        let vp_h = 64u32;
+        let img_w = 24u32;
+        let img_h = 16u32;
+
+        // Sharp step edges, color blocks, gradient, and transparent strip for full spatial parity.
+        let mut rgba_img = Vec::with_capacity((img_w * img_h * 4) as usize);
+        for y in 0..img_h {
+            for x in 0..img_w {
+                let px = if x >= img_w - 2 {
+                    [200, 100, 50, 0]
+                } else if x < 8 && y < 8 {
+                    [220, 60, 45, 255]
+                } else if (8..16).contains(&x) && y < 8 {
+                    [45, 195, 85, 255]
+                } else if y >= 8 && x < 12 {
+                    [40, 100, 225, 255]
+                } else {
+                    let g = (40 + x * 8).min(240) as u8;
+                    [g, g, g, 255]
+                };
+                rgba_img.extend_from_slice(&px);
+            }
+        }
+        let src_frame = DecodedFrame {
+            width: img_w,
+            height: img_h,
+            rgba: rgba_img.clone(),
+            delay: Duration::ZERO,
+        };
+
+        let cases = [
+            ("gaussian_blur", SpatialFilter::GaussianBlur { radius: 3.0 }),
+            (
+                "unsharp_mask",
+                SpatialFilter::UnsharpMask {
+                    amount: 140.0,
+                    radius: 2.0,
+                    threshold: 6,
+                },
+            ),
+            (
+                "edge_luma",
+                SpatialFilter::EdgeDetect {
+                    strength: 1.2,
+                    blend: 100.0,
+                    color: false,
+                },
+            ),
+            (
+                "edge_color",
+                SpatialFilter::EdgeDetect {
+                    strength: 1.0,
+                    blend: 75.0,
+                    color: true,
+                },
+            ),
+            (
+                "emboss",
+                SpatialFilter::Emboss {
+                    strength: 1.4,
+                    angle_deg: 135.0,
+                    blend: 100.0,
+                },
+            ),
+        ];
+
+        for (label, filter) in cases {
+            let cpu_baked = apply_spatial_filter_rgba(&src_frame, filter).expect("cpu bake");
+
+            let mut state = UiState {
+                fullscreen: true,
+                active_path: Some(PathBuf::from("spatial_parity.png")),
+                image_dimensions: Some((img_w, img_h)),
+                zoom_mode: ZoomMode::ActualSize,
+                ..Default::default()
+            };
+            let (gpu_rgba, vp_rect) = render_offscreen_frame(
+                vp_w,
+                vp_h,
+                &mut state,
+                Some((img_w, img_h, &rgba_img)),
+                ViewportTransform {
+                    zoom: 1.0,
+                    pan_offset: [0.0, 0.0],
+                    smooth: true,
+                    monochrome: false,
+                    spatial_filter: Some(filter),
+                    ..ViewportTransform::default()
+                },
+            );
+            assert_eq!(vp_rect.width, vp_w);
+            assert_eq!(vp_rect.height, vp_h);
+
+            let ox = (vp_w - img_w) / 2;
+            let oy = (vp_h - img_h) / 2;
+            for y in 0..img_h {
+                for x in 0..img_w {
+                    let src_i = ((y * img_w + x) * 4) as usize;
+                    let gpu_i = (((oy + y) * vp_w + (ox + x)) * 4) as usize;
+                    let baked_a = cpu_baked.rgba[src_i + 3];
+                    if baked_a < 255 {
+                        continue;
+                    }
+                    for ch in 0..3 {
+                        let diff = gpu_rgba[gpu_i + ch].abs_diff(cpu_baked.rgba[src_i + ch]);
+                        assert!(
+                            diff <= 2,
+                            "{label}: GPU vs CPU mismatch at ({x},{y}) ch {ch}: gpu={} cpu={}",
+                            gpu_rgba[gpu_i + ch],
+                            cpu_baked.rgba[src_i + ch]
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn headless_render_filter_panel_and_effects() {
+        use crate::ops::SpatialFilter;
+        use crate::render::ZoomMode;
+        use crate::ui::FilterUiState;
+
+        let width = 1280u32;
+        let height = 800u32;
+        let img_w = 480u32;
+        let img_h = 320u32;
+
+        // Geometric test scene with sharp edges, checker details, and color gradients.
+        let mut rgba_img = Vec::with_capacity((img_w * img_h * 4) as usize);
+        for y in 0..img_h {
+            for x in 0..img_w {
+                let cx = x as i32 - (img_w as i32) / 2;
+                let cy = y as i32 - (img_h as i32) / 2;
+                let dist_sq = cx * cx + cy * cy;
+                let (r, g, b) = if dist_sq < 56 * 56 {
+                    if ((x / 12) + (y / 12)) % 2 == 0 {
+                        (235, 95, 72)
+                    } else {
+                        (245, 200, 88)
+                    }
+                } else if x.abs_diff(img_w / 2) < 120 && y.abs_diff(img_h / 2) < 88 {
+                    (46, 132, 198)
+                } else {
+                    (
+                        ((x * 180) / img_w + 30) as u8,
+                        ((y * 170) / img_h + 35) as u8,
+                        (((img_w - x) * 160) / img_w + 45) as u8,
+                    )
+                };
+                rgba_img.extend_from_slice(&[r, g, b, 255]);
+            }
+        }
+
+        let make_state = |active: Option<SpatialFilter>| UiState {
+            source_label: Some(r"C:\Photos\Studio".to_owned()),
+            active_path: Some(PathBuf::from(r"C:\Photos\Studio\DSC_1084.png")),
+            display_name: Some("DSC_1084.png".to_owned()),
+            entry_index: 1,
+            entry_count: 16,
+            image_dimensions: Some((img_w, img_h)),
+            file_size: Some(612_400),
+            format_name: Some("PNG"),
+            zoom_mode: ZoomMode::ShrinkToFit,
+            zoom_percent: 100.0,
+            filter_panel: active.map(|f| FilterUiState {
+                active: Some(f),
+                compare_original: false,
+            }),
+            ..Default::default()
+        };
+
+        let mut base_state = make_state(None);
+        let (rgba_base, rect_base) = render_offscreen_frame(
+            width,
+            height,
+            &mut base_state,
+            Some((img_w, img_h, &rgba_img)),
+            ViewportTransform::default(),
+        );
+
+        let previews = [
+            (
+                "filters_panel_blur",
+                SpatialFilter::GaussianBlur { radius: 4.5 },
+            ),
+            (
+                "filters_panel_sharpen",
+                SpatialFilter::UnsharpMask {
+                    amount: 160.0,
+                    radius: 2.0,
+                    threshold: 0,
+                },
+            ),
+            (
+                "filters_panel_edge",
+                SpatialFilter::EdgeDetect {
+                    strength: 1.3,
+                    blend: 100.0,
+                    color: false,
+                },
+            ),
+            (
+                "filters_panel_emboss",
+                SpatialFilter::Emboss {
+                    strength: 1.5,
+                    angle_deg: 135.0,
+                    blend: 100.0,
+                },
+            ),
+        ];
+
+        for (dump_name, filter) in previews {
+            let mut state = make_state(Some(filter));
+            let (rgba, rect) = render_offscreen_frame(
+                width,
+                height,
+                &mut state,
+                Some((img_w, img_h, &rgba_img)),
+                ViewportTransform {
+                    spatial_filter: Some(filter),
+                    ..ViewportTransform::default()
+                },
+            );
+            maybe_dump_png(dump_name, width, height, &rgba);
+            assert!(
+                rect.width < rect_base.width && rect.width >= width - 320,
+                "{dump_name}: expected right Filters panel to reserve space outside central_rect, got {rect:?} vs {rect_base:?}"
+            );
+            let cx_base = rect_base.x + rect_base.width / 2;
+            let cy_base = rect_base.y + rect_base.height / 2;
+            let cx = rect.x + rect.width / 2;
+            let cy = rect.y + rect.height / 2;
+            let idx_base = ((cy_base * width + cx_base) * 4) as usize;
+            let idx = ((cy * width + cx) * 4) as usize;
+            assert_ne!(
+                &rgba[idx..idx + 3],
+                &rgba_base[idx_base..idx_base + 3],
+                "{dump_name}: expected live GPU filter to visibly change viewport pixels"
+            );
+        }
     }
 
     #[test]

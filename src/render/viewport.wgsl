@@ -11,6 +11,8 @@ struct ViewportUniforms {
     _pad: f32,
     color_tone: vec4<f32>,
     color_balance: vec4<f32>,
+    levels_in: vec4<f32>,
+    levels_out: vec4<f32>,
 }
 
 @group(0) @binding(0)
@@ -265,6 +267,25 @@ fn apply_color_adjustments(sample: vec4<f32>) -> vec4<f32> {
     }
     let straight_lin = clamp(sample.rgb / sample.a, vec3<f32>(0.0), vec3<f32>(1.0));
     var c = linear_to_srgb(straight_lin);
+
+    // Input/midtone/output Levels mapping.
+    c = clamp(
+        (c - vec3<f32>(uniforms.levels_in.x)) * uniforms.levels_in.y,
+        vec3<f32>(0.0),
+        vec3<f32>(1.0),
+    );
+    if abs(uniforms.levels_in.z - 1.0) > 1e-5 {
+        c = vec3<f32>(
+            gamma_ch(c.r, uniforms.levels_in.z),
+            gamma_ch(c.g, uniforms.levels_in.z),
+            gamma_ch(c.b, uniforms.levels_in.z),
+        );
+    }
+    c = clamp(
+        vec3<f32>(uniforms.levels_in.w) + c * uniforms.levels_out.x,
+        vec3<f32>(0.0),
+        vec3<f32>(1.0),
+    );
 
     c = clamp(
         (c - vec3<f32>(0.5)) * uniforms.color_tone.y + vec3<f32>(0.5 + uniforms.color_tone.x),

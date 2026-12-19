@@ -481,6 +481,7 @@ impl QuicklimeApp {
         options: SaveOptions,
     ) {
         self.ui_state.color_adjust = None;
+        self.clear_filter_panel();
         if let Some(censor) = self.ui_state.censor.take() {
             self.edit.last_censor_mode = censor.mode;
             self.edit.last_censor_strength = censor.strength;

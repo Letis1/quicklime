@@ -6,7 +6,7 @@ use std::time::Duration;
 use bytemuck::{Pod, Zeroable};
 
 use crate::codec::DecodedFrame;
-use crate::ops::ColorAdjustments;
+use crate::ops::{ColorAdjustments, SpatialFilter, gaussian_kernel_weights};
 
 pub const MIN_ZOOM: f32 = 0.02;
 pub const MAX_ZOOM: f32 = 64.0;
@@ -58,6 +58,7 @@ pub struct ViewportTransform {
     pub smooth: bool,
     pub monochrome: bool,
     pub color_adjust: ColorAdjustments,
+    pub spatial_filter: Option<SpatialFilter>,
 }
 
 impl Default for ViewportTransform {
@@ -68,6 +69,7 @@ impl Default for ViewportTransform {
             smooth: true,
             monochrome: false,
             color_adjust: ColorAdjustments::IDENTITY,
+            spatial_filter: None,
         }
     }
 }
@@ -571,6 +573,29 @@ struct ViewportUniforms {
     _pad: f32,
     color_tone: [f32; 4],
     color_balance: [f32; 4],
+    levels_in: [f32; 4],
+    levels_out: [f32; 4],
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Pod, Zeroable)]
+struct FilterUniforms {
+    mode: u32,
+    kernel_radius: u32,
+    flags: u32,
+    _pad: u32,
+    params: [f32; 4],
+    weights: [[f32; 4]; 8],
+}
+
+struct FilteredPreview {
+    tex_size: [u32; 2],
+    mip_count: u32,
+    source_generation: u64,
+    applied_filter: Option<SpatialFilter>,
+    temp_texture: wgpu::Texture,
+    output_texture: wgpu::Texture,
+    viewport_bind_group: wgpu::BindGroup,
 }
 
 struct CachedGpuTile {
@@ -681,6 +706,11 @@ pub struct ViewportRenderer {
     bind_group_layout: wgpu::BindGroupLayout,
     mipmap_pipeline: wgpu::RenderPipeline,
     mipmap_bind_group_layout: wgpu::BindGroupLayout,
+    filter_pipeline_f16: wgpu::RenderPipeline,
+    filter_pipeline_srgb: wgpu::RenderPipeline,
+    filter_bind_group_layout: wgpu::BindGroupLayout,
+    filter_uniform_h: wgpu::Buffer,
+    filter_uniform_v: wgpu::Buffer,
     uniform_buffer: wgpu::Buffer,
     linear_sampler: wgpu::Sampler,
     nearest_sampler: wgpu::Sampler,
@@ -689,6 +719,8 @@ pub struct ViewportRenderer {
     texture_size: [u32; 2],
     image_size: [u32; 2],
     has_image: bool,
+    source_generation: u64,
+    filtered_preview: Option<FilteredPreview>,
     tiled: Option<TiledImageState>,
     vector_detail: Option<VectorDetailLayer>,
     overlay_patch: Option<OverlayPatch>,
@@ -827,6 +859,96 @@ impl ViewportRenderer {
             cache: None,
         });
 
+        let filter_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("filter_shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("filter.wgsl").into()),
+        });
+        let filter_bind_group_layout =
+            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: Some("filter_bind_group_layout"),
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 2,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                ],
+            });
+        let filter_pipeline_layout =
+            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: Some("filter_pipeline_layout"),
+                bind_group_layouts: &[Some(&filter_bind_group_layout)],
+                immediate_size: 0,
+            });
+        let create_filter_pipeline = |label: &str, target_fmt: wgpu::TextureFormat| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&filter_pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &filter_shader,
+                    entry_point: Some("vs_filter"),
+                    buffers: &[],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &filter_shader,
+                    entry_point: Some("fs_filter"),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: target_fmt,
+                        blend: Some(wgpu::BlendState::REPLACE),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                }),
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        let filter_pipeline_f16 =
+            create_filter_pipeline("filter_pipeline_f16", wgpu::TextureFormat::Rgba16Float);
+        let filter_pipeline_srgb =
+            create_filter_pipeline("filter_pipeline_srgb", wgpu::TextureFormat::Rgba8UnormSrgb);
+        let filter_uniform_h = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("filter_uniforms_h"),
+            size: std::mem::size_of::<FilterUniforms>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let filter_uniform_v = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("filter_uniforms_v"),
+            size: std::mem::size_of::<FilterUniforms>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+
         let uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("viewport_uniforms"),
             size: std::mem::size_of::<ViewportUniforms>() as u64,
@@ -869,6 +991,11 @@ impl ViewportRenderer {
             bind_group_layout,
             mipmap_pipeline,
             mipmap_bind_group_layout,
+            filter_pipeline_f16,
+            filter_pipeline_srgb,
+            filter_bind_group_layout,
+            filter_uniform_h,
+            filter_uniform_v,
             uniform_buffer,
             linear_sampler,
             nearest_sampler,
@@ -877,6 +1004,8 @@ impl ViewportRenderer {
             texture_size: [1, 1],
             image_size: [1, 1],
             has_image: false,
+            source_generation: 0,
+            filtered_preview: None,
             tiled: None,
             vector_detail: None,
             overlay_patch: None,
@@ -1013,6 +1142,8 @@ impl ViewportRenderer {
             self.texture_size = [tex_w, tex_h];
             self.image_size = [width, height];
             self.has_image = true;
+            self.source_generation = self.source_generation.wrapping_add(1);
+            self.filtered_preview = None;
             self.tiled = None;
             self.overview_scale = 1.0;
             return Ok(None);
@@ -1083,6 +1214,8 @@ impl ViewportRenderer {
         });
         self.image_size = [width, height];
         self.has_image = true;
+        self.source_generation = self.source_generation.wrapping_add(1);
+        self.filtered_preview = None;
         Ok(None)
     }
 
@@ -1231,6 +1364,7 @@ impl ViewportRenderer {
                 queue.submit(std::iter::once(encoder.finish()));
             }
             self.image_size = [width, height];
+            self.source_generation = self.source_generation.wrapping_add(1);
             return Ok(None);
         }
 
@@ -1240,6 +1374,8 @@ impl ViewportRenderer {
     /// Marks the viewport as empty so only the backdrop is rendered.
     pub fn clear_image(&mut self) {
         self.has_image = false;
+        self.source_generation = self.source_generation.wrapping_add(1);
+        self.filtered_preview = None;
         self.tiled = None;
         self.vector_detail = None;
         self.overlay_patch = None;
@@ -1335,6 +1471,11 @@ impl ViewportRenderer {
             bind_group,
         });
         Ok(())
+    }
+
+    /// Releases cached GPU spatial filter preview textures when leaving Filter mode.
+    pub fn clear_filtered_preview(&mut self) {
+        self.filtered_preview = None;
     }
 
     /// Returns whether a live GPU overlay patch is currently active.
@@ -1466,6 +1607,389 @@ impl ViewportRenderer {
         );
     }
 
+    fn pack_filter_weights(weights: [f32; 32]) -> [[f32; 4]; 8] {
+        std::array::from_fn(|i| {
+            [
+                weights[i * 4],
+                weights[i * 4 + 1],
+                weights[i * 4 + 2],
+                weights[i * 4 + 3],
+            ]
+        })
+    }
+
+    fn ensure_filtered_preview(
+        &mut self,
+        device: &wgpu::Device,
+        encoder: &mut wgpu::CommandEncoder,
+        queue: &wgpu::Queue,
+        filter: SpatialFilter,
+    ) -> bool {
+        let Some(src_tex) = &self.active_texture else {
+            return false;
+        };
+        let [tex_w, tex_h] = self.texture_size;
+        if tex_w == 0 || tex_h == 0 {
+            return false;
+        }
+        let mip_count = tex_w.max(tex_h).ilog2() + 1;
+
+        let needs_alloc = self
+            .filtered_preview
+            .as_ref()
+            .is_none_or(|p| p.tex_size != [tex_w, tex_h] || p.mip_count != mip_count);
+        if needs_alloc {
+            let size = wgpu::Extent3d {
+                width: tex_w,
+                height: tex_h,
+                depth_or_array_layers: 1,
+            };
+            let temp_texture = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("viewport_filter_temp_f16"),
+                size,
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba16Float,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            });
+            let output_texture = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("viewport_filter_output_srgb"),
+                size,
+                mip_level_count: mip_count,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8UnormSrgb,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                    | wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            });
+            let output_full_view =
+                output_texture.create_view(&wgpu::TextureViewDescriptor::default());
+            let viewport_bind_group = Self::create_bind_group(
+                device,
+                &self.bind_group_layout,
+                &self.uniform_buffer,
+                &output_full_view,
+                &self.linear_sampler,
+                &self.nearest_sampler,
+            );
+            self.filtered_preview = Some(FilteredPreview {
+                tex_size: [tex_w, tex_h],
+                mip_count,
+                source_generation: u64::MAX,
+                applied_filter: None,
+                temp_texture,
+                output_texture,
+                viewport_bind_group,
+            });
+        }
+
+        let preview = self
+            .filtered_preview
+            .as_mut()
+            .expect("filtered_preview allocated above");
+        if preview.source_generation == self.source_generation
+            && preview.applied_filter == Some(filter)
+        {
+            return true;
+        }
+
+        let src_mip0 = src_tex.create_view(&wgpu::TextureViewDescriptor {
+            label: Some("filter_src_mip0"),
+            base_mip_level: 0,
+            mip_level_count: Some(1),
+            ..Default::default()
+        });
+        let temp_view = preview
+            .temp_texture
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let out_mip0 = preview
+            .output_texture
+            .create_view(&wgpu::TextureViewDescriptor {
+                label: Some("filter_out_mip0"),
+                base_mip_level: 0,
+                mip_level_count: Some(1),
+                ..Default::default()
+            });
+
+        let run_pass = |encoder: &mut wgpu::CommandEncoder,
+                        pipeline: &wgpu::RenderPipeline,
+                        target: &wgpu::TextureView,
+                        bg: &wgpu::BindGroup,
+                        label: &str| {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some(label),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: target,
+                    depth_slice: None,
+                    resolve_target: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_pipeline(pipeline);
+            pass.set_bind_group(0, bg, &[]);
+            pass.draw(0..3, 0..1);
+        };
+
+        match filter {
+            SpatialFilter::GaussianBlur { radius } => {
+                let (half, raw_weights) = gaussian_kernel_weights(radius);
+                let weights = Self::pack_filter_weights(raw_weights);
+                let u_h = FilterUniforms {
+                    mode: 1,
+                    kernel_radius: half as u32,
+                    flags: 0,
+                    _pad: 0,
+                    params: [0.0; 4],
+                    weights,
+                };
+                let u_v = FilterUniforms {
+                    mode: 2,
+                    kernel_radius: half as u32,
+                    flags: 0,
+                    _pad: 0,
+                    params: [0.0; 4],
+                    weights,
+                };
+                queue.write_buffer(&self.filter_uniform_h, 0, bytemuck::bytes_of(&u_h));
+                queue.write_buffer(&self.filter_uniform_v, 0, bytemuck::bytes_of(&u_v));
+
+                let bg_h = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("filter_bg_h"),
+                    layout: &self.filter_bind_group_layout,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: self.filter_uniform_h.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::TextureView(&src_mip0),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: wgpu::BindingResource::TextureView(&src_mip0),
+                        },
+                    ],
+                });
+                let bg_v = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("filter_bg_v"),
+                    layout: &self.filter_bind_group_layout,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: self.filter_uniform_v.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::TextureView(&temp_view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: wgpu::BindingResource::TextureView(&src_mip0),
+                        },
+                    ],
+                });
+                run_pass(
+                    encoder,
+                    &self.filter_pipeline_f16,
+                    &temp_view,
+                    &bg_h,
+                    "filter_blur_h_pass",
+                );
+                run_pass(
+                    encoder,
+                    &self.filter_pipeline_srgb,
+                    &out_mip0,
+                    &bg_v,
+                    "filter_blur_v_pass",
+                );
+            }
+            SpatialFilter::UnsharpMask {
+                amount,
+                radius,
+                threshold,
+            } => {
+                let (half, raw_weights) = gaussian_kernel_weights(radius);
+                let weights = Self::pack_filter_weights(raw_weights);
+                let u_h = FilterUniforms {
+                    mode: 1,
+                    kernel_radius: half as u32,
+                    flags: 0,
+                    _pad: 0,
+                    params: [0.0; 4],
+                    weights,
+                };
+                let u_v = FilterUniforms {
+                    mode: 3,
+                    kernel_radius: half as u32,
+                    flags: 0,
+                    _pad: 0,
+                    params: [amount / 100.0, f32::from(threshold) / 255.0, 0.0, 0.0],
+                    weights,
+                };
+                queue.write_buffer(&self.filter_uniform_h, 0, bytemuck::bytes_of(&u_h));
+                queue.write_buffer(&self.filter_uniform_v, 0, bytemuck::bytes_of(&u_v));
+
+                let bg_h = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("filter_usm_bg_h"),
+                    layout: &self.filter_bind_group_layout,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: self.filter_uniform_h.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::TextureView(&src_mip0),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: wgpu::BindingResource::TextureView(&src_mip0),
+                        },
+                    ],
+                });
+                let bg_v = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("filter_usm_bg_v"),
+                    layout: &self.filter_bind_group_layout,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: self.filter_uniform_v.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::TextureView(&temp_view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: wgpu::BindingResource::TextureView(&src_mip0),
+                        },
+                    ],
+                });
+                run_pass(
+                    encoder,
+                    &self.filter_pipeline_f16,
+                    &temp_view,
+                    &bg_h,
+                    "filter_usm_h_pass",
+                );
+                run_pass(
+                    encoder,
+                    &self.filter_pipeline_srgb,
+                    &out_mip0,
+                    &bg_v,
+                    "filter_usm_v_pass",
+                );
+            }
+            SpatialFilter::EdgeDetect {
+                strength,
+                blend,
+                color,
+            } => {
+                let u = FilterUniforms {
+                    mode: 4,
+                    kernel_radius: 1,
+                    flags: u32::from(color),
+                    _pad: 0,
+                    params: [strength, blend / 100.0, 0.0, 0.0],
+                    weights: [[0.0; 4]; 8],
+                };
+                queue.write_buffer(&self.filter_uniform_v, 0, bytemuck::bytes_of(&u));
+                let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("filter_edge_bg"),
+                    layout: &self.filter_bind_group_layout,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: self.filter_uniform_v.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::TextureView(&src_mip0),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: wgpu::BindingResource::TextureView(&src_mip0),
+                        },
+                    ],
+                });
+                run_pass(
+                    encoder,
+                    &self.filter_pipeline_srgb,
+                    &out_mip0,
+                    &bg,
+                    "filter_edge_pass",
+                );
+            }
+            SpatialFilter::Emboss {
+                strength,
+                angle_deg,
+                blend,
+            } => {
+                let rad = angle_deg.to_radians();
+                let u = FilterUniforms {
+                    mode: 5,
+                    kernel_radius: 1,
+                    flags: 0,
+                    _pad: 0,
+                    params: [strength, rad.cos(), rad.sin(), blend / 100.0],
+                    weights: [[0.0; 4]; 8],
+                };
+                queue.write_buffer(&self.filter_uniform_v, 0, bytemuck::bytes_of(&u));
+                let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("filter_emboss_bg"),
+                    layout: &self.filter_bind_group_layout,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: self.filter_uniform_v.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::TextureView(&src_mip0),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: wgpu::BindingResource::TextureView(&src_mip0),
+                        },
+                    ],
+                });
+                run_pass(
+                    encoder,
+                    &self.filter_pipeline_srgb,
+                    &out_mip0,
+                    &bg,
+                    "filter_emboss_pass",
+                );
+            }
+        }
+
+        if mip_count > 1 {
+            Self::generate_mips(
+                &self.mipmap_pipeline,
+                &self.mipmap_bind_group_layout,
+                device,
+                encoder,
+                &preview.output_texture,
+                mip_count,
+            );
+        }
+        preview.source_generation = self.source_generation;
+        preview.applied_filter = Some(filter);
+        true
+    }
+
     /// Draws the viewport strictly clipped to `rect` inside `target_view`, lazily uploading
     /// visible LOD tiles up to the per-frame budget and returning whether more tiles remain.
     pub fn render(
@@ -1482,7 +2006,8 @@ impl ViewportRenderer {
         }
 
         let color_adjust_active = !transform.color_adjust.is_identity();
-        let (color_tone, color_balance) = transform.color_adjust.to_shader_uniforms();
+        let (color_tone, color_balance, levels_in, levels_out) =
+            transform.color_adjust.to_shader_uniforms();
         let base_flags = u32::from(self.has_image)
             | (u32::from(transform.smooth) << 1)
             | (u32::from(transform.monochrome) << 2)
@@ -1501,6 +2026,8 @@ impl ViewportRenderer {
             _pad: 0.0,
             color_tone,
             color_balance,
+            levels_in,
+            levels_out,
         };
         queue.write_buffer(
             &self.uniform_buffer,
@@ -1508,8 +2035,29 @@ impl ViewportRenderer {
             bytemuck::bytes_of(&overview_uniforms),
         );
 
-        let use_tiles =
-            self.has_image && self.tiled.is_some() && transform.zoom > self.overview_scale;
+        let effective_filter = transform
+            .spatial_filter
+            .map(SpatialFilter::clamped)
+            .filter(|f| !f.is_identity())
+            .map(|f| {
+                if self.tiled.is_some() {
+                    f.scaled_for_proxy(self.overview_scale)
+                } else {
+                    f
+                }
+            });
+        let use_filtered_preview = if self.has_image
+            && let Some(filter) = effective_filter
+        {
+            self.ensure_filtered_preview(device, encoder, queue, filter)
+        } else {
+            false
+        };
+
+        let use_tiles = self.has_image
+            && !use_filtered_preview
+            && self.tiled.is_some()
+            && transform.zoom > self.overview_scale;
 
         let mut visible_tiles: Vec<((u32, u32, u32), [u32; 4])> = Vec::new();
         let mut vector_detail_scissor: Option<[u32; 4]> = None;
@@ -1763,6 +2311,8 @@ impl ViewportRenderer {
                             _pad: 0.0,
                             color_tone,
                             color_balance,
+                            levels_in,
+                            levels_out,
                         };
                         queue.write_buffer(
                             &tile.uniform_buffer,
@@ -1815,6 +2365,8 @@ impl ViewportRenderer {
                         _pad: 0.0,
                         color_tone,
                         color_balance,
+                        levels_in,
+                        levels_out,
                     };
                     queue.write_buffer(
                         &detail.uniform_buffer,
@@ -1856,6 +2408,8 @@ impl ViewportRenderer {
                         _pad: 0.0,
                         color_tone,
                         color_balance,
+                        levels_in,
+                        levels_out,
                     };
                     queue.write_buffer(
                         &patch.uniform_buffer,
@@ -1899,7 +2453,12 @@ impl ViewportRenderer {
         );
         pass.set_scissor_rect(rect.x, rect.y, rect.width, rect.height);
         pass.set_pipeline(&self.pipeline);
-        pass.set_bind_group(0, &self.bind_group, &[]);
+        let main_bg = if use_filtered_preview && let Some(preview) = &self.filtered_preview {
+            &preview.viewport_bind_group
+        } else {
+            &self.bind_group
+        };
+        pass.set_bind_group(0, main_bg, &[]);
         pass.draw(0..3, 0..1);
 
         if let Some(tiled) = &self.tiled {

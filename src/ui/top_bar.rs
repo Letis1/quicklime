@@ -28,7 +28,7 @@ pub(super) fn build_top_bar(
             }
 
             let bar_rect = ui.max_rect();
-            let wide_labels = bar_rect.width() >= 860.0;
+            let wide_labels = bar_rect.width() >= 960.0;
             let btn_h = 28.0;
             let icon_btn = Vec2::splat(btn_h);
 
@@ -191,11 +191,25 @@ pub(super) fn build_top_bar(
                             btn_h,
                             state.color_adjust.is_some(),
                             has_image_top,
-                            "Adjust color & contrast (A)",
+                            "Color, Levels & Contrast (A / Ctrl+L)",
                         )
                         .clicked()
                         {
                             actions.push(UiAction::ToggleColorAdjustMode);
+                        }
+
+                        if pill_toggle_button(
+                            ui,
+                            Icon::Filter,
+                            wide_labels.then_some("Filters"),
+                            btn_h,
+                            state.filter_panel.is_some(),
+                            has_image_top,
+                            "Filters & presets (Ctrl+Shift+F)",
+                        )
+                        .clicked()
+                        {
+                            actions.push(UiAction::ToggleFilterPanel);
                         }
                     })
                     .response

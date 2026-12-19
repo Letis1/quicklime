@@ -4,7 +4,7 @@ use winit::event::{ElementState, KeyEvent};
 use winit::keyboard::{Key, KeyCode, PhysicalKey};
 use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
 
-use crate::ops::{CropTransform, nudge_crop_rect};
+use crate::ops::{CropTransform, QuickFilter, nudge_crop_rect};
 use crate::platform;
 use crate::render::ZoomMode;
 use crate::source::{FolderSortOrder, SourceError};
@@ -27,6 +27,8 @@ impl QuicklimeApp {
                 UiAction::ZoomActual => self.set_zoom_mode(ZoomMode::ActualSize),
                 UiAction::ToggleSmooth => self.toggle_smooth(),
                 UiAction::ApplyMonochrome => self.apply_monochrome(),
+                UiAction::ApplyQuickFilter(filter) => self.apply_quick_filter(filter),
+                UiAction::AutoFillLevels => self.auto_fill_levels(),
                 UiAction::OpenWallpaperDialog => self.open_wallpaper_dialog(),
                 UiAction::SetWallpaper(style) => self.apply_wallpaper_from_modal(style),
                 UiAction::CancelWallpaperDialog => {
@@ -193,6 +195,9 @@ impl QuicklimeApp {
                 UiAction::ToggleColorAdjustMode => self.enter_color_adjust_mode(),
                 UiAction::ApplyColorAdjust => self.apply_color_adjust(),
                 UiAction::CancelColorAdjust => self.cancel_color_adjust_mode(),
+                UiAction::ToggleFilterPanel => self.enter_filter_panel(),
+                UiAction::ApplySpatialFilter => self.apply_spatial_filter(),
+                UiAction::CancelFilterPanel => self.cancel_filter_panel(),
                 UiAction::RotateCw => {
                     self.apply_orientation_edit("Rotated 90° Right", CropTransform::RotateCw);
                 }
@@ -253,6 +258,7 @@ impl QuicklimeApp {
                     self.ui_state.censor = None;
                     self.ui_state.color_adjust = None;
                     self.close_save_panel(false);
+                    self.clear_filter_panel();
                     self.sync_edit_ui_state();
                     self.update_window_title();
                     if let Some(action) = self.edit.pending_unsaved_action.take() {
@@ -462,10 +468,10 @@ impl QuicklimeApp {
                 }
                 _ => {}
             }
-        } else if self.ui_state.color_adjust.is_some() {
+        } else if self.ui_state.filter_panel.is_some() {
             match code {
                 KeyCode::Enter | KeyCode::NumpadEnter if !key_event.repeat => {
-                    self.apply_color_adjust();
+                    self.apply_spatial_filter();
                     return true;
                 }
                 KeyCode::Escape if !key_event.repeat => {
@@ -473,7 +479,7 @@ impl QuicklimeApp {
                         self.ui_state.context_menu_pos = None;
                         self.request_redraw();
                     } else {
-                        self.cancel_color_adjust_mode();
+                        self.cancel_filter_panel();
                     }
                     return true;
                 }
@@ -618,6 +624,10 @@ impl QuicklimeApp {
                 self.enter_censor_mode();
                 true
             }
+            'a' if !key_event.repeat && ctrl && shift && !alt => {
+                self.apply_quick_filter(QuickFilter::AutoContrast);
+                true
+            }
             'a' if !key_event.repeat && !ctrl && !alt && !shift => {
                 self.enter_color_adjust_mode();
                 true
@@ -628,6 +638,14 @@ impl QuicklimeApp {
             }
             'r' if !key_event.repeat && !ctrl && !alt && !shift => {
                 self.apply_orientation_edit("Rotated 90° Right", CropTransform::RotateCw);
+                true
+            }
+            'l' if !key_event.repeat && ctrl && shift && !alt => {
+                self.apply_quick_filter(QuickFilter::AutoLevels);
+                true
+            }
+            'l' if !key_event.repeat && ctrl && !shift && !alt => {
+                self.enter_color_adjust_mode();
                 true
             }
             'l' if !key_event.repeat && !ctrl && !alt && !shift => {
@@ -650,6 +668,10 @@ impl QuicklimeApp {
                 self.toggle_anim_play();
                 true
             }
+            'f' if !key_event.repeat && ctrl && shift && !alt => {
+                self.enter_filter_panel();
+                true
+            }
             'f' if !key_event.repeat && !ctrl && !alt => {
                 self.toggle_fullscreen();
                 true
@@ -658,6 +680,10 @@ impl QuicklimeApp {
                 self.ui_state.files_sidebar_open = !self.ui_state.files_sidebar_open;
                 self.sync_settings_from_runtime();
                 self.request_redraw();
+                true
+            }
+            'i' if !key_event.repeat && ctrl && !shift && !alt => {
+                self.apply_quick_filter(QuickFilter::Negative);
                 true
             }
             'i' if !key_event.repeat && !ctrl && !alt && !self.ui_state.fullscreen => {
@@ -702,7 +728,8 @@ impl QuicklimeApp {
         if self.ui_state.info_panel_open {
             self.ui_state.info_panel_open = false;
         } else {
-            if self.ui_state.color_adjust.take().is_some() {
+            if self.ui_state.color_adjust.take().is_some() || self.ui_state.filter_panel.is_some() {
+                self.clear_filter_panel();
                 self.sync_camera_transform();
             }
             if self.ui_state.save_panel.is_some() {

@@ -70,7 +70,7 @@ pub fn apply_monochrome_rgba(frame: &DecodedFrame) -> DecodedFrame {
     }
 }
 
-/// Real-time sRGB color, tone, and RGB channel balance adjustments.
+/// Real-time sRGB color, levels, tone, and RGB channel balance adjustments.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ColorAdjustments {
     pub brightness: f32,
@@ -81,6 +81,11 @@ pub struct ColorAdjustments {
     pub red: f32,
     pub green: f32,
     pub blue: f32,
+    pub levels_in_black: f32,
+    pub levels_midtone: f32,
+    pub levels_in_white: f32,
+    pub levels_out_black: f32,
+    pub levels_out_white: f32,
 }
 
 impl ColorAdjustments {
@@ -93,7 +98,22 @@ impl ColorAdjustments {
         red: 0.0,
         green: 0.0,
         blue: 0.0,
+        levels_in_black: 0.0,
+        levels_midtone: 1.0,
+        levels_in_white: 255.0,
+        levels_out_black: 0.0,
+        levels_out_white: 255.0,
     };
+
+    /// Returns true when the Levels parameters are within tolerance of neutral.
+    pub fn is_levels_identity(self) -> bool {
+        let a = self.clamped();
+        a.levels_in_black.abs() < 1e-4
+            && (a.levels_midtone - 1.0).abs() < 1e-4
+            && (a.levels_in_white - 255.0).abs() < 1e-4
+            && a.levels_out_black.abs() < 1e-4
+            && (a.levels_out_white - 255.0).abs() < 1e-4
+    }
 
     /// Returns true when all adjustments are within floating-point tolerance of neutral.
     pub fn is_identity(self) -> bool {
@@ -106,6 +126,11 @@ impl ColorAdjustments {
             && a.red.abs() < 1e-4
             && a.green.abs() < 1e-4
             && a.blue.abs() < 1e-4
+            && a.levels_in_black.abs() < 1e-4
+            && (a.levels_midtone - 1.0).abs() < 1e-4
+            && (a.levels_in_white - 255.0).abs() < 1e-4
+            && a.levels_out_black.abs() < 1e-4
+            && (a.levels_out_white - 255.0).abs() < 1e-4
     }
 
     /// Clamps each parameter to its valid UI range and sanitizes non-finite inputs to neutral.
@@ -117,6 +142,10 @@ impl ColorAdjustments {
                 fallback
             }
         };
+        let levels_in_black = sanitize(self.levels_in_black, 0.0, 254.0, 0.0);
+        let levels_in_white = sanitize(self.levels_in_white, 1.0, 255.0, 255.0)
+            .max(levels_in_black + 1.0)
+            .min(255.0);
         Self {
             brightness: sanitize(self.brightness, -100.0, 100.0, 0.0),
             contrast: sanitize(self.contrast, -100.0, 100.0, 0.0),
@@ -126,6 +155,11 @@ impl ColorAdjustments {
             red: sanitize(self.red, -100.0, 100.0, 0.0),
             green: sanitize(self.green, -100.0, 100.0, 0.0),
             blue: sanitize(self.blue, -100.0, 100.0, 0.0),
+            levels_in_black,
+            levels_midtone: sanitize(self.levels_midtone, 0.20, 5.00, 1.0),
+            levels_in_white,
+            levels_out_black: sanitize(self.levels_out_black, 0.0, 255.0, 0.0),
+            levels_out_white: sanitize(self.levels_out_white, 0.0, 255.0, 255.0),
         }
     }
 
@@ -143,8 +177,8 @@ impl ColorAdjustments {
         }
     }
 
-    /// Packs clamped adjustments into `(color_tone, color_balance)` uniform vectors for the GPU shader.
-    pub fn to_shader_uniforms(self) -> ([f32; 4], [f32; 4]) {
+    /// Packs clamped adjustments into `(color_tone, color_balance, levels_in, levels_out)` uniforms for the GPU shader.
+    pub fn to_shader_uniforms(self) -> ([f32; 4], [f32; 4], [f32; 4], [f32; 4]) {
         let a = self.clamped();
         let color_tone = [
             a.brightness / 100.0,
@@ -158,7 +192,15 @@ impl ColorAdjustments {
             a.green / 100.0,
             a.blue / 100.0,
         ];
-        (color_tone, color_balance)
+        let in_b = a.levels_in_black / 255.0;
+        let in_w = a.levels_in_white / 255.0;
+        let inv_in_span = 1.0 / (in_w - in_b).max(1.0 / 255.0);
+        let inv_mid = 1.0 / a.levels_midtone;
+        let out_b = a.levels_out_black / 255.0;
+        let out_w = a.levels_out_white / 255.0;
+        let levels_in = [in_b, inv_in_span, inv_mid, out_b];
+        let levels_out = [out_w - out_b, 0.0, 0.0, 0.0];
+        (color_tone, color_balance, levels_in, levels_out)
     }
 }
 
@@ -226,12 +268,26 @@ fn hsl_to_rgb(hsl: [f32; 3]) -> [f32; 3] {
 
 fn apply_tone_and_channel_shift(
     v: f32,
+    levels_in: [f32; 4],
+    levels_out: [f32; 4],
     brightness: f32,
     contrast_factor: f32,
     inv_gamma: f32,
     shift: f32,
 ) -> f32 {
-    let mut c = ((v - 0.5) * contrast_factor + 0.5 + brightness).clamp(0.0, 1.0);
+    let mut c = ((v - levels_in[0]) * levels_in[1]).clamp(0.0, 1.0);
+    if (levels_in[2] - 1.0).abs() > 1e-5 {
+        c = if c <= 0.0 {
+            0.0
+        } else if c >= 1.0 {
+            1.0
+        } else {
+            c.powf(levels_in[2])
+        };
+    }
+    c = (levels_in[3] + c * levels_out[0]).clamp(0.0, 1.0);
+
+    c = ((c - 0.5) * contrast_factor + 0.5 + brightness).clamp(0.0, 1.0);
     if (inv_gamma - 1.0).abs() > 1e-5 {
         c = if c <= 0.0 {
             0.0
@@ -245,7 +301,7 @@ fn apply_tone_and_channel_shift(
 }
 
 fn build_channel_luts(adj: ColorAdjustments) -> [[f32; 256]; 3] {
-    let (tone, balance) = adj.to_shader_uniforms();
+    let (tone, balance, levels_in, levels_out) = adj.to_shader_uniforms();
     let brightness = tone[0];
     let contrast_factor = tone[1];
     let inv_gamma = tone[2];
@@ -255,6 +311,8 @@ fn build_channel_luts(adj: ColorAdjustments) -> [[f32; 256]; 3] {
         std::array::from_fn(|i| {
             apply_tone_and_channel_shift(
                 i as f32 / 255.0,
+                levels_in,
+                levels_out,
                 brightness,
                 contrast_factor,
                 inv_gamma,
@@ -285,11 +343,35 @@ pub fn apply_color_adjustments_rgb(r: u8, g: u8, b: u8, adj: ColorAdjustments) -
     if adj.is_identity() {
         return [r, g, b];
     }
-    let (tone, balance) = adj.to_shader_uniforms();
+    let (tone, balance, levels_in, levels_out) = adj.to_shader_uniforms();
     let rgb = [
-        apply_tone_and_channel_shift(r as f32 / 255.0, tone[0], tone[1], tone[2], balance[1]),
-        apply_tone_and_channel_shift(g as f32 / 255.0, tone[0], tone[1], tone[2], balance[2]),
-        apply_tone_and_channel_shift(b as f32 / 255.0, tone[0], tone[1], tone[2], balance[3]),
+        apply_tone_and_channel_shift(
+            r as f32 / 255.0,
+            levels_in,
+            levels_out,
+            tone[0],
+            tone[1],
+            tone[2],
+            balance[1],
+        ),
+        apply_tone_and_channel_shift(
+            g as f32 / 255.0,
+            levels_in,
+            levels_out,
+            tone[0],
+            tone[1],
+            tone[2],
+            balance[2],
+        ),
+        apply_tone_and_channel_shift(
+            b as f32 / 255.0,
+            levels_in,
+            levels_out,
+            tone[0],
+            tone[1],
+            tone[2],
+            balance[3],
+        ),
     ];
     let out = apply_hue_and_sat(rgb, tone[3], balance[0]);
     [
@@ -305,7 +387,7 @@ pub fn bake_color_adjustments_rgba_in_place(rgba: &mut [u8], adj: ColorAdjustmen
         return;
     }
     let luts = build_channel_luts(adj);
-    let (tone, balance) = adj.to_shader_uniforms();
+    let (tone, balance, _, _) = adj.to_shader_uniforms();
     let hue_shift = tone[3];
     let sat_factor = balance[0];
 
@@ -3121,6 +3203,7 @@ mod tests {
                 red: 5.0,
                 green: -5.0,
                 blue: 10.0,
+                ..ColorAdjustments::IDENTITY
             },
         )
         .expect("full color adjust");
@@ -3128,5 +3211,65 @@ mod tests {
         // Partial alpha at pixel 1 preserved, transparent pixel 5 completely untouched.
         assert_eq!(full_adj.rgba[7], 200);
         assert_eq!(&full_adj.rgba[20..24], &[220, 110, 55, 0]);
+
+        // Levels input/midtone/output mapping and clamping invariants.
+        let levels_in = ColorAdjustments {
+            levels_in_black: 50.0,
+            levels_in_white: 200.0,
+            ..ColorAdjustments::IDENTITY
+        };
+        assert!(!levels_in.is_identity());
+        assert!(!levels_in.is_levels_identity());
+        let mapped_in = apply_color_adjustments_rgb(50, 125, 200, levels_in);
+        assert_eq!(mapped_in[0], 0);
+        assert!((i16::from(mapped_in[1]) - 128).abs() <= 1);
+        assert_eq!(mapped_in[2], 255);
+        assert_eq!(
+            apply_color_adjustments_rgb(10, 250, 0, levels_in),
+            [0, 255, 0]
+        );
+
+        let levels_mid = ColorAdjustments {
+            levels_midtone: 2.0,
+            ..ColorAdjustments::IDENTITY
+        };
+        assert_eq!(
+            apply_color_adjustments_rgb(0, 255, 0, levels_mid),
+            [0, 255, 0]
+        );
+        assert!(apply_color_adjustments_rgb(128, 128, 128, levels_mid)[0] > 170);
+
+        let levels_out = ColorAdjustments {
+            levels_out_black: 40.0,
+            levels_out_white: 210.0,
+            ..ColorAdjustments::IDENTITY
+        };
+        assert_eq!(
+            apply_color_adjustments_rgb(0, 255, 128, levels_out),
+            [40, 210, 125]
+        );
+
+        // Inverted output levels invert the tonal range cleanly.
+        let levels_inv = ColorAdjustments {
+            levels_out_black: 255.0,
+            levels_out_white: 0.0,
+            ..ColorAdjustments::IDENTITY
+        };
+        assert_eq!(
+            apply_color_adjustments_rgb(0, 255, 100, levels_inv),
+            [255, 0, 155]
+        );
+
+        // Degenerate / inverted input bounds clamp safely so in_white >= in_black + 1.
+        let clamped_bad = ColorAdjustments {
+            levels_in_black: 200.0,
+            levels_in_white: 100.0,
+            levels_midtone: f32::NAN,
+            ..ColorAdjustments::IDENTITY
+        }
+        .clamped();
+        assert_eq!(clamped_bad.levels_in_black, 200.0);
+        assert_eq!(clamped_bad.levels_in_white, 201.0);
+        assert_eq!(clamped_bad.levels_midtone, 1.0);
     }
 }

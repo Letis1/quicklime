@@ -12,6 +12,7 @@ use super::theme::{
     ACCENT, ACTIVE_PILL_BG, BORDER_STRONG, BORDER_SUBTLE, ELEVATED_BG, ELEVATED_HOVER_BG,
     MENU_WIDTH, POPUP_BG, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, WELL_BG,
 };
+use crate::ops::QuickFilter;
 use crate::source::{SortDirection, SortKey};
 
 fn build_edit_menu_section(
@@ -60,9 +61,9 @@ fn build_edit_menu_section(
         ui,
         MENU_WIDTH,
         if state.color_adjust.is_some() {
-            "Exit Color Adjust"
+            "Exit Color & Levels"
         } else {
-            "Adjust Colors..."
+            "Color & Levels..."
         },
         "A",
         has_image,
@@ -71,6 +72,23 @@ fn build_edit_menu_section(
     .clicked()
     {
         actions.push(UiAction::ToggleColorAdjustMode);
+        *close_flag = true;
+    }
+    if menu_action_row(
+        ui,
+        MENU_WIDTH,
+        if state.filter_panel.is_some() {
+            "Exit Filters"
+        } else {
+            "Filters..."
+        },
+        "Ctrl+Shift+F",
+        has_image,
+        state.filter_panel.is_some(),
+    )
+    .clicked()
+    {
+        actions.push(UiAction::ToggleFilterPanel);
         *close_flag = true;
     }
 
@@ -155,10 +173,58 @@ fn build_edit_menu_section(
         actions.push(UiAction::OpenResizeDialog);
         *close_flag = true;
     }
-    if menu_action_row(ui, MENU_WIDTH, "Monochrome", "G", has_image, false).clicked() {
-        actions.push(UiAction::ApplyMonochrome);
-        *close_flag = true;
-    }
+
+    // Compact quick-preset filter chips
+    ui.add_space(3.0);
+    let inner_w = (MENU_WIDTH - 16.0).max(160.0);
+    let half_chip = ((inner_w - 4.0) * 0.5).floor();
+    let third_chip = ((inner_w - 8.0) / 3.0).floor();
+    ui.horizontal(|ui| {
+        ui.add_space(8.0);
+        ui.spacing_mut().item_spacing.x = 4.0;
+        if menu_chip(
+            ui,
+            half_chip,
+            "Auto Contrast",
+            "Auto Contrast (Ctrl+Shift+A)",
+            has_image,
+        )
+        .clicked()
+        {
+            actions.push(UiAction::ApplyQuickFilter(QuickFilter::AutoContrast));
+            *close_flag = true;
+        }
+        if menu_chip(
+            ui,
+            half_chip,
+            "Auto Levels",
+            "Auto Levels (Ctrl+Shift+L)",
+            has_image,
+        )
+        .clicked()
+        {
+            actions.push(UiAction::ApplyQuickFilter(QuickFilter::AutoLevels));
+            *close_flag = true;
+        }
+    });
+    ui.add_space(3.0);
+    ui.horizontal(|ui| {
+        ui.add_space(8.0);
+        ui.spacing_mut().item_spacing.x = 4.0;
+        if menu_chip(ui, third_chip, "Negative", "Negative (Ctrl+I)", has_image).clicked() {
+            actions.push(UiAction::ApplyQuickFilter(QuickFilter::Negative));
+            *close_flag = true;
+        }
+        if menu_chip(ui, third_chip, "Sepia", "Sepia", has_image).clicked() {
+            actions.push(UiAction::ApplyQuickFilter(QuickFilter::Sepia));
+            *close_flag = true;
+        }
+        if menu_chip(ui, third_chip, "Mono", "Monochrome (G)", has_image).clicked() {
+            actions.push(UiAction::ApplyMonochrome);
+            *close_flag = true;
+        }
+    });
+    ui.add_space(3.0);
 
     if state.can_edit_undo
         && menu_action_row(ui, MENU_WIDTH, "Undo Edit", "Ctrl+Z", true, false).clicked()
@@ -194,6 +260,7 @@ fn build_edit_menu_section(
 }
 
 pub(super) fn build_more_popover(ui: &mut egui::Ui, state: &UiState, actions: &mut Vec<UiAction>) {
+    ui.spacing_mut().item_spacing.y = 1.5;
     let has_image = state.image_dimensions.is_some();
     let can_delete_now =
         state.can_delete_entry && state.entry_count > 0 && state.file_op_label.is_none();
@@ -390,6 +457,7 @@ pub(super) fn build_context_menu_overlay(
                 .show(ui, |ui| {
                     ui.set_width(MENU_WIDTH);
                     ui.set_max_width(MENU_WIDTH);
+                    ui.spacing_mut().item_spacing.y = 1.5;
 
                     if menu_action_row(ui, MENU_WIDTH, "Open File...", "Ctrl+O", true, false)
                         .clicked()
@@ -614,7 +682,7 @@ fn menu_action_row(
     checked: bool,
 ) -> egui::Response {
     let w = width.max(180.0);
-    let h = 26.0;
+    let h = 23.0;
     let sense = if enabled {
         Sense::click()
     } else {
@@ -681,6 +749,59 @@ fn menu_action_row(
     }
 
     resp
+}
+
+fn menu_chip(
+    ui: &mut egui::Ui,
+    width: f32,
+    label: &str,
+    tooltip: &str,
+    enabled: bool,
+) -> egui::Response {
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 22.0), sense);
+    if ui.is_rect_visible(rect) {
+        let bg = if !enabled {
+            WELL_BG.gamma_multiply(0.7)
+        } else if resp.hovered() {
+            ELEVATED_HOVER_BG
+        } else {
+            WELL_BG
+        };
+        let fg = if !enabled {
+            TEXT_MUTED.gamma_multiply(0.55)
+        } else if resp.hovered() {
+            Color32::WHITE
+        } else {
+            TEXT_SECONDARY
+        };
+        ui.painter().rect(
+            rect,
+            CornerRadius::same(4),
+            bg,
+            Stroke::new(1.0, BORDER_SUBTLE),
+            egui::StrokeKind::Inside,
+        );
+        let font = FontId::new(11.5, FontFamily::Proportional);
+        let galley = ui.painter().layout_no_wrap(label.to_owned(), font, fg);
+        ui.painter().galley(
+            Pos2::new(
+                rect.center().x - galley.size().x * 0.5,
+                rect.center().y - galley.size().y * 0.5,
+            ),
+            galley,
+            fg,
+        );
+    }
+    if tooltip.is_empty() {
+        resp
+    } else {
+        resp.on_hover_text(tooltip)
+    }
 }
 
 pub(super) fn build_sort_strip(

@@ -11,15 +11,18 @@ use crate::codec::{
 };
 use crate::ops::{
     AnimEditSession, AnimEditState, AnimGeometricOp, CensorMode, CropRect, CropTransform,
-    EditSession, Orientation, ResizeFilter, apply_color_adjustments_rgba, apply_monochrome_rgba,
-    bake_color_adjustments_rgba_in_place, bake_monochrome_rgba, censor_rgba_region, crop_rgba,
-    flip_horizontal, flip_vertical, is_rgba_monochrome, render_censor_preview_rgba, resize_rgba,
-    rotate_90_ccw, rotate_90_cw, rotate_180,
+    EditSession, Orientation, QuickFilter, ResizeFilter, apply_color_adjustments_rgba,
+    apply_monochrome_rgba, apply_quick_filter_rgba, apply_spatial_filter_rgba,
+    bake_color_adjustments_rgba_in_place, bake_monochrome_rgba, bake_spatial_filter_rgba_in_place,
+    censor_rgba_region, compute_auto_contrast_bounds, crop_rgba, flip_horizontal, flip_vertical,
+    is_rgba_monochrome, render_censor_preview_rgba, resize_rgba, rotate_90_ccw, rotate_90_cw,
+    rotate_180,
 };
 use crate::platform;
 use crate::source::{MemorySource, normalized_path_id};
 use crate::ui::{
-    CensorUiState, ColorAdjustUiState, CropUiState, ResizeModalState, UnsavedModalState,
+    CensorUiState, ColorAdjustUiState, CropUiState, FilterUiState, ResizeModalState,
+    UnsavedModalState,
 };
 
 use super::save_preview::{SaveAnimSource, SavePreviewRuntime};
@@ -515,7 +518,7 @@ impl QuicklimeApp {
             return;
         }
 
-        self.apply_pixel_transform(toast_label, PixelEditKind::Orientation(op), |f| {
+        self.apply_pixel_transform(Some(toast_label), PixelEditKind::Orientation(op), |f| {
             Ok(match op {
                 CropTransform::RotateCw => rotate_90_cw(f),
                 CropTransform::RotateCcw => rotate_90_ccw(f),
@@ -528,7 +531,7 @@ impl QuicklimeApp {
 
     pub(super) fn apply_pixel_transform(
         &mut self,
-        toast_label: &str,
+        toast_label: Option<&str>,
         kind: PixelEditKind,
         transform: impl FnOnce(&DecodedFrame) -> Result<DecodedFrame, String>,
     ) -> bool {
@@ -589,12 +592,22 @@ impl QuicklimeApp {
         self.activate_edited_frame(next_frame, prev_dims, crop_op);
 
         if first_edit && was_multiframe {
-            self.ui_state.show_toast(
-                format!("{toast_label} (editing current frame; Save As exports static image)"),
-                Duration::from_secs(3),
-            );
+            let msg = match toast_label {
+                Some(label) => {
+                    format!("{label} (editing current frame; Save As exports static image)")
+                }
+                None => "Editing current frame; Save As exports static image".to_owned(),
+            };
+            self.ui_state.show_toast(msg, Duration::from_secs(3));
         }
         true
+    }
+
+    pub(super) fn clear_filter_panel(&mut self) {
+        self.ui_state.filter_panel = None;
+        if let Some(gpu) = &mut self.gpu {
+            gpu.frame_renderer.viewport_mut().clear_filtered_preview();
+        }
     }
 
     pub(super) fn enter_crop_mode(&mut self) {
@@ -614,6 +627,7 @@ impl QuicklimeApp {
         if self.ui_state.save_panel.is_some() {
             self.close_save_panel(true);
         }
+        self.clear_filter_panel();
         self.media.anim.playing = false;
         self.ui_state.anim_playing = false;
         self.ui_state.crop = Some(CropUiState::empty());
@@ -717,6 +731,7 @@ impl QuicklimeApp {
         if self.ui_state.save_panel.is_some() {
             self.close_save_panel(true);
         }
+        self.clear_filter_panel();
         self.media.anim.playing = false;
         self.ui_state.anim_playing = false;
         self.ui_state.censor = Some(CensorUiState::new(
@@ -758,7 +773,7 @@ impl QuicklimeApp {
             CensorMode::Blur => format!("Blurred {}×{}", rect.width, rect.height),
             CensorMode::Black => format!("Blacked out {}×{}", rect.width, rect.height),
         };
-        if self.apply_pixel_transform(&label, PixelEditKind::Lossy, |frame| {
+        if self.apply_pixel_transform(Some(&label), PixelEditKind::Lossy, |frame| {
             censor_rgba_region(frame, rect, mode, strength)
         }) && let Some(censor) = &mut self.ui_state.censor
         {
@@ -777,6 +792,7 @@ impl QuicklimeApp {
         }
         self.ui_state.crop = None;
         self.edit.anim_resume_after_crop = false;
+        self.clear_filter_panel();
         if let Some(censor) = self.ui_state.censor.take() {
             self.edit.last_censor_mode = censor.mode;
             self.edit.last_censor_strength = censor.strength;
@@ -809,8 +825,129 @@ impl QuicklimeApp {
             self.request_redraw();
             return;
         }
-        self.apply_pixel_transform("Adjusted colors", PixelEditKind::Lossy, |frame| {
+        self.apply_pixel_transform(None, PixelEditKind::Lossy, |frame| {
             apply_color_adjustments_rgba(frame, params)
+        });
+    }
+
+    pub(super) fn auto_fill_levels(&mut self) {
+        if self.ui_state.color_adjust.is_none() {
+            return;
+        }
+        let Some(base_frame) = self.active_frame_for_edit() else {
+            return;
+        };
+        let bounds = if self.edit.active_anim_monochrome() {
+            let mono = apply_monochrome_rgba(base_frame.as_ref());
+            compute_auto_contrast_bounds(&mono.rgba)
+        } else {
+            compute_auto_contrast_bounds(&base_frame.rgba)
+        };
+        let Some((lo, hi)) = bounds else {
+            self.ui_state.show_toast(
+                "Cannot compute auto levels for a flat image",
+                Duration::from_secs(2),
+            );
+            self.request_redraw();
+            return;
+        };
+        if let Some(color) = &mut self.ui_state.color_adjust {
+            color.params.levels_in_black = f32::from(lo);
+            color.params.levels_in_white = f32::from(hi);
+            color.compare_original = false;
+        }
+        self.sync_camera_transform();
+        self.request_redraw();
+    }
+
+    pub(super) fn enter_filter_panel(&mut self) {
+        if self.ui_state.filter_panel.is_some() {
+            self.cancel_filter_panel();
+            return;
+        }
+        if self.ui_state.image_dimensions.is_none() {
+            return;
+        }
+        self.ui_state.crop = None;
+        self.edit.anim_resume_after_crop = false;
+        if let Some(censor) = self.ui_state.censor.take() {
+            self.edit.last_censor_mode = censor.mode;
+            self.edit.last_censor_strength = censor.strength;
+        }
+        self.ui_state.color_adjust = None;
+        if self.ui_state.save_panel.is_some() {
+            self.close_save_panel(true);
+        }
+        if self.ui_state.info_panel_open {
+            self.ui_state.info_panel_open = false;
+            self.sync_settings_from_runtime();
+        }
+        self.ui_state.filter_panel = Some(FilterUiState::default());
+        self.cancel_and_clear_svg_zoom();
+        self.sync_camera_transform();
+        self.request_redraw();
+    }
+
+    pub(super) fn cancel_filter_panel(&mut self) {
+        self.clear_filter_panel();
+        self.sync_camera_transform();
+        self.request_redraw();
+    }
+
+    pub(super) fn apply_spatial_filter(&mut self) {
+        let Some(state) = self.ui_state.filter_panel.take() else {
+            return;
+        };
+        if let Some(gpu) = &mut self.gpu {
+            gpu.frame_renderer.viewport_mut().clear_filtered_preview();
+        }
+        let Some(filter) = state
+            .active
+            .map(|f| f.clamped())
+            .filter(|f| !f.is_identity())
+        else {
+            self.sync_camera_transform();
+            self.request_redraw();
+            return;
+        };
+        self.apply_pixel_transform(None, PixelEditKind::Lossy, |frame| {
+            apply_spatial_filter_rgba(frame, filter)
+        });
+    }
+
+    pub(super) fn apply_quick_filter(&mut self, filter: QuickFilter) {
+        let Some(base_frame) = self.active_frame_for_edit() else {
+            return;
+        };
+        let eval_frame = if self.edit.active_anim_monochrome() {
+            Arc::new(apply_monochrome_rgba(base_frame.as_ref()))
+        } else {
+            base_frame
+        };
+        let next = match apply_quick_filter_rgba(eval_frame.as_ref(), filter) {
+            Ok(f) => f,
+            Err(err) => {
+                self.ui_state.show_toast(err, Duration::from_secs(3));
+                self.request_redraw();
+                return;
+            }
+        };
+        if next.rgba == eval_frame.rgba {
+            let notice = match filter {
+                QuickFilter::AutoContrast => "Already at full contrast",
+                QuickFilter::AutoLevels => "Already at full levels",
+                QuickFilter::Negative | QuickFilter::Sepia => "No visible pixels to filter",
+            };
+            self.ui_state.show_toast(notice, Duration::from_secs(2));
+            self.request_redraw();
+            return;
+        }
+        let next_once = std::cell::RefCell::new(Some(next));
+        self.apply_pixel_transform(None, PixelEditKind::Lossy, |_| {
+            next_once
+                .borrow_mut()
+                .take()
+                .ok_or_else(|| "missing filtered frame".to_owned())
         });
     }
 
@@ -861,7 +998,7 @@ impl QuicklimeApp {
         self.ui_state.crop = None;
         let dims = (rect.width, rect.height);
         self.apply_pixel_transform(
-            &format!("Cropped to {}×{}", dims.0, dims.1),
+            Some(&format!("Cropped to {}×{}", dims.0, dims.1)),
             PixelEditKind::Crop(rect),
             |frame| crop_rgba(frame, rect),
         );
@@ -981,6 +1118,7 @@ impl QuicklimeApp {
         if self.ui_state.save_panel.is_some() {
             self.close_save_panel(true);
         }
+        self.clear_filter_panel();
         self.ui_state.resize_modal = Some(ResizeModalState::new(w, h));
         self.request_redraw();
     }
@@ -1033,7 +1171,7 @@ impl QuicklimeApp {
         }
 
         self.apply_pixel_transform(
-            &format!("Resized to {width}×{height}"),
+            Some(&format!("Resized to {width}×{height}")),
             PixelEditKind::Lossy,
             |frame| resize_rgba(frame, width, height, filter),
         );
@@ -1520,6 +1658,15 @@ impl QuicklimeApp {
         {
             self.apply_color_adjust();
         }
+        if self
+            .ui_state
+            .filter_panel
+            .as_ref()
+            .and_then(|f| f.active)
+            .is_some_and(|f| !f.is_identity())
+        {
+            self.apply_spatial_filter();
+        }
         if force_save_as {
             self.open_save_as_panel();
             return false;
@@ -1636,6 +1783,7 @@ impl QuicklimeApp {
             if self.ui_state.save_panel.is_some() {
                 self.close_save_panel(true);
             }
+            self.clear_filter_panel();
             return true;
         }
 
@@ -1735,9 +1883,7 @@ impl QuicklimeApp {
             self.request_redraw();
             return;
         }
-        self.apply_pixel_transform("Converted to monochrome", PixelEditKind::Lossy, |f| {
-            Ok(apply_monochrome_rgba(f))
-        });
+        self.apply_pixel_transform(None, PixelEditKind::Lossy, |f| Ok(apply_monochrome_rgba(f)));
     }
 
     /// Exports the currently displayed frame with live display filters baked into RGBA8.
@@ -1762,6 +1908,16 @@ impl QuicklimeApp {
             .filter(|c| !c.compare_original && !c.params.is_identity())
         {
             bake_color_adjustments_rgba_in_place(&mut rgba, adj.params);
+        }
+        if let Some(filter) = self
+            .ui_state
+            .filter_panel
+            .as_ref()
+            .filter(|f| !f.compare_original)
+            .and_then(|f| f.active)
+            .filter(|f| !f.is_identity())
+        {
+            bake_spatial_filter_rgba_in_place(w, h, &mut rgba, filter);
         }
         if let Some(img) = &self.media.active_image {
             crate::codec::color::convert_rgba_to_srgb_in_place(&mut rgba, &img.color_target);

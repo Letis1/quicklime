@@ -2,6 +2,7 @@ mod bottom_bar;
 mod color_adjust;
 mod crop_censor;
 mod files_sidebar;
+mod filters;
 pub mod icons;
 mod info_panel;
 mod menus;
@@ -17,9 +18,9 @@ pub use info_panel::format_file_size;
 #[allow(unused_imports)]
 pub use state::{
     CensorUiState, ColorAdjustUiState, CropDragState, CropUiState, DeleteConfirmState,
-    FileTreeNode, PasswordPromptState, PermanentDeleteReason, PrintModalState, RenameState,
-    ResizeModalState, SavePanelState, Toast, UiAction, UiFrameOutput, UiState, UnsavedModalState,
-    WallpaperModalState, WindowsIntegrationState, build_wallpaper_preview_image,
+    FileTreeNode, FilterUiState, PasswordPromptState, PermanentDeleteReason, PrintModalState,
+    RenameState, ResizeModalState, SavePanelState, Toast, UiAction, UiFrameOutput, UiState,
+    UnsavedModalState, WallpaperModalState, WindowsIntegrationState, build_wallpaper_preview_image,
 };
 #[allow(unused_imports)]
 pub use theme::{
@@ -84,6 +85,8 @@ pub fn build_ui(ui: &mut egui::Ui, state: &mut UiState) -> UiFrameOutput {
             save_panel::build_save_panel(ui, state, &mut actions, has_modal);
         } else if state.color_adjust.is_some() {
             color_adjust::build_color_adjust_panel(ui, state, &mut actions, has_modal);
+        } else if state.filter_panel.is_some() {
+            filters::build_filter_panel(ui, state, &mut actions, has_modal);
         } else if state.info_panel_open {
             let info_frame = Frame::NONE
                 .fill(CHROME_BG)
@@ -118,6 +121,8 @@ pub fn build_ui(ui: &mut egui::Ui, state: &mut UiState) -> UiFrameOutput {
         crop_censor::build_censor_bar(ui, state, &mut actions, has_modal);
     } else if state.color_adjust.is_some() {
         color_adjust::build_color_adjust_panel(ui, state, &mut actions, has_modal);
+    } else if state.filter_panel.is_some() {
+        filters::build_filter_panel(ui, state, &mut actions, has_modal);
     }
 
     let mut canvas_double_clicked = false;

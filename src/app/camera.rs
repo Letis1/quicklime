@@ -66,6 +66,14 @@ impl QuicklimeApp {
             .as_ref()
             .filter(|c| !c.compare_original)
             .map_or(ColorAdjustments::IDENTITY, |c| c.params.clamped());
+        let spatial_filter = self
+            .ui_state
+            .filter_panel
+            .as_ref()
+            .filter(|f| !f.compare_original)
+            .and_then(|f| f.active)
+            .map(|f| f.clamped())
+            .filter(|f| !f.is_identity());
         let Some(img) = &self.media.active_image else {
             self.camera.transform = ViewportTransform {
                 zoom: 1.0,
@@ -73,6 +81,7 @@ impl QuicklimeApp {
                 smooth: self.camera.smooth_scaling,
                 monochrome,
                 color_adjust,
+                spatial_filter,
             };
             self.ui_state.zoom_mode = self.camera.zoom_mode;
             self.ui_state.zoom_percent = 100.0;
@@ -105,6 +114,7 @@ impl QuicklimeApp {
             smooth: self.camera.smooth_scaling,
             monochrome,
             color_adjust,
+            spatial_filter,
         };
         self.ui_state.zoom_mode = self.camera.zoom_mode;
         self.ui_state.zoom_percent = zoom * 100.0;
