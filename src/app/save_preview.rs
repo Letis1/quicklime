@@ -431,25 +431,44 @@ impl QuicklimeApp {
         height: u32,
         rgba: Vec<u8>,
         crop_rect: CropRect,
+        anim_source: Option<SaveAnimSource>,
     ) {
-        let jpeg_lossless_source = self.resolve_jpeg_lossless_source(Some(crop_rect));
+        let jpeg_lossless_source = if anim_source.is_some() {
+            None
+        } else {
+            self.resolve_jpeg_lossless_source(Some(crop_rect))
+        };
         let (default_stem, default_dir, default_ext) = self.default_save_location("_crop");
-        let initial_format = SaveFormat::from_extension(&default_ext).unwrap_or(SaveFormat::Png);
+        let initial_format = anim_source.as_ref().map_or_else(
+            || SaveFormat::from_extension(&default_ext).unwrap_or(SaveFormat::Png),
+            |a| a.format.to_save_format(),
+        );
         let mut options = self.edit.save_options;
         if jpeg_lossless_source.is_some() {
             options.jpeg_lossless = true;
         }
+        if let Some(anim) = &anim_source
+            && anim.format == AnimatedFormat::WebP
+            && let Some(lossless) = detect_webp_is_lossless(&anim.raw_bytes)
+        {
+            options.webp_lossless = lossless;
+        }
+        let dialog_title = if anim_source.is_some() {
+            "Save Cropped Animation"
+        } else {
+            "Save Cropped Region"
+        };
         let target = Arc::new(SavePreviewTarget {
             width,
             height,
             rgba,
             jpeg_lossless_source,
-            anim_source: None,
+            anim_source,
             original_file_size: None,
             default_stem,
             default_dir,
             is_crop_export: true,
-            dialog_title: "Save Cropped Region",
+            dialog_title,
         });
         self.open_save_panel_with_target("Save Crop", target, initial_format, options);
     }

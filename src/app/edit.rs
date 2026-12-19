@@ -22,7 +22,7 @@ use crate::ui::{
     CensorUiState, ColorAdjustUiState, CropUiState, ResizeModalState, UnsavedModalState,
 };
 
-use super::save_preview::SavePreviewRuntime;
+use super::save_preview::{SaveAnimSource, SavePreviewRuntime};
 use super::{AppEvent, QuicklimeApp};
 
 #[derive(Debug, Clone)]
@@ -907,85 +907,6 @@ impl QuicklimeApp {
         let Some(rect) = self.ui_state.crop.as_ref().and_then(|c| c.rect) else {
             return;
         };
-        if let Some((anim_fmt, (src_w, src_h))) = self.editable_anim_info() {
-            let (cur_w, cur_h) = self.ui_state.image_dimensions.unwrap_or((src_w, src_h));
-            let mut export_state = self
-                .edit
-                .anim_edit
-                .as_ref()
-                .map_or_else(AnimEditState::default, |(_, s)| s.current().clone());
-            export_state.push_crop(rect, cur_w, cur_h);
-
-            let (default_stem, default_dir, _) = self.default_save_location("_crop");
-            let default_ext = anim_fmt.extension();
-            let Some(target_path) = self.prompt_anim_save_path(
-                "Save Cropped Animation",
-                anim_fmt,
-                &default_stem,
-                default_dir.as_deref(),
-                default_ext,
-            ) else {
-                return;
-            };
-
-            let write_res = if anim_fmt.matches_path(&target_path) {
-                self.ensure_anim_source_bytes().and_then(|raw_bytes| {
-                    let encoded = transform_animation(
-                        &raw_bytes,
-                        anim_fmt,
-                        &export_state,
-                        &AtomicBool::new(false),
-                    )?;
-                    write_file_atomic(&target_path, &encoded)
-                })
-            } else {
-                let Some(static_fmt) = SaveFormat::from_path(&target_path) else {
-                    self.ui_state.show_toast(
-                        format!(
-                            "Unsupported save format (use {} or PNG/JPEG/WebP/AVIF/JXL/GIF/TIFF/BMP/TGA/QOI)",
-                            anim_fmt.display_name()
-                        ),
-                        Duration::from_secs(4),
-                    );
-                    self.request_redraw();
-                    return;
-                };
-                let Some(frame) = self.active_frame_for_edit() else {
-                    return;
-                };
-                crop_rgba(frame.as_ref(), rect).and_then(|mut cropped| {
-                    if self.edit.active_anim_monochrome() {
-                        bake_monochrome_rgba(&mut cropped.rgba);
-                    }
-                    let encoded = encode_rgba_to_format(
-                        cropped.width,
-                        cropped.height,
-                        &cropped.rgba,
-                        static_fmt,
-                        self.edit.jpeg_quality,
-                    )?;
-                    write_file_atomic(&target_path, &encoded)
-                })
-            };
-
-            match write_res {
-                Ok(()) => {
-                    let name = target_path
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or("crop");
-                    self.ui_state
-                        .show_toast(format!("Saved crop to {name}"), Duration::from_secs(2));
-                }
-                Err(err) => {
-                    self.ui_state
-                        .show_toast(format!("Save failed: {err}"), Duration::from_secs(4));
-                }
-            }
-            self.request_redraw();
-            return;
-        }
-
         let Some(frame) = self.active_frame_for_edit() else {
             return;
         };
@@ -1006,7 +927,44 @@ impl QuicklimeApp {
                 &img.color_target,
             );
         }
-        self.open_crop_save_panel(cropped.width, cropped.height, cropped.rgba, rect);
+        let anim_source = if let Some((anim_fmt, (src_w, src_h))) = self.editable_anim_info() {
+            let (cur_w, cur_h) = self.ui_state.image_dimensions.unwrap_or((src_w, src_h));
+            let mut export_state = self
+                .edit
+                .anim_edit
+                .as_ref()
+                .map_or_else(AnimEditState::default, |(_, s)| s.current().clone());
+            export_state.push_crop(rect, cur_w, cur_h);
+            let frame_count = self
+                .media
+                .active_image
+                .as_ref()
+                .map_or(1, |img| img.frame_count());
+            match self.ensure_anim_source_bytes() {
+                Ok(raw_bytes) => Some(SaveAnimSource {
+                    format: anim_fmt,
+                    frame_count,
+                    raw_bytes,
+                    state: export_state,
+                    pre_encoded: None,
+                }),
+                Err(err) => {
+                    self.ui_state
+                        .show_toast(format!("Save failed: {err}"), Duration::from_secs(4));
+                    self.request_redraw();
+                    return;
+                }
+            }
+        } else {
+            None
+        };
+        self.open_crop_save_panel(
+            cropped.width,
+            cropped.height,
+            cropped.rgba,
+            rect,
+            anim_source,
+        );
     }
 
     pub(super) fn open_resize_dialog(&mut self) {

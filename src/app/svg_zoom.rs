@@ -4,8 +4,8 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crate::codec::{
-    SVG_MAX_TEXTURE_DIM, SVG_RERASTER_MIN_ZOOM, SvgRasterizedRegion, SvgVectorSource,
-    SvgZoomRegion, compute_svg_zoom_region, compute_visible_image_rect,
+    OutputColorProfile, SVG_MAX_TEXTURE_DIM, SVG_RERASTER_MIN_ZOOM, SvgRasterizedRegion,
+    SvgVectorSource, SvgZoomRegion, compute_svg_zoom_region, compute_visible_image_rect,
 };
 
 use super::QuicklimeApp;
@@ -16,6 +16,7 @@ struct SvgRasterJob {
     generation: u64,
     source: Arc<SvgVectorSource>,
     region: SvgZoomRegion,
+    color_target: OutputColorProfile,
 }
 
 pub(super) struct SvgRasterOutcome {
@@ -160,7 +161,13 @@ fn svg_worker_loop(shared: Arc<WorkerShared>, notify: Arc<dyn Fn() + Send + Sync
         }
 
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            job.source.rasterize_region(job.region)
+            let mut rendered = job.source.rasterize_region(job.region)?;
+            if !job.color_target.is_srgb() {
+                let transform =
+                    crate::codec::color::compile_rgba_transform(None, &job.color_target);
+                transform.apply_in_place(&mut rendered.rgba);
+            }
+            Ok(rendered)
         }))
         .unwrap_or_else(|_| Err("SVG zoom rasterizer panicked".to_owned()));
 
@@ -377,6 +384,7 @@ impl QuicklimeApp {
             generation,
             source: Arc::clone(&source),
             region,
+            color_target: self.color_target.clone(),
         }) {
             self.svg_zoom.in_flight = Some((source, region));
         }
@@ -462,12 +470,14 @@ mod tests {
             generation: 1,
             source: Arc::clone(&source),
             region: region_a,
+            color_target: super::OutputColorProfile::srgb(),
         }));
         worker.cancel(2);
         assert!(worker.submit(SvgRasterJob {
             generation: 3,
             source: Arc::clone(&source),
             region: region_b,
+            color_target: super::OutputColorProfile::srgb(),
         }));
 
         let deadline = Instant::now() + Duration::from_secs(3);

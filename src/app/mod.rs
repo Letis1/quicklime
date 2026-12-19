@@ -319,6 +319,7 @@ impl QuicklimeApp {
         }
         self.color_target = new_target.clone();
         self.cache.set_color_target(new_target);
+        self.cancel_and_clear_svg_zoom();
 
         if !self.edit.has_unsaved_edits()
             && let Some(source) = self.source.source.clone()
