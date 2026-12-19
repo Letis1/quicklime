@@ -307,6 +307,31 @@ pub fn set_window_cloaked(raw_hwnd: isize, cloaked: bool) -> bool {
     }
 }
 
+/// RAII handle for the OS precision-touchpad pinch-to-zoom window hook.
+pub struct TouchpadPinchHook {
+    #[cfg(windows)]
+    _inner: windows::TouchpadPinchHook,
+}
+
+/// Installs a window hook capturing Windows Precision Touchpad `WM_MOUSEWHEEL` pinch events
+/// carrying `MK_CONTROL` without a physical Ctrl key press.
+pub fn install_touchpad_pinch_hook(
+    raw_hwnd: isize,
+    ctrl_key_pressed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    on_pinch: impl Fn(f32, [f32; 2]) + Send + Sync + 'static,
+) -> Option<TouchpadPinchHook> {
+    #[cfg(windows)]
+    {
+        windows::install_touchpad_pinch_hook(raw_hwnd, ctrl_key_pressed, on_pinch)
+            .map(|_inner| TouchpadPinchHook { _inner })
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (raw_hwnd, ctrl_key_pressed, on_pinch);
+        None
+    }
+}
+
 /// Atomically renames `old_path` to `new_path` without overwriting a different existing file.
 pub fn rename_file_no_replace(old_path: &Path, new_path: &Path) -> Result<(), String> {
     #[cfg(windows)]

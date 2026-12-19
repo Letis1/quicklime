@@ -1,3 +1,4 @@
+use std::fmt;
 use std::io::Cursor;
 use std::path::PathBuf;
 use std::sync::Mutex;
@@ -27,6 +28,18 @@ pub struct MemorySource {
     extension: Option<String>,
     byte_hint: u64,
     payload: Mutex<MemoryPayload>,
+}
+
+impl fmt::Debug for MemorySource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MemorySource")
+            .field("memory_id", &self.memory_id)
+            .field("label", &self.label)
+            .field("name", &self.name)
+            .field("extension", &self.extension)
+            .field("byte_hint", &self.byte_hint)
+            .finish()
+    }
 }
 
 impl MemorySource {

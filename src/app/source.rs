@@ -282,6 +282,7 @@ impl QuicklimeApp {
         self.ui_state.can_delete_entry = false;
         self.ui_state.can_rename_entry = false;
         self.camera.wheel_nav_accum = 0.0;
+        self.camera.gestures.reset_horizontal_scroll();
         self.source.source_id = SourceId(self.source.source_id.0 + 1);
         self.source.pending_reload_notice_key = None;
         self.source.pending_write_retry_key = None;

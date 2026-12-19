@@ -16,7 +16,7 @@ use crate::ops::{
     rotate_90_ccw, rotate_90_cw, rotate_180,
 };
 use crate::platform;
-use crate::source::normalized_path_id;
+use crate::source::{MemorySource, normalized_path_id};
 use crate::ui::{
     CensorUiState, ColorAdjustUiState, CropUiState, ResizeModalState, UnsavedModalState,
 };
@@ -28,6 +28,10 @@ pub(super) enum PendingUnsavedAction {
     StepEntry(isize),
     SelectEntry(usize),
     OpenPath(PathBuf),
+    OpenMemory {
+        source: Arc<MemorySource>,
+        source_kind: &'static str,
+    },
     PasteImage,
     CloseWindow,
 }
@@ -1587,6 +1591,7 @@ impl QuicklimeApp {
                 "switching images"
             }
             PendingUnsavedAction::OpenPath(_) => "opening another file",
+            PendingUnsavedAction::OpenMemory { .. } => "opening another image",
             PendingUnsavedAction::PasteImage => "pasting from clipboard",
             PendingUnsavedAction::CloseWindow => "closing Quicklime",
         }
@@ -1622,6 +1627,10 @@ impl QuicklimeApp {
             }
             PendingUnsavedAction::SelectEntry(idx) => self.select_entry_immediate(idx),
             PendingUnsavedAction::OpenPath(path) => self.open_path_immediate(path),
+            PendingUnsavedAction::OpenMemory {
+                source,
+                source_kind,
+            } => self.open_memory_source_immediate(source, source_kind),
             PendingUnsavedAction::PasteImage => self.paste_from_clipboard_immediate(),
             PendingUnsavedAction::CloseWindow => {
                 self.should_exit = true;

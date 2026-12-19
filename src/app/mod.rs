@@ -1,5 +1,6 @@
 mod camera;
 mod edit;
+mod gesture;
 mod gpu;
 mod input;
 mod os_ops;
@@ -9,6 +10,7 @@ mod source;
 mod startup;
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -19,13 +21,14 @@ use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoopProxy};
 use winit::window::{Fullscreen, Window, WindowId};
 
 use crate::cache::{DEFAULT_CACHE_BUDGET_BYTES, ImageCache, SourceId};
-use crate::platform::{self, WallpaperStyle};
+use crate::platform::{self, TouchpadPinchHook, WallpaperStyle};
 use crate::settings::{self, MonitorRect, Settings, clamp_window_rect_to_monitors};
 use crate::source::FolderSource;
 use crate::ui::{self, UiAction, UiState};
 
 use self::camera::{CameraState, accumulate_wheel_steps, should_route_wheel_to_viewport};
 use self::edit::{EditState, PendingUnsavedAction};
+use self::gesture::{ScrollAxis, TouchContext, classify_mouse_wheel};
 use self::gpu::GpuState;
 use self::os_ops::{ClipboardEncodedResult, FileOpOutcome, OsOpsState, should_ignore_self_drop};
 use self::playback::MediaState;
@@ -55,12 +58,17 @@ pub(crate) enum AppEvent {
         source_id: SourceId,
         result: Result<FolderSource, String>,
     },
+    TouchpadPinch {
+        delta_lines: f32,
+        cursor_pos: [f32; 2],
+    },
 }
 
 /// Top-level `winit` application controller owning the window, GPU state, cache, and UI state.
 pub(crate) struct QuicklimeApp {
     proxy: EventLoopProxy<AppEvent>,
     window: Option<Arc<Window>>,
+    touchpad_pinch_hook: Option<TouchpadPinchHook>,
     gpu: Option<GpuState>,
     egui_ctx: egui::Context,
     egui_state: Option<egui_winit::State>,
@@ -127,6 +135,7 @@ impl QuicklimeApp {
         let mut app = Self {
             proxy,
             window: None,
+            touchpad_pinch_hook: None,
             gpu: None,
             egui_ctx,
             egui_state: None,
@@ -209,6 +218,63 @@ impl QuicklimeApp {
 
     pub(super) fn owner_hwnd(&self) -> Option<isize> {
         gpu::window_hwnd(self.window.as_ref()?)
+    }
+
+    fn window_scale_factor(&self) -> f32 {
+        self.window
+            .as_ref()
+            .map_or(1.0, |w| w.scale_factor() as f32)
+    }
+
+    fn overlay_blocks_viewport_gesture(&self) -> bool {
+        self.ui_state.has_modal()
+            || self.ui_state.context_menu_pos.is_some()
+            || egui::Popup::is_any_open(&self.egui_ctx)
+    }
+
+    fn is_box_tool_dragging(&self) -> bool {
+        self.ui_state
+            .crop
+            .as_ref()
+            .is_some_and(|c| c.drag.is_some())
+            || self
+                .ui_state
+                .censor
+                .as_ref()
+                .is_some_and(|c| c.drag.is_some())
+    }
+
+    fn point_hits_undo_toast(&self, pos_phys: [f32; 2], scale: f32) -> bool {
+        let has_undo = self.ui_state.toast.as_ref().is_some_and(|t| t.show_undo)
+            && self.ui_state.undo_delete_name.is_some();
+        if !has_undo || !self.camera.last_viewport_rect.is_valid() {
+            return false;
+        }
+        let vp = self.camera.last_viewport_rect;
+        let center_x = vp.x as f32 + vp.width as f32 * 0.5;
+        let bottom_y = (vp.y + vp.height) as f32;
+        (pos_phys[0] - center_x).abs() <= 220.0 * scale
+            && pos_phys[1] >= bottom_y - 84.0 * scale
+            && pos_phys[1] <= bottom_y
+    }
+
+    fn cancel_egui_primary_pointer(&mut self) {
+        let scale = self.window_scale_factor().max(0.1);
+        let pos = self
+            .camera
+            .last_cursor_pos
+            .map(|[x, y]| egui::pos2(x / scale, y / scale))
+            .unwrap_or(egui::Pos2::ZERO);
+        if let Some(egui_state) = &mut self.egui_state {
+            let input = egui_state.egui_input_mut();
+            input.events.push(egui::Event::PointerButton {
+                pos,
+                button: egui::PointerButton::Primary,
+                pressed: false,
+                modifiers: egui::Modifiers::NONE,
+            });
+            input.events.push(egui::Event::PointerGone);
+        }
     }
 
     pub(super) fn render_frame(&mut self) {
@@ -353,6 +419,7 @@ impl QuicklimeApp {
 
 impl Drop for QuicklimeApp {
     fn drop(&mut self) {
+        self.touchpad_pinch_hook = None;
         self.cancel_anim_pre_encode();
         self.source.folder_watcher = None;
         self.sync_settings_from_runtime();
@@ -463,6 +530,20 @@ impl ApplicationHandler<AppEvent> for QuicklimeApp {
             Some(max_texture_side),
         );
 
+        self.touchpad_pinch_hook = gpu::window_hwnd(&window).and_then(|hwnd| {
+            let pinch_proxy = self.proxy.clone();
+            platform::install_touchpad_pinch_hook(
+                hwnd,
+                Arc::clone(&self.camera.ctrl_key_pressed),
+                move |delta_lines, cursor_pos| {
+                    let _ = pinch_proxy.send_event(AppEvent::TouchpadPinch {
+                        delta_lines,
+                        cursor_pos,
+                    });
+                },
+            )
+        });
+
         self.window = Some(window);
         self.gpu = Some(gpu);
         self.egui_state = Some(egui_state);
@@ -508,6 +589,26 @@ impl ApplicationHandler<AppEvent> for QuicklimeApp {
             AppEvent::FolderRescanned { source_id, result } => {
                 self.handle_folder_rescanned(source_id, result);
             }
+            AppEvent::TouchpadPinch {
+                delta_lines,
+                cursor_pos,
+            } => {
+                self.camera.last_cursor_pos = Some(cursor_pos);
+                let overlay_blocked = self.overlay_blocks_viewport_gesture();
+                if should_route_wheel_to_viewport(
+                    Some(cursor_pos),
+                    self.camera.last_viewport_rect,
+                    overlay_blocked,
+                ) && !self.is_box_tool_dragging()
+                {
+                    let action = self.camera.gestures.on_touchpad_pinch_lines(
+                        delta_lines,
+                        Some(cursor_pos),
+                        ZOOM_STEP_FACTOR,
+                    );
+                    self.apply_gesture_action(action);
+                }
+            }
         }
     }
 
@@ -519,41 +620,140 @@ impl ApplicationHandler<AppEvent> for QuicklimeApp {
     ) {
         if let WindowEvent::ModifiersChanged(mods) = &event {
             self.camera.modifiers = mods.state();
+            self.camera
+                .ctrl_key_pressed
+                .store(mods.state().control_key(), Ordering::Relaxed);
             self.camera.wheel_nav_accum = 0.0;
+            self.camera.gestures.reset_horizontal_scroll();
+        }
+        if let WindowEvent::Focused(false) = &event {
+            self.camera.ctrl_key_pressed.store(false, Ordering::Relaxed);
+            self.camera.wheel_nav_accum = 0.0;
+            self.camera.gestures.reset_all();
         }
         if let WindowEvent::CursorMoved { position, .. } = &event {
             self.camera.last_cursor_pos = Some([position.x as f32, position.y as f32]);
         }
 
-        // Route viewport wheel gestures before egui sees them because CentralPanel claims pointer input.
-        let overlay_blocks_wheel = self.ui_state.has_modal()
-            || self.ui_state.context_menu_pos.is_some()
-            || egui::Popup::is_any_open(&self.egui_ctx);
-        if let WindowEvent::MouseWheel { delta, .. } = &event
+        // Route viewport wheel and trackpad/touch gestures before egui sees them because CentralPanel claims pointer input.
+        let overlay_blocks_gesture = self.overlay_blocks_viewport_gesture();
+        let allow_nav = self.ui_state.crop.is_none()
+            && self.ui_state.censor.is_none()
+            && self.ui_state.color_adjust.is_none();
+
+        if let WindowEvent::PinchGesture { delta, .. } = &event
             && should_route_wheel_to_viewport(
                 self.camera.last_cursor_pos,
                 self.camera.last_viewport_rect,
-                overlay_blocks_wheel,
+                overlay_blocks_gesture,
+            )
+            && !self.is_box_tool_dragging()
+        {
+            let action = self
+                .camera
+                .gestures
+                .on_pinch_gesture(*delta, self.camera.last_cursor_pos);
+            self.apply_gesture_action(action);
+            return;
+        }
+
+        if let WindowEvent::PanGesture { delta, phase, .. } = &event
+            && should_route_wheel_to_viewport(
+                self.camera.last_cursor_pos,
+                self.camera.last_viewport_rect,
+                overlay_blocks_gesture,
+            )
+            && !self.is_box_tool_dragging()
+        {
+            let is_zoomed_in = self.is_active_image_zoomed_in();
+            let scale = self.window_scale_factor();
+            let action = self.camera.gestures.on_pan_gesture(
+                [delta.x, delta.y],
+                *phase,
+                scale,
+                is_zoomed_in,
+                allow_nav,
+                Instant::now(),
+            );
+            self.apply_gesture_action(action);
+            return;
+        }
+
+        if let WindowEvent::Touch(touch) = &event {
+            let pos = [touch.location.x as f32, touch.location.y as f32];
+            let scale = self.window_scale_factor();
+            let ctx = TouchContext {
+                viewport_rect: self.camera.last_viewport_rect,
+                scale_factor: scale,
+                has_active_image: self.media.active_image.is_some(),
+                is_zoomed_in: self.is_active_image_zoomed_in(),
+                allow_navigation: allow_nav,
+                box_tool_active: self.ui_state.crop.is_some() || self.ui_state.censor.is_some(),
+                box_tool_dragging: self.is_box_tool_dragging(),
+                overlay_blocked: overlay_blocks_gesture || self.point_hits_undo_toast(pos, scale),
+            };
+            let outcome =
+                self.camera
+                    .gestures
+                    .on_touch(touch.id, touch.phase, pos, ctx, Instant::now());
+            if outcome.cancel_egui_pointer {
+                self.cancel_egui_primary_pointer();
+            }
+            self.apply_gesture_action(outcome.action);
+            if outcome.consumed_for_egui {
+                return;
+            }
+        }
+
+        if let WindowEvent::MouseWheel { delta, phase, .. } = &event
+            && should_route_wheel_to_viewport(
+                self.camera.last_cursor_pos,
+                self.camera.last_viewport_rect,
+                overlay_blocks_gesture,
             )
         {
-            let scroll = match delta {
-                MouseScrollDelta::LineDelta(_, y) => *y,
-                MouseScrollDelta::PixelDelta(pos) => pos.y as f32 / 40.0,
-            };
-            if scroll.abs() > f32::EPSILON {
-                if self.camera.modifiers.control_key() {
-                    let factor = ZOOM_STEP_FACTOR.powf(scroll.clamp(-8.0, 8.0));
-                    self.zoom_by(factor, self.camera.last_cursor_pos);
-                } else if self.ui_state.crop.is_none()
-                    && self.ui_state.censor.is_none()
-                    && self.ui_state.color_adjust.is_none()
-                {
-                    let steps = accumulate_wheel_steps(&mut self.camera.wheel_nav_accum, scroll);
-                    if steps != 0 {
-                        self.step_entry(-steps);
+            let scale = self.window_scale_factor();
+            if self.camera.modifiers.control_key() {
+                let scroll = match delta {
+                    MouseScrollDelta::LineDelta(_, y) => *y,
+                    MouseScrollDelta::PixelDelta(pos) => pos.y as f32 / (40.0 * scale.max(0.1)),
+                };
+                if scroll.is_finite() && scroll.abs() > f32::EPSILON {
+                    if !self.is_box_tool_dragging() {
+                        let factor = ZOOM_STEP_FACTOR.powf(scroll.clamp(-8.0, 8.0));
+                        self.zoom_by(factor, self.camera.last_cursor_pos);
                     }
+                    return;
                 }
-                return;
+            } else {
+                match classify_mouse_wheel(*delta, scale) {
+                    ScrollAxis::Horizontal { dx_lines, pan_px } => {
+                        if !self.is_box_tool_dragging() {
+                            let is_zoomed_in = self.is_active_image_zoomed_in();
+                            let action = self.camera.gestures.on_horizontal_scroll(
+                                dx_lines,
+                                pan_px,
+                                *phase,
+                                is_zoomed_in,
+                                allow_nav,
+                                Instant::now(),
+                            );
+                            self.apply_gesture_action(action);
+                        }
+                        return;
+                    }
+                    ScrollAxis::Vertical { dy_lines } => {
+                        if allow_nav {
+                            let steps =
+                                accumulate_wheel_steps(&mut self.camera.wheel_nav_accum, dy_lines);
+                            if steps != 0 {
+                                self.step_entry(-steps);
+                            }
+                        }
+                        return;
+                    }
+                    ScrollAxis::None => {}
+                }
             }
         }
 
@@ -601,7 +801,7 @@ impl ApplicationHandler<AppEvent> for QuicklimeApp {
                     self.request_redraw();
                     return;
                 }
-                self.open_path(path);
+                self.open_dropped_path(path);
                 return;
             }
             WindowEvent::KeyboardInput { event, .. }

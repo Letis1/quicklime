@@ -1,4 +1,4 @@
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -15,9 +15,10 @@ use crate::platform::{
     self, ClipboardContent, DragOutOutcome, RecycleOutcome, RestoreError, WallpaperStyle,
 };
 use crate::settings;
+use crate::source::folder::{MAX_ENCODED_FILE_BYTES, read_bytes_and_revision_with_limit};
 use crate::source::{
     EntryId, EntryRevision, ImageSource, MemorySource, SUPPORTED_ARCHIVE_EXTENSIONS,
-    SUPPORTED_IMAGE_EXTENSIONS,
+    SUPPORTED_IMAGE_EXTENSIONS, is_archive_path,
 };
 use crate::ui::{
     DeleteConfirmState, PermanentDeleteReason, RenameState, WallpaperModalState,
@@ -294,6 +295,50 @@ impl QuicklimeApp {
                 .show_toast(format!("Copy failed: {err}"), Duration::from_secs(3)),
         }
         self.request_redraw();
+    }
+
+    pub(super) fn open_dropped_path(&mut self, path: PathBuf) {
+        if is_ephemeral_temp_path(&path) && !path.is_dir() && !is_archive_path(&path) {
+            match snapshot_dropped_temp_file(&path) {
+                Ok(mem_source) => {
+                    let source = Arc::new(mem_source);
+                    if !self.guard_unsaved(PendingUnsavedAction::OpenMemory {
+                        source: Arc::clone(&source),
+                        source_kind: "Dropped",
+                    }) {
+                        return;
+                    }
+                    self.open_memory_source_immediate(source, "Dropped");
+                }
+                Err(err) => {
+                    self.apply_open_error(path, err);
+                }
+            }
+            return;
+        }
+        self.open_path(path);
+    }
+
+    pub(super) fn open_memory_source_immediate(
+        &mut self,
+        source: Arc<MemorySource>,
+        source_kind: &'static str,
+    ) {
+        let label = source.source_label().to_owned();
+        let dyn_source: Arc<dyn ImageSource> = source;
+        self.source.open_generation += 1;
+        self.ui_state.opening_label = None;
+        self.apply_opened_source(
+            dyn_source,
+            None,
+            false,
+            label,
+            None,
+            None,
+            0,
+            "Dropped image is empty.",
+        );
+        self.ui_state.source_kind = source_kind;
     }
 
     pub(super) fn paste_from_clipboard(&mut self) {
@@ -651,10 +696,12 @@ impl QuicklimeApp {
             return;
         }
         if !source.capabilities().can_delete_entry {
-            self.ui_state.show_toast(
-                "Clipboard images are not backed by a file on disk",
-                Duration::from_secs(3),
-            );
+            let msg = if self.ui_state.source_kind == "Clipboard" {
+                "Clipboard images are not backed by a file on disk"
+            } else {
+                "In-memory images are not backed by a file on disk"
+            };
+            self.ui_state.show_toast(msg, Duration::from_secs(3));
             self.request_redraw();
             return;
         }
@@ -832,10 +879,12 @@ impl QuicklimeApp {
             return;
         }
         if !source.capabilities().can_rename_entry {
-            self.ui_state.show_toast(
-                "Clipboard images are not backed by a file on disk",
-                Duration::from_secs(3),
-            );
+            let msg = if self.ui_state.source_kind == "Clipboard" {
+                "Clipboard images are not backed by a file on disk"
+            } else {
+                "In-memory images are not backed by a file on disk"
+            };
+            self.ui_state.show_toast(msg, Duration::from_secs(3));
             self.request_redraw();
             return;
         }
@@ -1290,12 +1339,182 @@ pub(super) fn should_ignore_self_drop(
     false
 }
 
+fn normalize_path_for_prefix(path: &Path) -> PathBuf {
+    let abs = absolutize_path(path);
+    let raw = abs.to_string_lossy();
+    let stripped = if let Some(rest) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{rest}")
+    } else if let Some(rest) = raw.strip_prefix(r"\\?\") {
+        rest.to_owned()
+    } else {
+        raw.into_owned()
+    };
+
+    let normalized_sep = if cfg!(windows) {
+        stripped.replace('/', r"\")
+    } else {
+        stripped
+    };
+
+    let mut out = PathBuf::new();
+    for comp in Path::new(&normalized_sep).components() {
+        match comp {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            Component::Prefix(prefix) => {
+                if cfg!(windows) {
+                    out.push(prefix.as_os_str().to_string_lossy().to_lowercase());
+                } else {
+                    out.push(prefix.as_os_str());
+                }
+            }
+            Component::RootDir => out.push(comp.as_os_str()),
+            Component::Normal(part) => {
+                if cfg!(windows) {
+                    out.push(part.to_string_lossy().to_lowercase());
+                } else {
+                    out.push(part);
+                }
+            }
+        }
+    }
+    out
+}
+
+fn has_browser_cache_ancestor(norm_path: &Path) -> bool {
+    let Some(parent) = norm_path.parent() else {
+        return false;
+    };
+    parent.components().any(|comp| match comp {
+        Component::Normal(part) => {
+            let s = part.to_string_lossy();
+            s.eq_ignore_ascii_case("inetcache")
+                || s.eq_ignore_ascii_case("content.ie5")
+                || s.eq_ignore_ascii_case("temporary internet files")
+        }
+        _ => false,
+    })
+}
+
+fn system_temp_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    let mut push_root = |p: PathBuf| {
+        if !p.as_os_str().is_empty() {
+            if let Ok(canon) = std::fs::canonicalize(&p) {
+                roots.push(canon);
+            }
+            roots.push(p);
+        }
+    };
+
+    push_root(std::env::temp_dir());
+    for var in ["TEMP", "TMP"] {
+        if let Some(val) = std::env::var_os(var) {
+            push_root(PathBuf::from(val));
+        }
+    }
+    #[cfg(windows)]
+    if let Some(local_app_data) = std::env::var_os("LOCALAPPDATA") {
+        let base = PathBuf::from(local_app_data)
+            .join("Microsoft")
+            .join("Windows");
+        push_root(base.join("INetCache"));
+        push_root(base.join("Temporary Internet Files"));
+    }
+    roots
+}
+
+pub(super) fn is_ephemeral_temp_path_with_roots(path: &Path, temp_roots: &[PathBuf]) -> bool {
+    let mut candidates = Vec::with_capacity(2);
+    candidates.push(normalize_path_for_prefix(path));
+    if let Ok(canon) = std::fs::canonicalize(path) {
+        candidates.push(normalize_path_for_prefix(&canon));
+    } else if let Some(parent) = path.parent()
+        && let Some(file_name) = path.file_name()
+        && let Ok(canon_parent) = std::fs::canonicalize(parent)
+    {
+        candidates.push(normalize_path_for_prefix(&canon_parent.join(file_name)));
+    }
+
+    if candidates
+        .iter()
+        .any(|cand| has_browser_cache_ancestor(cand))
+    {
+        return true;
+    }
+
+    for root in temp_roots {
+        let mut root_norms = Vec::with_capacity(2);
+        root_norms.push(normalize_path_for_prefix(root));
+        if let Ok(canon_root) = std::fs::canonicalize(root) {
+            root_norms.push(normalize_path_for_prefix(&canon_root));
+        }
+        for norm_root in &root_norms {
+            if norm_root.as_os_str().is_empty() {
+                continue;
+            }
+            if candidates
+                .iter()
+                .any(|cand| cand != norm_root && cand.starts_with(norm_root))
+            {
+                return true;
+            }
+        }
+    }
+
+    false
+}
+
+pub(super) fn is_ephemeral_temp_path(path: &Path) -> bool {
+    is_ephemeral_temp_path_with_roots(path, &system_temp_roots())
+}
+
+pub(super) fn snapshot_dropped_temp_file(path: &Path) -> Result<MemorySource, String> {
+    let meta = std::fs::metadata(path)
+        .map_err(|err| format!("failed to inspect dropped file {}: {err}", path.display()))?;
+    if !meta.is_file() {
+        return Err(format!(
+            "dropped path is not a regular file: {}",
+            path.display()
+        ));
+    }
+
+    let (bytes, _) = read_bytes_and_revision_with_limit(path, MAX_ENCODED_FILE_BYTES)
+        .map_err(|err| err.to_string())?;
+    let display_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or("dropped_image")
+        .to_owned();
+    let extension = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .filter(|s| !s.is_empty())
+        .map(str::to_ascii_lowercase);
+
+    Ok(MemorySource::from_encoded(
+        "Dropped",
+        display_name,
+        extension,
+        bytes,
+    ))
+}
+
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
     use std::time::{Duration, Instant};
 
-    use super::should_ignore_self_drop;
+    use super::{
+        is_ephemeral_temp_path, is_ephemeral_temp_path_with_roots, should_ignore_self_drop,
+        snapshot_dropped_temp_file,
+    };
+    use crate::codec::decode_bytes;
+    use crate::platform::encode_rgba_to_png;
+    use crate::source::ImageSource;
 
     #[test]
     fn self_drop_guard_suppresses_immediate_matching_and_staged_drops() {
@@ -1362,6 +1581,130 @@ mod tests {
         );
         assert!(dir_res.is_err(), "directory paths must be rejected");
         assert!(dir.is_dir(), "directory must remain intact");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn temp_path_detection_handles_windows_case_nested_browser_cache_and_non_temp() {
+        let roots = vec![PathBuf::from(r"C:\Users\Alice\AppData\Local\Temp")];
+
+        // Case-insensitive match directly under temp and in nested subdirectories.
+        assert!(is_ephemeral_temp_path_with_roots(
+            &PathBuf::from(r"c:\users\alice\appdata\local\temp\browser_drop.png"),
+            &roots,
+        ));
+        assert!(is_ephemeral_temp_path_with_roots(
+            &PathBuf::from(r"C:\USERS\ALICE\AppData\Local\Temp\chrome_drag\sub\photo.webp"),
+            &roots,
+        ));
+        assert!(is_ephemeral_temp_path_with_roots(
+            &PathBuf::from(r"\\?\C:\Users\Alice\AppData\Local\Temp\verbatim.jpg"),
+            &roots,
+        ));
+        assert!(is_ephemeral_temp_path_with_roots(
+            &PathBuf::from("c:/users/alice/appdata/local/temp/slashes.gif"),
+            &roots,
+        ));
+
+        // Browser drag cache paths (INetCache / Content.IE5 / Temporary Internet Files).
+        assert!(is_ephemeral_temp_path_with_roots(
+            &PathBuf::from(
+                r"C:\Users\Alice\AppData\Local\Microsoft\Windows\INetCache\IE\ABCD1234\cat.jpg",
+            ),
+            &roots,
+        ));
+        assert!(is_ephemeral_temp_path_with_roots(
+            &PathBuf::from(
+                r"C:\Users\Alice\AppData\Local\Microsoft\Windows\Temporary Internet Files\Content.IE5\XYZ\img.png",
+            ),
+            &roots,
+        ));
+
+        // Temp root itself, sibling prefix directory, traversal outside temp, and normal folders must NOT match.
+        assert!(!is_ephemeral_temp_path_with_roots(
+            &PathBuf::from(r"C:\Users\Alice\AppData\Local\Temp"),
+            &roots,
+        ));
+        assert!(!is_ephemeral_temp_path_with_roots(
+            &PathBuf::from(r"C:\Users\Alice\AppData\Local\Temp2\photo.png"),
+            &roots,
+        ));
+        assert!(!is_ephemeral_temp_path_with_roots(
+            &PathBuf::from(r"C:\Users\Alice\AppData\Local\Temp\..\Pictures\photo.png"),
+            &roots,
+        ));
+        assert!(!is_ephemeral_temp_path_with_roots(
+            &PathBuf::from(r"C:\Users\Alice\Pictures\Vacation\photo.png"),
+            &roots,
+        ));
+        assert!(!is_ephemeral_temp_path_with_roots(
+            &PathBuf::from(r"C:\Users\Alice\Pictures\INetCache.png"),
+            &roots,
+        ));
+    }
+
+    #[test]
+    fn temp_drop_snapshot_preserves_metadata_and_survives_immediate_deletion() {
+        let unique = format!(
+            "quicklime_temp_drop_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        let dir = std::env::temp_dir().join(unique);
+        std::fs::create_dir_all(&dir).expect("create temp subdir");
+
+        let rgba = vec![
+            255, 0, 0, 255, 0, 255, 0, 255, 0, 0, 255, 255, 255, 255, 0, 255,
+        ];
+        let png_bytes = encode_rgba_to_png(2, 2, &rgba).expect("encode test png");
+
+        let file_path = dir.join("BrowserImage.PNG");
+        std::fs::write(&file_path, &png_bytes).expect("write temp png");
+        assert!(is_ephemeral_temp_path(&file_path));
+
+        let source = snapshot_dropped_temp_file(&file_path).expect("snapshot temp drop");
+
+        // Simulate browser deleting the temporary file right after drop completes.
+        std::fs::remove_file(&file_path).expect("delete temp png");
+        assert!(!file_path.exists());
+
+        assert_eq!(source.source_label(), "Dropped");
+        assert_eq!(source.len(), 1);
+        assert_eq!(source.entry_path(0), None);
+        assert!(!source.capabilities().can_watch_changes);
+
+        let meta = source.entry_meta(0).expect("entry meta");
+        assert_eq!(meta.display_name, "BrowserImage.PNG");
+        assert_eq!(meta.extension.as_deref(), Some("png"));
+        assert_eq!(meta.byte_size, Some(png_bytes.len() as u64));
+
+        let read_back = source
+            .read_bytes(0)
+            .expect("read snapshotted bytes after delete");
+        assert_eq!(read_back, png_bytes);
+        let decoded = decode_bytes(&read_back, meta.extension.as_deref()).expect("decode snapshot");
+        assert_eq!(decoded.dimensions(), (2, 2));
+        assert_eq!(decoded.format_name, "PNG");
+
+        // Extensionless temp files also decode cleanly via magic bytes after deletion.
+        let extless_path = dir.join("browser_download");
+        std::fs::write(&extless_path, &png_bytes).expect("write extensionless temp png");
+        let extless_source =
+            snapshot_dropped_temp_file(&extless_path).expect("snapshot extensionless temp drop");
+        std::fs::remove_file(&extless_path).expect("delete extensionless temp png");
+        let extless_meta = extless_source.entry_meta(0).expect("extless meta");
+        assert_eq!(extless_meta.display_name, "browser_download");
+        assert_eq!(extless_meta.extension, None);
+        let extless_decoded = decode_bytes(
+            &extless_source.read_bytes(0).expect("read extless bytes"),
+            extless_meta.extension.as_deref(),
+        )
+        .expect("decode extensionless png by magic");
+        assert_eq!(extless_decoded.dimensions(), (2, 2));
 
         let _ = std::fs::remove_dir_all(&dir);
     }

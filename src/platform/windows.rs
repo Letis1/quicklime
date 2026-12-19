@@ -1224,6 +1224,118 @@ pub fn set_window_cloaked(raw_hwnd: isize, cloaked: bool) -> bool {
     .is_ok()
 }
 
+const TOUCHPAD_PINCH_SUBCLASS_ID: usize = 0x514C_5054;
+
+struct TouchpadPinchState {
+    ctrl_key_pressed: Arc<std::sync::atomic::AtomicBool>,
+    removed: std::sync::atomic::AtomicBool,
+    on_pinch: Box<dyn Fn(f32, [f32; 2]) + Send + Sync>,
+}
+
+pub struct TouchpadPinchHook {
+    hwnd: HWND,
+    state: Arc<TouchpadPinchState>,
+}
+
+impl Drop for TouchpadPinchHook {
+    fn drop(&mut self) {
+        use std::sync::atomic::Ordering;
+        use windows::Win32::UI::Shell::RemoveWindowSubclass;
+
+        if !self.state.removed.swap(true, Ordering::AcqRel) {
+            let raw_ptr = Arc::as_ptr(&self.state);
+            let _ = unsafe {
+                RemoveWindowSubclass(
+                    self.hwnd,
+                    Some(touchpad_pinch_subclass_proc),
+                    TOUCHPAD_PINCH_SUBCLASS_ID,
+                )
+            };
+            unsafe { drop(Arc::from_raw(raw_ptr)) };
+        }
+    }
+}
+
+pub fn install_touchpad_pinch_hook(
+    raw_hwnd: isize,
+    ctrl_key_pressed: Arc<std::sync::atomic::AtomicBool>,
+    on_pinch: impl Fn(f32, [f32; 2]) + Send + Sync + 'static,
+) -> Option<TouchpadPinchHook> {
+    use std::sync::atomic::AtomicBool;
+    use windows::Win32::UI::Shell::SetWindowSubclass;
+
+    let hwnd = HWND(raw_hwnd as *mut std::ffi::c_void);
+    let state = Arc::new(TouchpadPinchState {
+        ctrl_key_pressed,
+        removed: AtomicBool::new(false),
+        on_pinch: Box::new(on_pinch),
+    });
+    let raw_ptr = Arc::into_raw(Arc::clone(&state)) as usize;
+    let ok = unsafe {
+        SetWindowSubclass(
+            hwnd,
+            Some(touchpad_pinch_subclass_proc),
+            TOUCHPAD_PINCH_SUBCLASS_ID,
+            raw_ptr,
+        )
+    }
+    .as_bool();
+    if ok {
+        Some(TouchpadPinchHook { hwnd, state })
+    } else {
+        unsafe { drop(Arc::from_raw(raw_ptr as *const TouchpadPinchState)) };
+        None
+    }
+}
+
+unsafe extern "system" fn touchpad_pinch_subclass_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: windows::Win32::Foundation::WPARAM,
+    lparam: windows::Win32::Foundation::LPARAM,
+    uid: usize,
+    dwrefdata: usize,
+) -> windows::Win32::Foundation::LRESULT {
+    use std::sync::atomic::Ordering;
+    use windows::Win32::Foundation::{LRESULT, POINT};
+    use windows::Win32::Graphics::Gdi::ScreenToClient;
+    use windows::Win32::System::SystemServices::MK_CONTROL;
+    use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass};
+    use windows::Win32::UI::WindowsAndMessaging::{WM_MOUSEWHEEL, WM_NCDESTROY};
+
+    if dwrefdata != 0 {
+        let state_ptr = dwrefdata as *const TouchpadPinchState;
+        if msg == WM_NCDESTROY {
+            let state = unsafe { &*state_ptr };
+            if !state.removed.swap(true, Ordering::AcqRel) {
+                let _ =
+                    unsafe { RemoveWindowSubclass(hwnd, Some(touchpad_pinch_subclass_proc), uid) };
+                unsafe { drop(Arc::from_raw(state_ptr)) };
+            }
+            return unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
+        }
+        if msg == WM_MOUSEWHEEL {
+            let state = unsafe { &*state_ptr };
+            let keys = (wparam.0 & 0xFFFF) as u32;
+            let has_mk_control = (keys & MK_CONTROL.0) != 0;
+            if has_mk_control && !state.ctrl_key_pressed.load(Ordering::Relaxed) {
+                let z_delta = ((wparam.0 >> 16) as u16 as i16) as f32 / 120.0;
+                if z_delta.is_finite() && z_delta != 0.0 {
+                    let mut pt = POINT {
+                        x: (lparam.0 & 0xFFFF) as u16 as i16 as i32,
+                        y: ((lparam.0 >> 16) & 0xFFFF) as u16 as i16 as i32,
+                    };
+                    if unsafe { ScreenToClient(hwnd, &mut pt) }.as_bool() {
+                        (state.on_pinch)(z_delta, [pt.x as f32, pt.y as f32]);
+                        return LRESULT(0);
+                    }
+                }
+            }
+        }
+    }
+    unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
+}
+
 pub fn format_open_command(exe: &Path, arg: &str) -> String {
     format!("\"{}\" \"{}\"", exe.display(), arg)
 }

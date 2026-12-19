@@ -1,3 +1,5 @@
+use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 use std::time::Duration;
 
 use winit::keyboard::ModifiersState;
@@ -9,6 +11,7 @@ use crate::render::{
 };
 
 use super::QuicklimeApp;
+use super::gesture::{GestureAction, GestureState, is_image_zoomed_in};
 
 pub(super) struct CameraState {
     pub(super) base_zoom_mode: ZoomMode,
@@ -20,6 +23,8 @@ pub(super) struct CameraState {
     pub(super) last_cursor_pos: Option<[f32; 2]>,
     pub(super) wheel_nav_accum: f32,
     pub(super) modifiers: ModifiersState,
+    pub(super) ctrl_key_pressed: Arc<AtomicBool>,
+    pub(super) gestures: GestureState,
 }
 
 impl CameraState {
@@ -34,6 +39,8 @@ impl CameraState {
             last_cursor_pos: None,
             wheel_nav_accum: 0.0,
             modifiers: ModifiersState::empty(),
+            ctrl_key_pressed: Arc::new(AtomicBool::new(false)),
+            gestures: GestureState::default(),
         }
     }
 }
@@ -132,21 +139,21 @@ impl QuicklimeApp {
     }
 
     pub(super) fn zoom_by(&mut self, factor: f32, cursor_in_window: Option<[f32; 2]>) {
-        let Some(img) = &self.media.active_image else {
+        self.pinch_zoom_by(factor, cursor_in_window, [0.0, 0.0]);
+    }
+
+    pub(super) fn pinch_zoom_by(
+        &mut self,
+        factor: f32,
+        anchor_in_window: Option<[f32; 2]>,
+        pan_delta: [f32; 2],
+    ) {
+        if !factor.is_finite() || factor <= 0.0 {
+            return;
+        }
+        let Some((iw, ih)) = self.active_image_dimensions() else {
             return;
         };
-        let (iw, ih) = self
-            .media
-            .active_displayed_frame
-            .as_ref()
-            .map(|f| (f.width, f.height))
-            .or_else(|| {
-                img.frames
-                    .get(self.media.anim.frame_index)
-                    .or_else(|| img.frames.first())
-                    .map(|f| (f.width, f.height))
-            })
-            .unwrap_or_else(|| img.dimensions());
         let vp = [
             self.camera.last_viewport_rect.width,
             self.camera.last_viewport_rect.height,
@@ -156,7 +163,7 @@ impl QuicklimeApp {
             compute_effective_zoom_padded(self.camera.zoom_mode, [iw, ih], vp, padding_phys);
         let new_zoom = (old_zoom * factor).clamp(MIN_ZOOM, MAX_ZOOM);
 
-        if let Some([wx, wy]) = cursor_in_window {
+        if let Some([wx, wy]) = anchor_in_window {
             let local = [
                 wx - self.camera.last_viewport_rect.x as f32,
                 wy - self.camera.last_viewport_rect.y as f32,
@@ -164,10 +171,71 @@ impl QuicklimeApp {
             self.camera.pan_offset =
                 zoom_around_cursor(old_zoom, new_zoom, self.camera.pan_offset, local, vp);
         }
+        if pan_delta[0].is_finite() && pan_delta[1].is_finite() {
+            self.camera.pan_offset[0] += pan_delta[0];
+            self.camera.pan_offset[1] += pan_delta[1];
+        }
 
         self.camera.zoom_mode = ZoomMode::Manual(new_zoom);
         self.sync_camera_transform();
         self.request_redraw();
+    }
+
+    pub(super) fn pan_by(&mut self, delta_phys: [f32; 2]) {
+        if self.media.active_image.is_none()
+            || !delta_phys[0].is_finite()
+            || !delta_phys[1].is_finite()
+        {
+            return;
+        }
+        self.camera.pan_offset[0] += delta_phys[0];
+        self.camera.pan_offset[1] += delta_phys[1];
+        self.sync_camera_transform();
+        self.request_redraw();
+    }
+
+    pub(super) fn active_image_dimensions(&self) -> Option<(u32, u32)> {
+        let img = self.media.active_image.as_ref()?;
+        Some(
+            self.media
+                .active_displayed_frame
+                .as_ref()
+                .map(|f| (f.width, f.height))
+                .or_else(|| {
+                    img.frames
+                        .get(self.media.anim.frame_index)
+                        .or_else(|| img.frames.first())
+                        .map(|f| (f.width, f.height))
+                })
+                .unwrap_or_else(|| img.dimensions()),
+        )
+    }
+
+    pub(super) fn is_active_image_zoomed_in(&self) -> bool {
+        let Some((iw, ih)) = self.active_image_dimensions() else {
+            return false;
+        };
+        let vp = [
+            self.camera.last_viewport_rect.width,
+            self.camera.last_viewport_rect.height,
+        ];
+        let padding_phys = self.active_viewport_padding_phys();
+        let zoom = compute_effective_zoom_padded(self.camera.zoom_mode, [iw, ih], vp, padding_phys);
+        is_image_zoomed_in([iw, ih], vp, zoom, padding_phys)
+    }
+
+    pub(super) fn apply_gesture_action(&mut self, action: GestureAction) {
+        match action {
+            GestureAction::None => {}
+            GestureAction::PinchZoom {
+                factor,
+                anchor,
+                pan_delta,
+            } => self.pinch_zoom_by(factor, anchor, pan_delta),
+            GestureAction::Pan(delta) => self.pan_by(delta),
+            GestureAction::Navigate(step) => self.step_entry(step),
+            GestureAction::DoubleTap => self.toggle_fullscreen(),
+        }
     }
 }
 
