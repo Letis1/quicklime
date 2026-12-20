@@ -615,14 +615,16 @@ impl QuicklimeApp {
             video_ui.muted = self.media.video_muted;
         }
         self.sync_settings_from_runtime();
-        self.ui_state.show_toast(
-            if self.media.video_muted {
-                "Audio muted"
-            } else {
-                "Audio unmuted"
-            },
-            Duration::from_secs(2),
-        );
+        if self.ui_state.fullscreen {
+            self.ui_state.show_toast(
+                if self.media.video_muted {
+                    "Audio muted"
+                } else {
+                    "Audio unmuted"
+                },
+                Duration::from_secs(2),
+            );
+        }
         self.request_redraw();
     }
 
@@ -655,14 +657,6 @@ impl QuicklimeApp {
             video_ui.looping = self.media.video_loop;
         }
         self.sync_settings_from_runtime();
-        self.ui_state.show_toast(
-            if self.media.video_loop {
-                "Loop: On"
-            } else {
-                "Loop: Off"
-            },
-            Duration::from_secs(2),
-        );
         self.request_redraw();
     }
 

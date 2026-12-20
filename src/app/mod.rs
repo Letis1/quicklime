@@ -744,7 +744,7 @@ impl ApplicationHandler<AppEvent> for QuicklimeApp {
             let ctx = TouchContext {
                 viewport_rect: self.camera.last_viewport_rect,
                 scale_factor: scale,
-                has_active_image: self.media.active_image.is_some(),
+                has_active_image: self.active_image_dimensions().is_some(),
                 is_zoomed_in: self.is_active_image_zoomed_in(),
                 allow_navigation: allow_nav,
                 box_tool_active: self.ui_state.crop.is_some() || self.ui_state.censor.is_some(),

@@ -73,20 +73,7 @@ impl QuicklimeApp {
             .and_then(|c| c.spatial_filter)
             .map(|f| f.clamped())
             .filter(|f| !f.is_identity());
-        let dims = self
-            .media
-            .active_displayed_frame
-            .as_ref()
-            .map(|f| (f.width, f.height))
-            .or_else(|| {
-                self.media.active_image.as_ref().map(|img| {
-                    img.frames
-                        .get(self.media.anim.frame_index)
-                        .or_else(|| img.frames.first())
-                        .map(|f| (f.width, f.height))
-                        .unwrap_or_else(|| img.dimensions())
-                })
-            });
+        let dims = self.active_image_dimensions();
         let Some((iw, ih)) = dims else {
             self.camera.transform = ViewportTransform {
                 zoom: 1.0,
@@ -153,13 +140,7 @@ impl QuicklimeApp {
         if !factor.is_finite() || factor <= 0.0 {
             return;
         }
-        let Some((iw, ih)) = self
-            .media
-            .active_displayed_frame
-            .as_ref()
-            .map(|f| (f.width, f.height))
-            .or_else(|| self.active_image_dimensions())
-        else {
+        let Some((iw, ih)) = self.active_image_dimensions() else {
             return;
         };
         let vp = [
@@ -190,7 +171,7 @@ impl QuicklimeApp {
     }
 
     pub(super) fn pan_by(&mut self, delta_phys: [f32; 2]) {
-        if self.media.active_image.is_none()
+        if self.active_image_dimensions().is_none()
             || !delta_phys[0].is_finite()
             || !delta_phys[1].is_finite()
         {
@@ -203,20 +184,19 @@ impl QuicklimeApp {
     }
 
     pub(super) fn active_image_dimensions(&self) -> Option<(u32, u32)> {
-        let img = self.media.active_image.as_ref()?;
-        Some(
-            self.media
-                .active_displayed_frame
-                .as_ref()
-                .map(|f| (f.width, f.height))
-                .or_else(|| {
+        self.media
+            .active_displayed_frame
+            .as_ref()
+            .map(|f| (f.width, f.height))
+            .or_else(|| {
+                self.media.active_image.as_ref().map(|img| {
                     img.frames
                         .get(self.media.anim.frame_index)
                         .or_else(|| img.frames.first())
                         .map(|f| (f.width, f.height))
+                        .unwrap_or_else(|| img.dimensions())
                 })
-                .unwrap_or_else(|| img.dimensions()),
-        )
+            })
     }
 
     pub(super) fn is_active_image_zoomed_in(&self) -> bool {
