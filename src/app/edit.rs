@@ -915,38 +915,8 @@ impl QuicklimeApp {
     }
 
     pub(super) fn apply_quick_filter(&mut self, filter: QuickFilter) {
-        let Some(base_frame) = self.active_frame_for_edit() else {
-            return;
-        };
-        let eval_frame = if self.edit.active_anim_monochrome() {
-            Arc::new(apply_monochrome_rgba(base_frame.as_ref()))
-        } else {
-            base_frame
-        };
-        let next = match apply_quick_filter_rgba(eval_frame.as_ref(), filter) {
-            Ok(f) => f,
-            Err(err) => {
-                self.ui_state.show_toast(err, Duration::from_secs(3));
-                self.request_redraw();
-                return;
-            }
-        };
-        if next.rgba == eval_frame.rgba {
-            let notice = match filter {
-                QuickFilter::AutoContrast => "Already at full contrast",
-                QuickFilter::AutoLevels => "Already at full levels",
-                QuickFilter::Negative | QuickFilter::Sepia => "No visible pixels to filter",
-            };
-            self.ui_state.show_toast(notice, Duration::from_secs(2));
-            self.request_redraw();
-            return;
-        }
-        let next_once = std::cell::RefCell::new(Some(next));
-        self.apply_pixel_transform(None, PixelEditKind::Lossy, |_| {
-            next_once
-                .borrow_mut()
-                .take()
-                .ok_or_else(|| "missing filtered frame".to_owned())
+        self.apply_pixel_transform(None, PixelEditKind::Lossy, |frame| {
+            apply_quick_filter_rgba(frame, filter)
         });
     }
 
