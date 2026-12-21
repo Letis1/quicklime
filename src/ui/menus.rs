@@ -20,12 +20,14 @@ fn build_edit_menu_section(
     state: &UiState,
     actions: &mut Vec<UiAction>,
     close_flag: &mut bool,
+    with_section_dividers: bool,
 ) {
     let has_image = state.image_dimensions.is_some();
 
-    if menu_action_row(
+    if menu_tool_row(
         ui,
         MENU_WIDTH,
+        Icon::Crop,
         if state.crop.is_some() {
             "Exit Crop Mode"
         } else {
@@ -40,9 +42,10 @@ fn build_edit_menu_section(
         actions.push(UiAction::ToggleCropMode);
         *close_flag = true;
     }
-    if menu_action_row(
+    if menu_tool_row(
         ui,
         MENU_WIDTH,
+        Icon::Censor,
         if state.censor.is_some() {
             "Exit Censor Mode"
         } else {
@@ -57,9 +60,10 @@ fn build_edit_menu_section(
         actions.push(UiAction::ToggleCensorMode);
         *close_flag = true;
     }
-    if menu_action_row(
+    if menu_tool_row(
         ui,
         MENU_WIDTH,
+        Icon::Sliders,
         if state.color_adjust.is_some() {
             "Exit Color & Levels"
         } else {
@@ -74,9 +78,10 @@ fn build_edit_menu_section(
         actions.push(UiAction::ToggleColorAdjustMode);
         *close_flag = true;
     }
-    if menu_action_row(
+    if menu_tool_row(
         ui,
         MENU_WIDTH,
+        Icon::Filter,
         if state.filter_panel.is_some() {
             "Exit Filters"
         } else {
@@ -90,6 +95,10 @@ fn build_edit_menu_section(
     {
         actions.push(UiAction::ToggleFilterPanel);
         *close_flag = true;
+    }
+
+    if with_section_dividers {
+        ui.separator();
     }
 
     ui.add_space(2.0);
@@ -174,6 +183,19 @@ fn build_edit_menu_section(
         *close_flag = true;
     }
 
+    if with_section_dividers {
+        ui.separator();
+        ui.add_space(2.0);
+        ui.horizontal(|ui| {
+            ui.add_space(8.0);
+            ui.label(
+                egui::RichText::new("Quick Presets")
+                    .small()
+                    .color(TEXT_MUTED),
+            );
+        });
+    }
+
     // Compact quick-preset filter chips
     ui.add_space(3.0);
     let inner_w = (MENU_WIDTH - 16.0).max(160.0);
@@ -226,6 +248,9 @@ fn build_edit_menu_section(
     });
     ui.add_space(3.0);
 
+    if with_section_dividers && (state.can_edit_undo || state.can_edit_redo) {
+        ui.separator();
+    }
     if state.can_edit_undo
         && menu_action_row(ui, MENU_WIDTH, "Undo Edit", "Ctrl+Z", true, false).clicked()
     {
@@ -238,7 +263,15 @@ fn build_edit_menu_section(
         actions.push(UiAction::EditRedo);
         *close_flag = true;
     }
+}
 
+fn build_save_menu_rows(
+    ui: &mut egui::Ui,
+    state: &UiState,
+    actions: &mut Vec<UiAction>,
+    close_flag: &mut bool,
+) {
+    let has_image = state.image_dimensions.is_some();
     let can_save = has_image && state.can_save_in_place;
     if menu_action_row(ui, MENU_WIDTH, "Save", "Ctrl+S", can_save, false).clicked() {
         actions.push(UiAction::SaveImage);
@@ -256,6 +289,15 @@ fn build_edit_menu_section(
     {
         actions.push(UiAction::SaveImageAs);
         *close_flag = true;
+    }
+}
+
+pub(super) fn build_edit_popover(ui: &mut egui::Ui, state: &UiState, actions: &mut Vec<UiAction>) {
+    ui.spacing_mut().item_spacing.y = 1.5;
+    let mut close_now = false;
+    build_edit_menu_section(ui, state, actions, &mut close_now, true);
+    if close_now {
+        ui.close();
     }
 }
 
@@ -287,10 +329,7 @@ pub(super) fn build_more_popover(ui: &mut egui::Ui, state: &UiState, actions: &m
         actions.push(UiAction::PasteImage);
         close_now = true;
     }
-
-    ui.separator();
-
-    build_edit_menu_section(ui, state, actions, &mut close_now);
+    build_save_menu_rows(ui, state, actions, &mut close_now);
 
     ui.separator();
 
@@ -481,7 +520,8 @@ pub(super) fn build_context_menu_overlay(
 
                     ui.separator();
 
-                    build_edit_menu_section(ui, state, actions, &mut close_menu);
+                    build_edit_menu_section(ui, state, actions, &mut close_menu, false);
+                    build_save_menu_rows(ui, state, actions, &mut close_menu);
 
                     ui.separator();
 
@@ -681,6 +721,38 @@ fn menu_action_row(
     enabled: bool,
     checked: bool,
 ) -> egui::Response {
+    menu_row(
+        ui,
+        width,
+        checked.then_some(Icon::Check),
+        label,
+        shortcut,
+        enabled,
+        checked,
+    )
+}
+
+fn menu_tool_row(
+    ui: &mut egui::Ui,
+    width: f32,
+    icon: Icon,
+    label: &str,
+    shortcut: &str,
+    enabled: bool,
+    active: bool,
+) -> egui::Response {
+    menu_row(ui, width, Some(icon), label, shortcut, enabled, active)
+}
+
+fn menu_row(
+    ui: &mut egui::Ui,
+    width: f32,
+    icon: Option<Icon>,
+    label: &str,
+    shortcut: &str,
+    enabled: bool,
+    highlighted: bool,
+) -> egui::Response {
     let w = width.max(180.0);
     let h = 23.0;
     let sense = if enabled {
@@ -694,11 +766,14 @@ fn menu_action_row(
         if enabled && resp.hovered() {
             ui.painter()
                 .rect_filled(rect, CornerRadius::same(5), ELEVATED_HOVER_BG);
+        } else if enabled && highlighted && icon != Some(Icon::Check) {
+            ui.painter()
+                .rect_filled(rect, CornerRadius::same(5), ACTIVE_PILL_BG);
         }
 
         let fg = if !enabled {
             TEXT_MUTED.gamma_multiply(0.55)
-        } else if resp.hovered() {
+        } else if resp.hovered() || (highlighted && icon != Some(Icon::Check)) {
             Color32::WHITE
         } else {
             TEXT_PRIMARY
@@ -709,12 +784,21 @@ fn menu_action_row(
             TEXT_MUTED
         };
 
-        if checked {
-            let check_rect = Rect::from_center_size(
+        if let Some(icon) = icon {
+            let icon_color = if !enabled {
+                TEXT_MUTED.gamma_multiply(0.55)
+            } else if highlighted {
+                ACCENT
+            } else if resp.hovered() {
+                Color32::WHITE
+            } else {
+                TEXT_SECONDARY
+            };
+            let icon_rect = Rect::from_center_size(
                 Pos2::new(rect.min.x + 13.0, rect.center().y),
-                Vec2::splat(13.0),
+                Vec2::splat(13.5),
             );
-            draw_icon(ui, check_rect, Icon::Check, ACCENT);
+            draw_icon(ui, icon_rect, icon, icon_color);
         }
 
         let body_font = FontId::new(12.5, FontFamily::Proportional);

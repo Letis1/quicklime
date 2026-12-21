@@ -261,6 +261,26 @@ mod tests {
         (rgba, rect, tile_count)
     }
 
+    fn render_offscreen_frame_with_popup(
+        width: u32,
+        height: u32,
+        ui_state: &mut UiState,
+        sample_image: Option<(u32, u32, &[u8])>,
+        transform: ViewportTransform,
+        open_popup: Option<egui::Id>,
+    ) -> (Vec<u8>, crate::render::ViewportRect) {
+        let (rgba, rect, _, _) = render_offscreen_frame_full(
+            width,
+            height,
+            ui_state,
+            sample_image,
+            transform,
+            None,
+            open_popup,
+        );
+        (rgba, rect)
+    }
+
     fn render_offscreen_frame_tiles_info(
         width: u32,
         height: u32,
@@ -268,6 +288,26 @@ mod tests {
         sample_image: Option<(u32, u32, &[u8])>,
         transform: ViewportTransform,
         max_dim_override: Option<u32>,
+    ) -> (Vec<u8>, crate::render::ViewportRect, usize, usize) {
+        render_offscreen_frame_full(
+            width,
+            height,
+            ui_state,
+            sample_image,
+            transform,
+            max_dim_override,
+            None,
+        )
+    }
+
+    fn render_offscreen_frame_full(
+        width: u32,
+        height: u32,
+        ui_state: &mut UiState,
+        sample_image: Option<(u32, u32, &[u8])>,
+        transform: ViewportTransform,
+        max_dim_override: Option<u32>,
+        open_popup: Option<egui::Id>,
     ) -> (Vec<u8>, crate::render::ViewportRect, usize, usize) {
         let (device, queue) = create_headless_device();
         let format = wgpu::TextureFormat::Rgba8UnormSrgb;
@@ -306,12 +346,16 @@ mod tests {
         let tile_count = renderer.viewport_mut().tile_count();
 
         let mut last_rect = crate::render::ViewportRect::default();
+        if let Some(popup_id) = open_popup {
+            egui::Popup::open_id(&egui_ctx, popup_id);
+        }
         for pass_idx in 0..16 {
             let raw_input = egui::RawInput {
                 screen_rect: Some(egui::Rect::from_min_size(
                     egui::Pos2::ZERO,
                     egui::Vec2::new(width as f32, height as f32),
                 )),
+                time: open_popup.map(|_| pass_idx as f64 * 0.5),
                 ..Default::default()
             };
 
@@ -390,7 +434,8 @@ mod tests {
             );
             last_rect = rect;
             renderer.free_textures(&textures_to_free);
-            if pass_idx >= 1 && !needs_more_tiles {
+            let min_passes = if open_popup.is_some() { 3 } else { 2 };
+            if pass_idx + 1 >= min_passes && !needs_more_tiles {
                 break;
             }
         }
@@ -1135,6 +1180,87 @@ mod tests {
             "context menu leaked past compact width at x=720: {px:?}"
         );
         maybe_dump_png("phase3d_context_menu", width, height, &rgba);
+    }
+
+    #[test]
+    fn headless_render_top_bar_popovers_and_narrow_layout() {
+        let img_w = 320u32;
+        let img_h = 240u32;
+        let rgba_img = [58, 128, 185, 255].repeat((img_w * img_h) as usize);
+
+        let mut state = UiState {
+            source_label: Some(r"C:\Pictures\Vacation".to_owned()),
+            active_path: Some(PathBuf::from(r"C:\Pictures\Vacation\photo_02.png")),
+            display_name: Some("photo_02.png".to_owned()),
+            entry_index: 1,
+            entry_count: 12,
+            image_dimensions: Some((img_w, img_h)),
+            file_size: Some(1_240_500),
+            format_name: Some("PNG"),
+            can_delete_entry: true,
+            can_rename_entry: true,
+            can_resort: true,
+            can_save_in_place: true,
+            can_edit_undo: true,
+            edit_dirty: true,
+            ..Default::default()
+        };
+
+        let (rgba_edit, _) = render_offscreen_frame_with_popup(
+            1280,
+            800,
+            &mut state,
+            Some((img_w, img_h, &rgba_img)),
+            ViewportTransform::default(),
+            Some(egui::Id::unique("top_bar_edit_popover")),
+        );
+        // Edit popover stays anchored on the right side; x=780, y=120 remains dark canvas.
+        let edit_outside_px = &rgba_edit[((120 * 1280 + 780) * 4) as usize..][..4];
+        assert!(
+            edit_outside_px[0] < 24 && edit_outside_px[1] < 24 && edit_outside_px[2] < 28,
+            "edit popover leaked past compact width at x=780: {edit_outside_px:?}"
+        );
+        // Inside the Edit popover near x=900..1120, y=60..220 should be bright popup glyphs.
+        let edit_has_popover = (60..220).any(|y| {
+            (900..1120).any(|x| {
+                let px = &rgba_edit[((y * 1280 + x) * 4) as usize..][..4];
+                px[0] > 140 || px[1] > 140 || px[2] > 140
+            })
+        });
+        assert!(
+            edit_has_popover,
+            "expected visible Edit popover under top bar"
+        );
+        maybe_dump_png("top_bar_edit_popover", 1280, 800, &rgba_edit);
+
+        let (rgba_more, _) = render_offscreen_frame_with_popup(
+            1280,
+            800,
+            &mut state,
+            Some((img_w, img_h, &rgba_img)),
+            ViewportTransform::default(),
+            Some(egui::Id::unique("top_bar_more_popover")),
+        );
+        let more_has_popover = (60..220).any(|y| {
+            (1020..1260).any(|x| {
+                let px = &rgba_more[((y * 1280 + x) * 4) as usize..][..4];
+                px[0] > 140 || px[1] > 140 || px[2] > 140
+            })
+        });
+        assert!(
+            more_has_popover,
+            "expected visible More popover under top bar"
+        );
+        maybe_dump_png("top_bar_more_popover", 1280, 800, &rgba_more);
+
+        let (rgba_narrow, _) = render_offscreen_frame(
+            760,
+            560,
+            &mut state,
+            Some((img_w, img_h, &rgba_img)),
+            ViewportTransform::default(),
+        );
+        maybe_dump_png("top_bar_narrow_760", 760, 560, &rgba_narrow);
     }
 
     #[test]

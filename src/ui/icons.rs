@@ -47,6 +47,7 @@ pub enum Icon {
     Sliders,
     Printer,
     Filter,
+    Edit,
 }
 
 const ELEVATED_BG: Color32 = Color32::from_rgb(35, 38, 46);
@@ -176,6 +177,9 @@ fn icon_svg(icon: Icon) -> &'static str {
         }
         Icon::Filter => {
             r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3l1.9 5.1L19 10l-5.1 1.9L12 17l-1.9-5.1L5 10l5.1-1.9L12 3z"/><path d="M18.5 16l.8 2.2L21.5 19l-2.2.8-.8 2.2-.8-2.2L15.5 19l2.2-.8.8-2.2z"/></svg>"##
+        }
+        Icon::Edit => {
+            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/></svg>"##
         }
     }
 }
@@ -313,6 +317,33 @@ pub fn pill_toggle_button(
     enabled: bool,
     tooltip: &str,
 ) -> egui::Response {
+    pill_button_impl(ui, icon, label, false, height, selected, enabled, tooltip)
+}
+
+/// Renders a compact pill button with a leading icon, optional text label, and dropdown chevron.
+pub fn pill_dropdown_button(
+    ui: &mut egui::Ui,
+    icon: Icon,
+    label: Option<&str>,
+    height: f32,
+    selected: bool,
+    enabled: bool,
+    tooltip: &str,
+) -> egui::Response {
+    pill_button_impl(ui, icon, label, true, height, selected, enabled, tooltip)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn pill_button_impl(
+    ui: &mut egui::Ui,
+    icon: Icon,
+    label: Option<&str>,
+    trailing_chevron: bool,
+    height: f32,
+    selected: bool,
+    enabled: bool,
+    tooltip: &str,
+) -> egui::Response {
     let Some(text) = label else {
         return icon_button(ui, icon, Vec2::splat(height), selected, enabled, tooltip);
     };
@@ -320,11 +351,19 @@ pub fn pill_toggle_button(
     let font_id = egui::TextStyle::Button.resolve(ui.style());
     let galley = ui
         .painter()
-        .layout_no_wrap(text.to_owned(), font_id, TEXT_PRIMARY);
+        .layout_no_wrap(text.to_owned(), font_id, Color32::PLACEHOLDER);
     let icon_side = 15.0;
-    let pad_x = 9.0;
-    let gap = 6.0;
-    let width = (pad_x * 2.0 + icon_side + gap + galley.size().x).ceil();
+    let chevron_side = 11.0;
+    let pad_left = 9.0;
+    let pad_right = if trailing_chevron { 7.0 } else { 9.0 };
+    let icon_gap = 6.0;
+    let chevron_extra = if trailing_chevron {
+        3.0 + chevron_side
+    } else {
+        0.0
+    };
+    let width =
+        (pad_left + icon_side + icon_gap + galley.size().x + chevron_extra + pad_right).ceil();
     let sense = if enabled {
         Sense::click()
     } else {
@@ -353,7 +392,7 @@ pub fn pill_toggle_button(
             );
         }
 
-        let icon_center = Pos2::new(rect.min.x + pad_x + icon_side * 0.5, rect.center().y);
+        let icon_center = Pos2::new(rect.min.x + pad_left + icon_side * 0.5, rect.center().y);
         draw_icon(
             ui,
             Rect::from_center_size(icon_center, Vec2::splat(icon_side)),
@@ -361,10 +400,30 @@ pub fn pill_toggle_button(
             fg,
         );
         let text_pos = Pos2::new(
-            rect.min.x + pad_x + icon_side + gap,
+            rect.min.x + pad_left + icon_side + icon_gap,
             rect.center().y - galley.size().y * 0.5,
         );
-        painter.galley(text_pos, galley, fg);
+        let text_fg = if !enabled || selected || resp.hovered() {
+            fg
+        } else {
+            TEXT_PRIMARY
+        };
+        painter.galley(text_pos, galley, text_fg);
+        if trailing_chevron {
+            let chevron_center =
+                Pos2::new(rect.max.x - pad_right - chevron_side * 0.5, rect.center().y);
+            let chevron_fg = if selected || !enabled {
+                fg
+            } else {
+                fg.gamma_multiply(0.8)
+            };
+            draw_icon(
+                ui,
+                Rect::from_center_size(chevron_center, Vec2::splat(chevron_side)),
+                Icon::TreeExpanded,
+                chevron_fg,
+            );
+        }
     }
 
     if tooltip.is_empty() {
