@@ -117,7 +117,6 @@ fn build_edit_menu_section(
         .clicked()
         {
             actions.push(UiAction::RotateCcw);
-            *close_flag = true;
         }
         if icon_button(
             ui,
@@ -130,7 +129,6 @@ fn build_edit_menu_section(
         .clicked()
         {
             actions.push(UiAction::RotateCw);
-            *close_flag = true;
         }
         if icon_button(
             ui,
@@ -143,7 +141,6 @@ fn build_edit_menu_section(
         .clicked()
         {
             actions.push(UiAction::FlipHorizontal);
-            *close_flag = true;
         }
         if icon_button(
             ui,
@@ -156,7 +153,6 @@ fn build_edit_menu_section(
         .clicked()
         {
             actions.push(UiAction::FlipVertical);
-            *close_flag = true;
         }
         if icon_button(
             ui,
@@ -176,7 +172,6 @@ fn build_edit_menu_section(
 
     if menu_action_row(ui, MENU_WIDTH, "Rotate 180°", "", has_image, false).clicked() {
         actions.push(UiAction::Rotate180);
-        *close_flag = true;
     }
     if menu_action_row(ui, MENU_WIDTH, "Resize...", "Ctrl+R", has_image, false).clicked() {
         actions.push(UiAction::OpenResizeDialog);
@@ -214,7 +209,6 @@ fn build_edit_menu_section(
         .clicked()
         {
             actions.push(UiAction::ApplyQuickFilter(QuickFilter::AutoContrast));
-            *close_flag = true;
         }
         if menu_chip(
             ui,
@@ -226,7 +220,6 @@ fn build_edit_menu_section(
         .clicked()
         {
             actions.push(UiAction::ApplyQuickFilter(QuickFilter::AutoLevels));
-            *close_flag = true;
         }
     });
     ui.add_space(3.0);
@@ -235,15 +228,12 @@ fn build_edit_menu_section(
         ui.spacing_mut().item_spacing.x = 4.0;
         if menu_chip(ui, third_chip, "Negative", "Negative (Ctrl+I)", has_image).clicked() {
             actions.push(UiAction::ApplyQuickFilter(QuickFilter::Negative));
-            *close_flag = true;
         }
         if menu_chip(ui, third_chip, "Sepia", "Sepia", has_image).clicked() {
             actions.push(UiAction::ApplyQuickFilter(QuickFilter::Sepia));
-            *close_flag = true;
         }
         if menu_chip(ui, third_chip, "Mono", "Monochrome (G)", has_image).clicked() {
             actions.push(UiAction::ApplyMonochrome);
-            *close_flag = true;
         }
     });
     ui.add_space(3.0);
@@ -255,13 +245,11 @@ fn build_edit_menu_section(
         && menu_action_row(ui, MENU_WIDTH, "Undo Edit", "Ctrl+Z", true, false).clicked()
     {
         actions.push(UiAction::EditUndo);
-        *close_flag = true;
     }
     if state.can_edit_redo
         && menu_action_row(ui, MENU_WIDTH, "Redo Edit", "Ctrl+Y", true, false).clicked()
     {
         actions.push(UiAction::EditRedo);
-        *close_flag = true;
     }
 }
 
