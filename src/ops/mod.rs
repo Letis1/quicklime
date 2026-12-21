@@ -10,8 +10,8 @@ pub use edit::{
     Orientation, ResizeFilter, apply_color_adjustments_rgba, apply_crop_drag,
     apply_monochrome_rgba, bake_color_adjustments_rgba_in_place, bake_monochrome_rgba,
     censor_rgba_region, crop_rgba, fit_crop_to_aspect, flip_horizontal, flip_vertical,
-    is_rgba_monochrome, nudge_crop_rect, render_censor_preview_rgba, resize_rgba, rotate_90_ccw,
-    rotate_90_cw, rotate_180, srgb_rgb_to_luma_u8,
+    nudge_crop_rect, render_censor_preview_rgba, resize_rgba, rotate_90_ccw, rotate_90_cw,
+    rotate_180, srgb_rgb_to_luma_u8,
 };
 #[allow(unused_imports)]
 pub use edit::{AnimResize, apply_color_adjustments_rgb};

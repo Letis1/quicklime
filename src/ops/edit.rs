@@ -50,14 +50,6 @@ pub fn bake_monochrome_rgba(rgba: &mut [u8]) {
     }
 }
 
-/// Returns `true` when every pixel in tightly packed RGBA8 bytes already has equal RGB channels.
-pub fn is_rgba_monochrome(rgba: &[u8]) -> bool {
-    rgba.as_chunks::<4>()
-        .0
-        .iter()
-        .all(|px| px[0] == px[1] && px[1] == px[2])
-}
-
 /// Returns a monochrome Rec. 709 copy of `frame`, preserving dimensions, alpha, and frame delay.
 pub fn apply_monochrome_rgba(frame: &DecodedFrame) -> DecodedFrame {
     let mut rgba = frame.rgba.clone();
@@ -2189,18 +2181,14 @@ impl AnimEditSession {
         Ok(true)
     }
 
-    /// Records a one-shot monochrome conversion, returning `false` if already monochrome.
-    pub fn push_monochrome(&mut self) -> bool {
-        if self.current.monochrome {
-            return false;
-        }
+    /// Records a monochrome conversion step in the animation edit history.
+    pub fn push_monochrome(&mut self) {
         self.undo_stack.push((self.current.clone(), None));
         if self.undo_stack.len() > MAX_ANIM_EDIT_UNDO_STEPS {
             self.undo_stack.remove(0);
         }
         self.redo_stack.clear();
         self.current.monochrome = true;
-        true
     }
 
     /// Undoes the most recent edit, returning `(new_state, inverse_crop_op)`.
@@ -2241,9 +2229,9 @@ mod tests {
         CropRect, CropTransform, EditSession, Orientation, ResizeFilter,
         apply_color_adjustments_rgb, apply_color_adjustments_rgba, apply_crop_drag,
         apply_monochrome_rgba, bake_monochrome_rgba, blur_rgba_region, censor_rgba_region,
-        crop_rgba, fit_crop_to_aspect, flip_horizontal, flip_vertical, is_rgba_monochrome,
-        nudge_crop_rect, pixelate_rgba_region, render_censor_preview_rgba, resize_rgba,
-        rotate_90_ccw, rotate_90_cw, rotate_180, srgb_rgb_to_luma_u8,
+        crop_rgba, fit_crop_to_aspect, flip_horizontal, flip_vertical, nudge_crop_rect,
+        pixelate_rgba_region, render_censor_preview_rgba, resize_rgba, rotate_90_ccw, rotate_90_cw,
+        rotate_180, srgb_rgb_to_luma_u8,
     };
     use crate::codec::DecodedFrame;
 
@@ -2660,10 +2648,10 @@ mod tests {
     }
 
     #[test]
-    fn anim_edit_session_interleaves_monochrome_with_orientation_and_rejects_duplicate() {
+    fn anim_edit_session_interleaves_monochrome_with_orientation_and_records_repeat() {
         let mut session = AnimEditSession::new(4, 3);
         session.push(CropTransform::RotateCw);
-        assert!(session.push_monochrome());
+        session.push_monochrome();
         assert!(session.is_monochrome());
         assert!(session.is_dirty());
 
@@ -2696,18 +2684,18 @@ mod tests {
             ))
         );
 
-        // Duplicate monochrome push must not alter undo/redo or dirty state.
-        session.undo().expect("undo monochrome to populate redo");
-        assert!(session.can_redo());
-        session.redo().expect("redo monochrome");
+        // Repeating monochrome records an idempotent edit step and clears redo history.
         session.push(CropTransform::FlipHorizontal);
         session.undo().expect("undo flip to populate redo");
         assert!(session.can_redo());
-        assert!(!session.push_monochrome());
-        assert!(session.can_redo());
+        session.push_monochrome();
+        assert!(!session.can_redo());
+        assert!(session.is_monochrome());
 
         session.mark_saved();
         assert!(!session.is_dirty());
+        let (after_undo_repeat, _) = session.undo().expect("undo repeated monochrome");
+        assert!(after_undo_repeat.monochrome);
         let (undone_to_rotated_color, op2) = session.undo().expect("undo monochrome from saved");
         assert_eq!(op2, None);
         assert!(!undone_to_rotated_color.monochrome);
@@ -2785,7 +2773,7 @@ mod tests {
         };
         assert!(session.push_crop(r3));
         let step5_cropped = crop_rgba(&step4_resized, r3).expect("step5 crop");
-        assert!(session.push_monochrome());
+        session.push_monochrome();
         let step6_expected = apply_monochrome_rgba(&step5_cropped);
 
         assert_eq!(session.current_dimensions(), (2, 3));
@@ -2844,9 +2832,7 @@ mod tests {
         assert!(lg > lr && lr > lb);
 
         let mut rgba = vec![255, 0, 0, 128, 40, 200, 10, 255];
-        assert!(!is_rgba_monochrome(&rgba));
         bake_monochrome_rgba(&mut rgba);
-        assert!(is_rgba_monochrome(&rgba));
         assert_eq!(rgba[0], rgba[1]);
         assert_eq!(rgba[1], rgba[2]);
         assert_eq!(rgba[3], 128);
@@ -2865,7 +2851,6 @@ mod tests {
             (baked.width, baked.height, baked.delay),
             (2, 1, frame.delay)
         );
-        assert!(is_rgba_monochrome(&baked.rgba));
         assert_eq!(baked.rgba, rgba);
     }
 

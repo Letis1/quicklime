@@ -15,8 +15,7 @@ use crate::ops::{
     apply_monochrome_rgba, apply_quick_filter_rgba, apply_spatial_filter_rgba,
     bake_color_adjustments_rgba_in_place, bake_monochrome_rgba, bake_spatial_filter_rgba_in_place,
     censor_rgba_region, compute_auto_contrast_bounds, crop_rgba, flip_horizontal, flip_vertical,
-    is_rgba_monochrome, render_censor_preview_rgba, resize_rgba, rotate_90_ccw, rotate_90_cw,
-    rotate_180,
+    render_censor_preview_rgba, resize_rgba, rotate_90_ccw, rotate_90_cw, rotate_180,
 };
 use crate::platform;
 use crate::source::{MemorySource, normalized_path_id};
@@ -1844,12 +1843,6 @@ impl QuicklimeApp {
             return;
         }
         if let Some((anim_fmt, (src_w, src_h))) = self.editable_anim_info() {
-            if self.edit.active_anim_monochrome() {
-                self.ui_state
-                    .show_toast("Already monochrome", Duration::from_secs(2));
-                self.request_redraw();
-                return;
-            }
             if let Err(err) = self.ensure_anim_source_bytes() {
                 self.ui_state.show_toast(
                     format!("Monochrome edit failed: {err}"),
@@ -1862,9 +1855,7 @@ impl QuicklimeApp {
                 .edit
                 .anim_edit
                 .get_or_insert_with(|| (anim_fmt, AnimEditSession::new(src_w, src_h)));
-            if !session.push_monochrome() {
-                return;
-            }
+            session.push_monochrome();
             let next_state = session.current().clone();
             self.schedule_anim_pre_encode(anim_fmt, &next_state);
             self.sync_edit_ui_state();
@@ -1874,15 +1865,6 @@ impl QuicklimeApp {
             return;
         }
 
-        let Some(frame) = self.active_frame_for_edit() else {
-            return;
-        };
-        if is_rgba_monochrome(&frame.rgba) {
-            self.ui_state
-                .show_toast("Already monochrome", Duration::from_secs(2));
-            self.request_redraw();
-            return;
-        }
         self.apply_pixel_transform(None, PixelEditKind::Lossy, |f| Ok(apply_monochrome_rgba(f)));
     }
 
