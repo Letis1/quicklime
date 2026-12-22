@@ -11,6 +11,7 @@ mod save_panel;
 mod state;
 mod theme;
 mod top_bar;
+mod video_bar;
 
 #[allow(unused_imports)]
 pub use info_panel::format_file_size;
@@ -19,7 +20,7 @@ pub use state::{
     CensorUiState, ColorAdjustUiState, CropDragState, CropUiState, DeleteConfirmState,
     FileTreeNode, PasswordPromptState, PermanentDeleteReason, PrintModalState, RenameState,
     ResizeModalState, SavePanelState, Toast, UiAction, UiFrameOutput, UiState, UnsavedModalState,
-    WallpaperModalState, WindowsIntegrationState, build_wallpaper_preview_image,
+    VideoUiState, WallpaperModalState, WindowsIntegrationState, build_wallpaper_preview_image,
 };
 #[allow(unused_imports)]
 pub use theme::{
@@ -46,6 +47,9 @@ pub fn build_ui(ui: &mut egui::Ui, state: &mut UiState) -> UiFrameOutput {
     if !state.fullscreen {
         top_bar::build_top_bar(ui, state, &mut actions, has_modal);
         bottom_bar::build_bottom_bar(ui, state, &mut actions, has_modal);
+        if state.video.is_some() {
+            video_bar::build_video_bar(ui, state, &mut actions, has_modal);
+        }
 
         if state.crop.is_some() {
             crop_censor::build_crop_panel(ui, state, &mut actions, has_modal);

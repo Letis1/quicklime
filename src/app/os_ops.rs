@@ -20,7 +20,7 @@ use crate::settings;
 use crate::source::folder::{MAX_ENCODED_FILE_BYTES, read_bytes_and_revision_with_limit};
 use crate::source::{
     EntryId, EntryRevision, ImageSource, MemorySource, SUPPORTED_ARCHIVE_EXTENSIONS,
-    SUPPORTED_IMAGE_EXTENSIONS, is_archive_path,
+    SUPPORTED_IMAGE_EXTENSIONS, SUPPORTED_VIDEO_EXTENSIONS, is_archive_path,
 };
 use crate::ui::{
     DeleteConfirmState, PermanentDeleteReason, PrintModalState, RenameState, WallpaperModalState,
@@ -28,6 +28,7 @@ use crate::ui::{
 };
 
 use super::edit::PendingUnsavedAction;
+use super::source::entry_is_video;
 use super::{AppEvent, QuicklimeApp, absolutize_path, archive_password_key, paths_match};
 
 pub(crate) struct FileOpOutcome {
@@ -289,7 +290,7 @@ impl QuicklimeApp {
     }
 
     pub(super) fn open_wallpaper_dialog(&mut self) {
-        if self.ui_state.has_modal() {
+        if self.ui_state.has_modal() || self.media.video_player.is_some() {
             return;
         }
         let Some((img_w, img_h, rgba)) = self.export_active_rgba() else {
@@ -331,6 +332,9 @@ impl QuicklimeApp {
     }
 
     pub(super) fn set_active_as_wallpaper(&mut self, style: WallpaperStyle) {
+        if self.media.video_player.is_some() {
+            return;
+        }
         let Some((width, height, rgba)) = self.export_active_rgba() else {
             self.ui_state
                 .show_toast("No image loaded", Duration::from_secs(2));
@@ -757,13 +761,15 @@ impl QuicklimeApp {
     pub(super) fn open_file_dialog(&mut self) {
         let all_supported: Vec<&str> = SUPPORTED_IMAGE_EXTENSIONS
             .iter()
+            .chain(SUPPORTED_VIDEO_EXTENSIONS.iter())
             .chain(SUPPORTED_ARCHIVE_EXTENSIONS.iter())
             .copied()
             .collect();
         let mut dialog = rfd::FileDialog::new()
-            .set_title("Open Image or Archive")
-            .add_filter("Images & Archives", &all_supported)
+            .set_title("Open Media or Archive")
+            .add_filter("Media & Archives", &all_supported)
             .add_filter("Supported Images", SUPPORTED_IMAGE_EXTENSIONS)
+            .add_filter("Videos", SUPPORTED_VIDEO_EXTENSIONS)
             .add_filter("Archives (ZIP, 7z, RAR)", SUPPORTED_ARCHIVE_EXTENSIONS)
             .add_filter("All Files", &["*"]);
         if let Some(window) = &self.window {
@@ -895,32 +901,41 @@ impl QuicklimeApp {
             return;
         }
 
+        let players_to_release = self.take_video_players_for_path(&path);
         let panic_id = entry_id.clone();
         let panic_path = path.clone();
         let panic_name = display_name.clone();
-        let _ = self.spawn_file_op_worker(
-            "Deleting...",
-            folder_dir,
-            move |_| {
-                let result = platform::move_to_recycle_bin(&path);
-                FileOpResultKind::Recycle {
-                    entry_id,
+        if self
+            .spawn_file_op_worker(
+                "Deleting...",
+                folder_dir,
+                move |_| {
+                    for mut player in players_to_release {
+                        player.shutdown_blocking();
+                    }
+                    let result = platform::move_to_recycle_bin(&path);
+                    FileOpResultKind::Recycle {
+                        entry_id,
+                        revision,
+                        path,
+                        display_name,
+                        file_size,
+                        result,
+                    }
+                },
+                move || FileOpResultKind::Recycle {
+                    entry_id: panic_id,
                     revision,
-                    path,
-                    display_name,
+                    path: panic_path,
+                    display_name: panic_name,
                     file_size,
-                    result,
-                }
-            },
-            move || FileOpResultKind::Recycle {
-                entry_id: panic_id,
-                revision,
-                path: panic_path,
-                display_name: panic_name,
-                file_size,
-                result: Err("unexpected internal error during Recycle Bin delete".to_owned()),
-            },
-        );
+                    result: Err("unexpected internal error during Recycle Bin delete".to_owned()),
+                },
+            )
+            .is_err()
+        {
+            self.reopen_active_video_if_released();
+        }
     }
 
     pub(super) fn confirm_permanent_delete(&mut self) {
@@ -944,22 +959,31 @@ impl QuicklimeApp {
         }
 
         let folder_dir = folder.dir_path().to_path_buf();
+        let players_to_release = self.take_video_players_for_path(&confirm.path);
         let entry_id = confirm.entry_id;
         let expected_revision = confirm.expected_revision;
         let path = confirm.path;
         let panic_id = entry_id.clone();
-        let _ = self.spawn_file_op_worker(
-            "Deleting...",
-            folder_dir,
-            move |_| {
-                let result = delete_permanently_if_revision_matches(&path, expected_revision);
-                FileOpResultKind::PermanentDelete { entry_id, result }
-            },
-            move || FileOpResultKind::PermanentDelete {
-                entry_id: panic_id,
-                result: Err("unexpected internal error during permanent delete".to_owned()),
-            },
-        );
+        if self
+            .spawn_file_op_worker(
+                "Deleting...",
+                folder_dir,
+                move |_| {
+                    for mut player in players_to_release {
+                        player.shutdown_blocking();
+                    }
+                    let result = delete_permanently_if_revision_matches(&path, expected_revision);
+                    FileOpResultKind::PermanentDelete { entry_id, result }
+                },
+                move || FileOpResultKind::PermanentDelete {
+                    entry_id: panic_id,
+                    result: Err("unexpected internal error during permanent delete".to_owned()),
+                },
+            )
+            .is_err()
+        {
+            self.reopen_active_video_if_released();
+        }
     }
 
     pub(super) fn request_restore_last_deleted(&mut self) {
@@ -1122,6 +1146,7 @@ impl QuicklimeApp {
             return;
         };
         let folder_dir = folder.dir_path().to_path_buf();
+        let players_to_release = self.take_video_players_for_path(&rename.old_path);
         let old_id = rename.entry_id;
         let old_key = CacheKey {
             source_id: self.source.source_id,
@@ -1133,24 +1158,43 @@ impl QuicklimeApp {
         let panic_id = old_id.clone();
         let panic_key = old_key.clone();
 
-        let _ = self.spawn_file_op_worker(
-            "Renaming...",
-            folder_dir,
-            move |_| {
-                let result = rename_file_if_revision_matches(&old_path, expected_rev, &new_path)
-                    .map(|()| new_path);
-                FileOpResultKind::Rename {
-                    old_id,
-                    old_key,
-                    result,
-                }
-            },
-            move || FileOpResultKind::Rename {
-                old_id: panic_id,
-                old_key: panic_key,
-                result: Err("unexpected internal error during rename".to_owned()),
-            },
-        );
+        if self
+            .spawn_file_op_worker(
+                "Renaming...",
+                folder_dir,
+                move |_| {
+                    for mut player in players_to_release {
+                        player.shutdown_blocking();
+                    }
+                    let result =
+                        rename_file_if_revision_matches(&old_path, expected_rev, &new_path)
+                            .map(|()| new_path);
+                    FileOpResultKind::Rename {
+                        old_id,
+                        old_key,
+                        result,
+                    }
+                },
+                move || FileOpResultKind::Rename {
+                    old_id: panic_id,
+                    old_key: panic_key,
+                    result: Err("unexpected internal error during rename".to_owned()),
+                },
+            )
+            .is_err()
+        {
+            self.reopen_active_video_if_released();
+        }
+    }
+
+    fn reopen_active_video_if_released(&mut self) {
+        if self.media.video_player.is_none()
+            && self.media.active_image.is_none()
+            && let Some(source) = self.source.source.clone()
+            && entry_is_video(source.as_ref(), self.source.active_index)
+        {
+            self.open_video_entry(&source, self.source.active_index);
+        }
     }
 
     pub(super) fn reveal_active_in_explorer(&mut self) {
@@ -1237,6 +1281,7 @@ impl QuicklimeApp {
                     self.reconcile_entry_removed(&entry_id, &path);
                 }
                 Ok(RecycleOutcome::NotRecyclable(reason)) => {
+                    self.reopen_active_video_if_released();
                     if same_source && !self.ui_state.has_modal() {
                         self.ui_state.delete_confirm = Some(DeleteConfirmState {
                             entry_id,
@@ -1255,6 +1300,7 @@ impl QuicklimeApp {
                     }
                 }
                 Err(err) => {
+                    self.reopen_active_video_if_released();
                     self.ui_state
                         .show_toast(format!("Delete failed: {err}"), Duration::from_secs(3));
                 }
@@ -1275,6 +1321,7 @@ impl QuicklimeApp {
                     self.reconcile_entry_removed(&resolved_id, dummy_path);
                 }
                 Err(err) => {
+                    self.reopen_active_video_if_released();
                     self.ui_state.show_toast(
                         format!("Permanent delete failed: {err}"),
                         Duration::from_secs(3),
@@ -1368,6 +1415,7 @@ impl QuicklimeApp {
                     }
                 }
                 Err(err) => {
+                    self.reopen_active_video_if_released();
                     if let Some(rp) = &mut self.ui_state.rename_prompt {
                         rp.error_message = Some(err);
                         rp.request_focus = true;

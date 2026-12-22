@@ -9,7 +9,7 @@ use crate::platform::{self, FolderWatcher};
 use crate::source::archive::{self, ArchiveOpenError};
 use crate::source::{
     EntryId, FolderSortOrder, FolderSource, ImageSource, SourceError, is_archive_path,
-    normalized_path_id,
+    is_supported_video_extension, normalized_path_id,
 };
 use crate::ui::PasswordPromptState;
 
@@ -387,8 +387,9 @@ impl QuicklimeApp {
     pub(super) fn apply_open_error(&mut self, path: PathBuf, err: String) {
         self.ui_state.opening_label = None;
         if self.source.source.is_some() {
-            self.ui_state.loading =
-                self.media.active_image.is_none() && self.ui_state.error_message.is_none();
+            self.ui_state.loading = self.media.active_image.is_none()
+                && self.media.video_player.is_none()
+                && self.ui_state.error_message.is_none();
             self.ui_state.show_toast(err, Duration::from_secs(4));
             self.request_redraw();
             return;
@@ -476,14 +477,22 @@ impl QuicklimeApp {
             return;
         }
         let index = index.min(source.len() - 1);
-        let cached_entry = cache_key_for(source.as_ref(), self.source.source_id, index)
-            .and_then(|key| self.cache.get(&key));
-        let already_active = cached_entry.as_ref().is_some_and(|cached| {
-            self.media
-                .active_image
+        let entry_key = cache_key_for(source.as_ref(), self.source.source_id, index);
+        let already_active = if entry_is_video(source.as_ref(), index) {
+            self.media.video_player.is_some()
+                && entry_key.is_some()
+                && self.media.active_video_key == entry_key
+        } else {
+            entry_key
                 .as_ref()
-                .is_some_and(|cur| Arc::ptr_eq(cur, cached))
-        });
+                .and_then(|key| self.cache.get(key))
+                .is_some_and(|cached| {
+                    self.media
+                        .active_image
+                        .as_ref()
+                        .is_some_and(|cur| Arc::ptr_eq(cur, &cached))
+                })
+        };
 
         if !already_active && !self.guard_unsaved(PendingUnsavedAction::SelectEntry(index)) {
             return;
@@ -507,14 +516,23 @@ impl QuicklimeApp {
             return;
         }
         let index = index.min(source.len() - 1);
-        let cached_entry = cache_key_for(source.as_ref(), self.source.source_id, index)
-            .and_then(|key| self.cache.get(&key));
-        let already_active = cached_entry.as_ref().is_some_and(|cached| {
-            self.media
-                .active_image
+        let entry_key = cache_key_for(source.as_ref(), self.source.source_id, index);
+        let is_video = entry_is_video(source.as_ref(), index);
+        let already_active = if is_video {
+            self.media.video_player.is_some()
+                && entry_key.is_some()
+                && self.media.active_video_key == entry_key
+        } else {
+            entry_key
                 .as_ref()
-                .is_some_and(|cur| Arc::ptr_eq(cur, cached))
-        });
+                .and_then(|key| self.cache.get(key))
+                .is_some_and(|cached| {
+                    self.media
+                        .active_image
+                        .as_ref()
+                        .is_some_and(|cur| Arc::ptr_eq(cur, &cached))
+                })
+        };
 
         self.source.active_index = index;
         self.source.active_entry_id = source.entry_id(index);
@@ -567,7 +585,12 @@ impl QuicklimeApp {
         self.ui_state.anim_playing = false;
         self.ui_state.anim_is_multi_page = false;
 
-        if let Some(key) = cache_key_for(source.as_ref(), self.source.source_id, index)
+        if is_video {
+            if let Some(gpu) = &mut self.gpu {
+                gpu.frame_renderer.viewport_mut().clear_image();
+            }
+            self.open_video_entry(&source, index);
+        } else if let Some(key) = entry_key
             && let Some(cached) = self.cache.get(&key)
         {
             self.activate_decoded_image(cached);
@@ -979,6 +1002,13 @@ impl QuicklimeApp {
                             self.edit.last_self_save = None;
                             self.refresh_fs_metadata();
                         }
+                    } else if entry_is_video(updated_arc.as_ref(), new_idx) {
+                        self.source.pending_reload_notice_key = None;
+                        self.open_video_entry(&source, new_idx);
+                        self.ui_state
+                            .show_toast("Reloaded updated video", Duration::from_secs(2));
+                        self.cache
+                            .request_and_prefetch(&source, self.source.source_id, new_idx);
                     } else {
                         self.source.pending_reload_notice_key =
                             cache_key_for(updated_arc.as_ref(), self.source.source_id, new_idx);
@@ -1039,4 +1069,12 @@ impl QuicklimeApp {
         }
         self.update_window_title();
     }
+}
+
+pub(super) fn entry_is_video(source: &dyn ImageSource, index: usize) -> bool {
+    source
+        .entry_meta(index)
+        .and_then(|meta| meta.extension)
+        .as_deref()
+        .is_some_and(is_supported_video_extension)
 }

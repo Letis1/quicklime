@@ -73,7 +73,21 @@ impl QuicklimeApp {
             .and_then(|c| c.spatial_filter)
             .map(|f| f.clamped())
             .filter(|f| !f.is_identity());
-        let Some(img) = &self.media.active_image else {
+        let dims = self
+            .media
+            .active_displayed_frame
+            .as_ref()
+            .map(|f| (f.width, f.height))
+            .or_else(|| {
+                self.media.active_image.as_ref().map(|img| {
+                    img.frames
+                        .get(self.media.anim.frame_index)
+                        .or_else(|| img.frames.first())
+                        .map(|f| (f.width, f.height))
+                        .unwrap_or_else(|| img.dimensions())
+                })
+            });
+        let Some((iw, ih)) = dims else {
             self.camera.transform = ViewportTransform {
                 zoom: 1.0,
                 pan_offset: [0.0, 0.0],
@@ -86,19 +100,6 @@ impl QuicklimeApp {
             self.ui_state.zoom_percent = 100.0;
             return;
         };
-
-        let (iw, ih) = self
-            .media
-            .active_displayed_frame
-            .as_ref()
-            .map(|f| (f.width, f.height))
-            .or_else(|| {
-                img.frames
-                    .get(self.media.anim.frame_index)
-                    .or_else(|| img.frames.first())
-                    .map(|f| (f.width, f.height))
-            })
-            .unwrap_or_else(|| img.dimensions());
         let vp = [
             self.camera.last_viewport_rect.width,
             self.camera.last_viewport_rect.height,
@@ -152,7 +153,13 @@ impl QuicklimeApp {
         if !factor.is_finite() || factor <= 0.0 {
             return;
         }
-        let Some((iw, ih)) = self.active_image_dimensions() else {
+        let Some((iw, ih)) = self
+            .media
+            .active_displayed_frame
+            .as_ref()
+            .map(|f| (f.width, f.height))
+            .or_else(|| self.active_image_dimensions())
+        else {
             return;
         };
         let vp = [

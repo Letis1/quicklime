@@ -50,6 +50,7 @@ pub(crate) enum AppEvent {
     DecodeReady,
     AnimFrameReady,
     SvgRasterReady,
+    VideoUpdated(u64),
     FontsLoaded,
     StartupFastDecodeReady,
     SourceOpened,
@@ -154,6 +155,11 @@ impl QuicklimeApp {
         let svg_zoom = SvgZoomState::new(move || {
             let _ = svg_proxy.send_event(AppEvent::SvgRasterReady);
         });
+        let media = MediaState::new(
+            loaded_settings.video_volume,
+            loaded_settings.video_muted,
+            loaded_settings.video_loop,
+        );
         let settings = SettingsState::new(settings_path, loaded_settings, settings_load_error);
         let save_notifier = save_preview_event_notifier(proxy.clone());
 
@@ -170,7 +176,7 @@ impl QuicklimeApp {
             color_target,
             startup: StartupState::new(pending_fallback_fonts),
             source: SourceState::new(),
-            media: MediaState::default(),
+            media,
             edit: EditState::new(save_notifier),
             camera,
             svg_zoom,
@@ -358,7 +364,9 @@ impl QuicklimeApp {
         );
         self.camera.last_viewport_rect = viewport_rect;
 
-        if ui_output.canvas_drag_delta != egui::Vec2::ZERO && self.media.active_image.is_some() {
+        if ui_output.canvas_drag_delta != egui::Vec2::ZERO
+            && (self.media.active_image.is_some() || self.media.video_player.is_some())
+        {
             self.camera.pan_offset[0] += ui_output.canvas_drag_delta.x * pixels_per_point;
             self.camera.pan_offset[1] += ui_output.canvas_drag_delta.y * pixels_per_point;
         }
@@ -463,6 +471,7 @@ impl Drop for QuicklimeApp {
     fn drop(&mut self) {
         self.touchpad_pinch_hook = None;
         self.cancel_and_clear_svg_zoom();
+        self.begin_shutdown_all_videos();
         self.cancel_anim_pre_encode();
         self.source.folder_watcher = None;
         self.sync_settings_from_runtime();
@@ -617,6 +626,7 @@ impl ApplicationHandler<AppEvent> for QuicklimeApp {
             AppEvent::DecodeReady => self.handle_decode_ready(),
             AppEvent::AnimFrameReady => self.handle_anim_frame_ready(),
             AppEvent::SvgRasterReady => self.handle_svg_raster_ready(),
+            AppEvent::VideoUpdated(session_id) => self.handle_video_updated(session_id),
             AppEvent::FontsLoaded => {
                 if self.apply_pending_fallback_fonts() {
                     self.request_redraw();

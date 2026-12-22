@@ -9,6 +9,7 @@ mod render;
 mod settings;
 mod source;
 mod ui;
+mod video;
 
 use std::path::PathBuf;
 use winit::event_loop::{ControlFlow, EventLoop};

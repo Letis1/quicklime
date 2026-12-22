@@ -14,6 +14,7 @@ use super::{
 use crate::source::natural_sort::natural_path_cmp;
 use crate::source::{
     EntryId, EntryMeta, EntryRevision, EntrySummary, ImageSource, SourceCapabilities, SourceError,
+    is_supported_video_extension,
 };
 
 #[derive(Debug, Clone)]
@@ -211,7 +212,10 @@ fn run_sevenz_block_cursor(
             state.req = None;
             state.reply = Some(Ok(bytes));
             cv.notify_all();
-        } else if !already_stored && meta.byte_size <= MAX_ARCHIVE_ENTRY_BYTES {
+        } else if !already_stored
+            && !is_supported_video_extension(&meta.extension)
+            && meta.byte_size <= MAX_ARCHIVE_ENTRY_BYTES
+        {
             let bytes = read_bounded(reader, MAX_ARCHIVE_ENTRY_BYTES, Some(meta.byte_size))
                 .map_err(|err| std::io::Error::other(err.to_string()))?;
             store
@@ -488,7 +492,10 @@ impl SevenZSource {
                     .lock()
                     .expect("7z spill store mutex poisoned")
                     .contains(entry_idx);
-                if !already_stored && meta.byte_size <= MAX_ARCHIVE_ENTRY_BYTES {
+                if !already_stored
+                    && !is_supported_video_extension(&meta.extension)
+                    && meta.byte_size <= MAX_ARCHIVE_ENTRY_BYTES
+                {
                     let bytes = read_bounded(reader, MAX_ARCHIVE_ENTRY_BYTES, Some(meta.byte_size))
                         .map_err(|err| std::io::Error::other(err.to_string()))?;
                     self.store

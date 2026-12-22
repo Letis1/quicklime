@@ -22,7 +22,7 @@ fn build_edit_menu_section(
     close_flag: &mut bool,
     with_section_dividers: bool,
 ) {
-    let has_image = state.image_dimensions.is_some();
+    let has_image = state.image_dimensions.is_some() && state.video.is_none();
 
     if menu_tool_row(
         ui,
@@ -274,6 +274,8 @@ pub(super) fn build_edit_popover(ui: &mut egui::Ui, state: &UiState, actions: &m
 pub(super) fn build_more_popover(ui: &mut egui::Ui, state: &UiState, actions: &mut Vec<UiAction>) {
     ui.spacing_mut().item_spacing.y = 1.5;
     let has_image = state.image_dimensions.is_some();
+    let is_video = state.video.is_some();
+    let copy_label = if is_video { "Copy Frame" } else { "Copy Image" };
     let can_delete_now =
         state.can_delete_entry && state.entry_count > 0 && state.file_op_label.is_none();
     let can_rename_now =
@@ -303,7 +305,7 @@ pub(super) fn build_more_popover(ui: &mut egui::Ui, state: &UiState, actions: &m
 
     ui.separator();
 
-    if menu_action_row(ui, MENU_WIDTH, "Copy Image", "Ctrl+C", has_image, false).clicked() {
+    if menu_action_row(ui, MENU_WIDTH, copy_label, "Ctrl+C", has_image, false).clicked() {
         actions.push(UiAction::CopyImage);
         close_now = true;
     }
@@ -320,7 +322,16 @@ pub(super) fn build_more_popover(ui: &mut egui::Ui, state: &UiState, actions: &m
         actions.push(UiAction::RevealInExplorer);
         close_now = true;
     }
-    if menu_action_row(ui, MENU_WIDTH, "Set as Wallpaper...", "", has_image, false).clicked() {
+    if menu_action_row(
+        ui,
+        MENU_WIDTH,
+        "Set as Wallpaper...",
+        "",
+        has_image && !is_video,
+        false,
+    )
+    .clicked()
+    {
         actions.push(UiAction::OpenWallpaperDialog);
         close_now = true;
     }
@@ -441,6 +452,8 @@ pub(super) fn build_context_menu_overlay(
     }
 
     let has_image = state.image_dimensions.is_some();
+    let is_video = state.video.is_some();
+    let copy_label = if is_video { "Copy Frame" } else { "Copy Image" };
     let can_delete_now =
         state.can_delete_entry && state.entry_count > 0 && state.file_op_label.is_none();
     let can_rename_now =
@@ -495,7 +508,7 @@ pub(super) fn build_context_menu_overlay(
 
                     ui.separator();
 
-                    if menu_action_row(ui, MENU_WIDTH, "Copy Image", "Ctrl+C", has_image, false)
+                    if menu_action_row(ui, MENU_WIDTH, copy_label, "Ctrl+C", has_image, false)
                         .clicked()
                     {
                         actions.push(UiAction::CopyImage);
@@ -522,8 +535,15 @@ pub(super) fn build_context_menu_overlay(
                         actions.push(UiAction::RevealInExplorer);
                         close_menu = true;
                     }
-                    if menu_action_row(ui, MENU_WIDTH, "Set as Wallpaper...", "", has_image, false)
-                        .clicked()
+                    if menu_action_row(
+                        ui,
+                        MENU_WIDTH,
+                        "Set as Wallpaper...",
+                        "",
+                        has_image && !is_video,
+                        false,
+                    )
+                    .clicked()
                     {
                         actions.push(UiAction::OpenWallpaperDialog);
                         close_menu = true;

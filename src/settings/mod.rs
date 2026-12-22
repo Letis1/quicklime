@@ -51,6 +51,9 @@ pub struct Settings {
     pub info_panel_width: f32,
     pub sort_order: FolderSortOrder,
     pub match_explorer_sort: bool,
+    pub video_volume: f32,
+    pub video_muted: bool,
+    pub video_loop: bool,
 }
 
 impl Default for Settings {
@@ -66,6 +69,9 @@ impl Default for Settings {
             info_panel_width: INFO_PANEL_DEFAULT_WIDTH,
             sort_order: FolderSortOrder::default(),
             match_explorer_sort: true,
+            video_volume: 1.0,
+            video_muted: false,
+            video_loop: true,
         }
     }
 }
@@ -230,6 +236,20 @@ pub fn parse_toml(text: &str) -> Result<Settings, String> {
         }
     }
 
+    if let Some(video) = doc.get("video").and_then(Item::as_table_like) {
+        if let Some(vol) = video.get("volume").and_then(as_f32_num)
+            && vol.is_finite()
+        {
+            settings.video_volume = (vol.clamp(0.0, 1.0) * 100.0).round() / 100.0;
+        }
+        if let Some(muted) = video.get("muted").and_then(Item::as_bool) {
+            settings.video_muted = muted;
+        }
+        if let Some(loop_playback) = video.get("loop_playback").and_then(Item::as_bool) {
+            settings.video_loop = loop_playback;
+        }
+    }
+
     Ok(settings)
 }
 
@@ -314,6 +334,14 @@ impl Settings {
             sort["key"] = value(key_str);
             sort["direction"] = value(dir_str);
             sort["match_explorer"] = value(self.match_explorer_sort);
+        }
+
+        {
+            let video = ensure_table(&mut doc, "video");
+            let vol = f64::from((self.video_volume.clamp(0.0, 1.0) * 100.0).round()) / 100.0;
+            video["volume"] = value(vol);
+            video["muted"] = value(self.video_muted);
+            video["loop_playback"] = value(self.video_loop);
         }
 
         doc.to_string()
@@ -566,6 +594,9 @@ keep_me = \"yes\"
             }
         );
         assert!(!parsed.match_explorer_sort);
+        assert_eq!(parsed.video_volume, 1.0);
+        assert!(!parsed.video_muted);
+        assert!(parsed.video_loop);
 
         let updated = Settings {
             window_maximized: true,
@@ -574,6 +605,9 @@ keep_me = \"yes\"
                 key: SortKey::Size,
                 direction: SortDirection::Ascending,
             },
+            video_volume: 0.65,
+            video_muted: true,
+            video_loop: false,
             ..parsed
         };
         let serialized = updated.to_toml_string(Some(existing));

@@ -426,6 +426,9 @@ impl QuicklimeApp {
     }
 
     pub(super) fn active_frame_for_edit(&self) -> Option<Arc<DecodedFrame>> {
+        if self.media.video_player.is_some() {
+            return None;
+        }
         if let Some(session) = &self.edit.session {
             return Some(Arc::clone(session.current()));
         }
@@ -492,6 +495,9 @@ impl QuicklimeApp {
     }
 
     pub(super) fn apply_orientation_edit(&mut self, op: CropTransform) {
+        if self.media.video_player.is_some() {
+            return;
+        }
         if let Some((anim_fmt, (src_w, src_h))) = self.editable_anim_info() {
             if let Err(err) = self.ensure_anim_source_bytes() {
                 self.ui_state.show_toast(
@@ -605,6 +611,9 @@ impl QuicklimeApp {
     }
 
     pub(super) fn enter_crop_mode(&mut self) {
+        if self.media.video_player.is_some() {
+            return;
+        }
         if self.ui_state.crop.is_some() {
             self.cancel_crop_mode();
             return;
@@ -711,6 +720,9 @@ impl QuicklimeApp {
     }
 
     pub(super) fn enter_censor_mode(&mut self) {
+        if self.media.video_player.is_some() {
+            return;
+        }
         if self.ui_state.censor.is_some() {
             self.cancel_censor_mode();
             return;
@@ -765,6 +777,9 @@ impl QuicklimeApp {
     }
 
     pub(super) fn enter_color_adjust_mode(&mut self) {
+        if self.media.video_player.is_some() {
+            return;
+        }
         if self.ui_state.color_adjust.is_some() {
             self.cancel_color_adjust_mode();
             return;
@@ -1006,6 +1021,9 @@ impl QuicklimeApp {
     }
 
     pub(super) fn open_resize_dialog(&mut self) {
+        if self.media.video_player.is_some() {
+            return;
+        }
         let Some((w, h)) = self.ui_state.image_dimensions else {
             return;
         };
@@ -1548,6 +1566,9 @@ impl QuicklimeApp {
     }
 
     pub(super) fn save_active_image(&mut self, force_save_as: bool) -> bool {
+        if self.media.video_player.is_some() {
+            return false;
+        }
         if self
             .ui_state
             .color_adjust
@@ -1728,7 +1749,7 @@ impl QuicklimeApp {
     }
 
     pub(super) fn apply_monochrome(&mut self) {
-        if self.media.active_image.is_none() {
+        if self.media.active_image.is_none() || self.media.video_player.is_some() {
             return;
         }
         if let Some((anim_fmt, (src_w, src_h))) = self.editable_anim_info() {

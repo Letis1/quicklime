@@ -215,11 +215,57 @@ pub const SUPPORTED_IMAGE_EXTENSIONS: &[&str] = &[
 /// Supported archive and comic book container extensions (lowercase, without leading dot).
 pub const SUPPORTED_ARCHIVE_EXTENSIONS: &[&str] = &["zip", "cbz", "7z", "cb7", "rar", "cbr"];
 
+/// Supported video file extensions (lowercase, without leading dot) for directory and archive scanning.
+pub const SUPPORTED_VIDEO_EXTENSIONS: &[&str] = &["mp4", "m4v", "mov", "webm", "mkv", "wmv", "avi"];
+
 /// Returns true if `ext` (case-insensitive, without leading dot) is a recognized image extension.
 pub fn is_supported_image_extension(ext: &str) -> bool {
     SUPPORTED_IMAGE_EXTENSIONS
         .iter()
         .any(|&candidate| candidate.eq_ignore_ascii_case(ext))
+}
+
+/// Returns true if `ext` (case-insensitive, without leading dot) is a recognized video extension.
+pub fn is_supported_video_extension(ext: &str) -> bool {
+    SUPPORTED_VIDEO_EXTENSIONS
+        .iter()
+        .any(|&candidate| candidate.eq_ignore_ascii_case(ext))
+}
+
+/// Returns true if `ext` (case-insensitive, without leading dot) is a recognized image or video extension.
+pub fn is_supported_media_extension(ext: &str) -> bool {
+    is_supported_image_extension(ext) || is_supported_video_extension(ext)
+}
+
+/// Returns true if `path` has a supported video extension.
+pub fn is_video_path(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(is_supported_video_extension)
+}
+
+/// Maps a video file extension to a short uppercase format label.
+pub fn video_format_label(ext: Option<&str>) -> &'static str {
+    let Some(ext) = ext else {
+        return "VIDEO";
+    };
+    if ext.eq_ignore_ascii_case("mp4") {
+        "MP4"
+    } else if ext.eq_ignore_ascii_case("m4v") {
+        "M4V"
+    } else if ext.eq_ignore_ascii_case("mov") {
+        "MOV"
+    } else if ext.eq_ignore_ascii_case("webm") {
+        "WEBM"
+    } else if ext.eq_ignore_ascii_case("mkv") {
+        "MKV"
+    } else if ext.eq_ignore_ascii_case("wmv") {
+        "WMV"
+    } else if ext.eq_ignore_ascii_case("avi") {
+        "AVI"
+    } else {
+        "VIDEO"
+    }
 }
 
 /// Returns true if `ext` (case-insensitive, without leading dot) is a supported archive extension.

@@ -66,6 +66,13 @@ pub enum UiAction {
     AnimTogglePlay,
     AnimStepPrev,
     AnimStepNext,
+    VideoTogglePlay,
+    VideoSeek(f64),
+    VideoStepPrev,
+    VideoStepNext,
+    VideoToggleMute,
+    VideoSetVolume(f32),
+    VideoToggleLoop,
     SubmitArchivePassword {
         path: PathBuf,
         password: String,
@@ -278,6 +285,39 @@ impl SavePanelState {
     /// Returns the suggested output filename for the currently chosen format.
     pub fn output_filename(&self) -> String {
         format!("{}.{}", self.default_stem, self.format.extension())
+    }
+}
+
+/// Playback state shown by the non-occluding video control bar and Info panel.
+#[derive(Debug, Clone)]
+pub struct VideoUiState {
+    pub playing: bool,
+    pub ended: bool,
+    pub looping: bool,
+    pub muted: bool,
+    pub volume: f32,
+    pub current_time: f64,
+    pub duration: f64,
+    pub has_audio: bool,
+    pub scrub_preview: Option<f64>,
+    pub last_scrub_seek_at: Option<Instant>,
+}
+
+impl VideoUiState {
+    /// Initializes loading-state video controls using the persisted playback defaults.
+    pub fn loading(looping: bool, muted: bool, volume: f32) -> Self {
+        Self {
+            playing: false,
+            ended: false,
+            looping,
+            muted,
+            volume: volume.clamp(0.0, 1.0),
+            current_time: 0.0,
+            duration: 0.0,
+            has_audio: false,
+            scrub_preview: None,
+            last_scrub_seek_at: None,
+        }
     }
 }
 
@@ -496,6 +536,7 @@ pub struct UiState {
     pub anim_is_multi_page: bool,
     pub anim_seeking: bool,
     pub anim_seek_progress: Option<f32>,
+    pub video: Option<VideoUiState>,
     pub image_metadata: ImageMetadata,
     pub fs_metadata: Option<FileSystemMeta>,
     pub expanded_metadata_keys: HashSet<String>,
@@ -570,6 +611,7 @@ impl Default for UiState {
             anim_is_multi_page: false,
             anim_seeking: false,
             anim_seek_progress: None,
+            video: None,
             image_metadata: ImageMetadata::default(),
             fs_metadata: None,
             expanded_metadata_keys: HashSet::new(),

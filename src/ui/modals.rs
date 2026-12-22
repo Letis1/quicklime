@@ -16,7 +16,7 @@ use crate::ops::{
     MAX_EDIT_DIMENSION, ResizeFilter, filename_stem_char_len, validate_rename_filename,
 };
 use crate::platform::WallpaperStyle;
-use crate::source::is_supported_image_extension;
+use crate::source::is_supported_media_extension;
 
 pub(super) fn build_password_modal(
     ui: &egui::Ui,
@@ -308,11 +308,11 @@ pub(super) fn build_rename_modal(ui: &egui::Ui, state: &mut UiState, actions: &m
                         let new_ext = Path::new(&rename.new_name)
                             .extension()
                             .and_then(|e| e.to_str());
-                        if !new_ext.is_some_and(is_supported_image_extension) {
+                        if !new_ext.is_some_and(is_supported_media_extension) {
                             ui.add_space(6.0);
                             ui.colored_label(
                                 Color32::from_rgb(235, 185, 95),
-                                "Extension is not a supported image type; file will leave the viewer list.",
+                                "Extension is not a supported media type; file will leave the viewer list.",
                             );
                         }
                     }

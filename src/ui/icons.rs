@@ -47,6 +47,9 @@ pub enum Icon {
     Sliders,
     Printer,
     Edit,
+    Volume,
+    VolumeMuted,
+    Repeat,
 }
 
 const ELEVATED_BG: Color32 = Color32::from_rgb(35, 38, 46);
@@ -176,6 +179,15 @@ fn icon_svg(icon: Icon) -> &'static str {
         }
         Icon::Edit => {
             r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><path d="M12 20h9"/><path d="M16.5 3.5a2.12 2.12 0 0 1 3 3L7 19l-4 1 1-4L16.5 3.5z"/></svg>"##
+        }
+        Icon::Volume => {
+            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><polygon points="4 9 8.5 9 13.5 5 13.5 19 8.5 15 4 15"/><path d="M16.5 9.2a4.2 4.2 0 0 1 0 5.6"/><path d="M19 6.8a7.4 7.4 0 0 1 0 10.4"/></svg>"##
+        }
+        Icon::VolumeMuted => {
+            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><polygon points="4 9 8.5 9 13.5 5 13.5 19 8.5 15 4 15"/><line x1="16.5" y1="9.5" x2="21" y2="14.5"/><line x1="21" y1="9.5" x2="16.5" y2="14.5"/></svg>"##
+        }
+        Icon::Repeat => {
+            r##"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 24 24" fill="none" stroke="#ffffff" stroke-width="1.85" stroke-linecap="round" stroke-linejoin="round"><polyline points="17 3 20 6 17 9"/><path d="M4 11V9a3 3 0 0 1 3-3h13"/><polyline points="7 21 4 18 7 15"/><path d="M20 13v2a3 3 0 0 1-3 3H4"/></svg>"##
         }
     }
 }

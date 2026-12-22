@@ -35,6 +35,7 @@ pub(super) fn build_top_bar(
             let has_image_top = state.image_dimensions.is_some();
             let edit_tool_active =
                 state.crop.is_some() || state.censor.is_some() || state.color_adjust.is_some();
+            let can_edit_image = has_image_top && state.video.is_none();
 
             // Left zone: Files drawer + Open + Edit + Save (when dirty)
             let left_content_rect = ui
@@ -77,13 +78,13 @@ pub(super) fn build_top_bar(
                             wide_labels.then_some("Edit"),
                             btn_h,
                             edit_tool_active || edit_open,
-                            has_image_top,
+                            can_edit_image,
                             "Edit image",
                         );
                         if edit_resp.clicked() {
                             state.context_menu_pos = None;
                         }
-                        if !has_modal && has_image_top {
+                        if !has_modal && can_edit_image {
                             egui::Popup::menu(&edit_resp)
                                 .id(edit_popup_id)
                                 .align(egui::RectAlign::BOTTOM_START)

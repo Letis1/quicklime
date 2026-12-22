@@ -5,7 +5,9 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 
 use crate::codec::{self, DecodedImage, OutputColorProfile};
-use crate::source::{EntryId, EntryRevision, ImageSource, SourceError};
+use crate::source::{
+    EntryId, EntryRevision, ImageSource, SourceError, is_supported_video_extension,
+};
 
 /// Default RAM budget for cached decoded images (512 MiB).
 pub const DEFAULT_CACHE_BUDGET_BYTES: usize = 512 * 1024 * 1024;
@@ -245,7 +247,8 @@ impl ImageCache {
         }
 
         let mut added = false;
-        if include_active {
+        let active_is_video = is_video_entry(source.as_ref(), active_index);
+        if include_active && !active_is_video {
             if let Some(job) = promoted {
                 queue.jobs.push_front(job);
                 added = true;
@@ -262,6 +265,8 @@ impl ImageCache {
                 });
                 added = true;
             }
+        } else if let Some(job) = promoted {
+            self.in_flight.remove(&job.key);
         }
 
         let sequential = source.is_sequential_archive();
@@ -273,6 +278,9 @@ impl ImageCache {
             }) else {
                 continue;
             };
+            if is_video_entry(source.as_ref(), idx) {
+                continue;
+            }
             let Some(key) = cache_key_for(source.as_ref(), source_id, idx) else {
                 continue;
             };
@@ -531,6 +539,14 @@ fn worker_loop(shared: Arc<SharedState>, notify: Arc<dyn Fn() + Send + Sync>) {
         }
         notify();
     }
+}
+
+fn is_video_entry(source: &dyn ImageSource, index: usize) -> bool {
+    source
+        .entry_meta(index)
+        .and_then(|meta| meta.extension)
+        .as_deref()
+        .is_some_and(is_supported_video_extension)
 }
 
 fn decode_from_source(
@@ -913,5 +929,93 @@ mod tests {
             let _ = rx.recv_timeout(rem);
             let _ = cache.poll_results();
         }
+    }
+
+    #[test]
+    fn cache_skips_video_entries_while_prefetching_neighboring_images() {
+        struct MixedMediaSource {
+            png_bytes: Vec<u8>,
+            reads: Arc<Mutex<Vec<usize>>>,
+        }
+        impl ImageSource for MixedMediaSource {
+            fn source_label(&self) -> &str {
+                "mixed-media"
+            }
+            fn len(&self) -> usize {
+                3
+            }
+            fn entry_meta(&self, index: usize) -> Option<EntryMeta> {
+                match index {
+                    0 => Some(EntryMeta {
+                        display_name: "0.mp4".to_owned(),
+                        full_label: "0.mp4".to_owned(),
+                        byte_size: Some(128),
+                        extension: Some("mp4".to_owned()),
+                    }),
+                    1 => Some(EntryMeta {
+                        display_name: "1.png".to_owned(),
+                        full_label: "1.png".to_owned(),
+                        byte_size: Some(self.png_bytes.len() as u64),
+                        extension: Some("png".to_owned()),
+                    }),
+                    2 => Some(EntryMeta {
+                        display_name: "2.mkv".to_owned(),
+                        full_label: "2.mkv".to_owned(),
+                        byte_size: Some(256),
+                        extension: Some("mkv".to_owned()),
+                    }),
+                    _ => None,
+                }
+            }
+            fn read_bytes(&self, index: usize) -> Result<Vec<u8>, SourceError> {
+                self.reads.lock().expect("reads lock").push(index);
+                if index == 1 {
+                    Ok(self.png_bytes.clone())
+                } else {
+                    panic!("video entry {index} must never be read by ImageCache");
+                }
+            }
+            fn entry_path(&self, _index: usize) -> Option<PathBuf> {
+                None
+            }
+            fn entry_id(&self, index: usize) -> Option<EntryId> {
+                (index < 3).then_some(EntryId::ArchiveMember(index))
+            }
+        }
+
+        let mut png_bytes = Vec::new();
+        let img = image::RgbaImage::from_pixel(2, 2, image::Rgba([10, 20, 30, 255]));
+        image::DynamicImage::ImageRgba8(img)
+            .write_to(
+                &mut std::io::Cursor::new(&mut png_bytes),
+                image::ImageFormat::Png,
+            )
+            .expect("encode png");
+
+        let reads = Arc::new(Mutex::new(Vec::new()));
+        let source: Arc<dyn ImageSource> = Arc::new(MixedMediaSource {
+            png_bytes,
+            reads: Arc::clone(&reads),
+        });
+        let (tx, rx) = mpsc::channel();
+        let mut cache = ImageCache::with_workers(1024 * 1024, 1, move || {
+            let _ = tx.send(());
+        });
+
+        cache.request_and_prefetch(&source, SourceId(1), 0);
+        let key1 = CacheKey {
+            source_id: SourceId(1),
+            entry_id: EntryId::ArchiveMember(1),
+            revision: EntryRevision::default(),
+        };
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while cache.get(&key1).is_none() {
+            let rem = deadline.saturating_duration_since(std::time::Instant::now());
+            assert!(!rem.is_zero(), "timed out waiting for neighbor image 1");
+            let _ = rx.recv_timeout(rem);
+            let _ = cache.poll_results();
+        }
+
+        assert_eq!(*reads.lock().expect("reads lock"), vec![1]);
     }
 }

@@ -136,6 +136,13 @@ impl QuicklimeApp {
                 UiAction::AnimTogglePlay => self.toggle_anim_play(),
                 UiAction::AnimStepPrev => self.step_anim_frame(-1),
                 UiAction::AnimStepNext => self.step_anim_frame(1),
+                UiAction::VideoTogglePlay => self.toggle_video_play(),
+                UiAction::VideoSeek(secs) => self.seek_video(secs),
+                UiAction::VideoStepPrev => self.step_video_frame(false),
+                UiAction::VideoStepNext => self.step_video_frame(true),
+                UiAction::VideoToggleMute => self.toggle_video_mute(),
+                UiAction::VideoSetVolume(vol) => self.set_video_volume(vol),
+                UiAction::VideoToggleLoop => self.toggle_video_loop(),
                 UiAction::SubmitArchivePassword {
                     path,
                     password,
@@ -421,6 +428,34 @@ impl QuicklimeApp {
         }
 
         // Physical navigation, function, numpad, and escape keys (independent of character layout).
+        if self.media.video_player.is_some() {
+            match code {
+                KeyCode::Space if !ctrl && !alt => {
+                    if !key_event.repeat {
+                        self.toggle_video_play();
+                    }
+                    return true;
+                }
+                KeyCode::ArrowRight if shift && !ctrl && !alt => {
+                    self.seek_video_relative(5.0);
+                    return true;
+                }
+                KeyCode::ArrowLeft if shift && !ctrl && !alt => {
+                    self.seek_video_relative(-5.0);
+                    return true;
+                }
+                KeyCode::ArrowUp if !ctrl && !alt && !shift => {
+                    self.set_video_volume(self.media.video_volume + 0.05);
+                    return true;
+                }
+                KeyCode::ArrowDown if !ctrl && !alt && !shift => {
+                    self.set_video_volume(self.media.video_volume - 0.05);
+                    return true;
+                }
+                _ => {}
+            }
+        }
+
         match code {
             KeyCode::ArrowRight | KeyCode::Space | KeyCode::PageDown => {
                 self.step_entry(1);
@@ -512,11 +547,19 @@ impl QuicklimeApp {
             return true;
         }
         if !ctrl && !alt && (logical_ch == Some(',') || base_ch == Some(',')) {
-            self.step_anim_frame(-1);
+            if self.media.video_player.is_some() {
+                self.step_video_frame(false);
+            } else {
+                self.step_anim_frame(-1);
+            }
             return true;
         }
         if !ctrl && !alt && (logical_ch == Some('.') || base_ch == Some('.')) {
-            self.step_anim_frame(1);
+            if self.media.video_player.is_some() {
+                self.step_video_frame(true);
+            } else {
+                self.step_anim_frame(1);
+            }
             return true;
         }
 
@@ -586,7 +629,20 @@ impl QuicklimeApp {
                 true
             }
             'p' if !key_event.repeat && !ctrl && !alt => {
-                self.toggle_anim_play();
+                if self.media.video_player.is_some() {
+                    self.toggle_video_play();
+                } else {
+                    self.toggle_anim_play();
+                }
+                true
+            }
+            'm' if !key_event.repeat
+                && !ctrl
+                && !alt
+                && !shift
+                && self.media.video_player.is_some() =>
+            {
+                self.toggle_video_mute();
                 true
             }
             'f' if !key_event.repeat && ctrl && shift && !alt => {

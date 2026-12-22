@@ -42,6 +42,10 @@ impl QuicklimeApp {
         self.settings.current.info_panel_width =
             (self.ui_state.info_panel_width * 10.0).round() / 10.0;
         self.settings.current.match_explorer_sort = self.ui_state.match_explorer_sort;
+        self.settings.current.video_volume =
+            (self.media.video_volume.clamp(0.0, 1.0) * 100.0).round() / 100.0;
+        self.settings.current.video_muted = self.media.video_muted;
+        self.settings.current.video_loop = self.media.video_loop;
 
         if let Some(window) = &self.window
             && !self.ui_state.fullscreen

@@ -6,7 +6,9 @@ use std::time::{Duration, Instant};
 use crate::cache::cache_key_for;
 use crate::codec::DecodedImage;
 use crate::platform;
-use crate::source::{EntryRevision, ImageSource, is_archive_path, normalized_path_id};
+use crate::source::{
+    EntryRevision, ImageSource, is_archive_path, is_video_path, normalized_path_id,
+};
 use crate::ui;
 
 use super::{AppEvent, QuicklimeApp, absolutize_path};
@@ -143,6 +145,9 @@ impl QuicklimeApp {
             return;
         }
         let abs_path = absolutize_path(&path);
+        if is_video_path(&abs_path) {
+            return;
+        }
         let Ok(meta) = std::fs::metadata(&abs_path) else {
             return;
         };
@@ -256,7 +261,7 @@ impl QuicklimeApp {
     }
 
     pub(super) fn apply_startup_fast_decode_if_ready(&mut self) {
-        if self.media.active_image.is_some() {
+        if self.media.active_image.is_some() || self.media.video_player.is_some() {
             let _ = self.take_matching_fast_decode();
             return;
         }
@@ -285,7 +290,10 @@ impl QuicklimeApp {
                         self.activate_decoded_image(decoded);
                         self.update_window_title();
                         self.request_redraw();
-                    } else if same_path && self.media.active_image.is_none() {
+                    } else if same_path
+                        && self.media.active_image.is_none()
+                        && self.media.video_player.is_none()
+                    {
                         self.cache.request_and_prefetch(
                             &source,
                             self.source.source_id,
@@ -303,6 +311,7 @@ impl QuicklimeApp {
             Err(_) => {
                 if let Some(source) = self.source.source.clone()
                     && self.media.active_image.is_none()
+                    && self.media.video_player.is_none()
                     && source
                         .entry_path(self.source.active_index)
                         .is_some_and(|p| normalized_path_id(&p) == normalized_path_id(&ready.path))
@@ -318,7 +327,7 @@ impl QuicklimeApp {
     }
 
     pub(super) fn wait_and_apply_startup_fast_decode(&mut self, timeout: Duration) {
-        if self.media.active_image.is_some() {
+        if self.media.active_image.is_some() || self.media.video_player.is_some() {
             return;
         }
         if self.startup.fast_in_flight.load(Ordering::Acquire) {

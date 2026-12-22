@@ -716,6 +716,7 @@ pub struct ViewportRenderer {
     nearest_sampler: wgpu::Sampler,
     bind_group: wgpu::BindGroup,
     active_texture: Option<wgpu::Texture>,
+    active_texture_mips: u32,
     texture_size: [u32; 2],
     image_size: [u32; 2],
     has_image: bool,
@@ -1001,6 +1002,7 @@ impl ViewportRenderer {
             nearest_sampler,
             bind_group,
             active_texture: None,
+            active_texture_mips: 1,
             texture_size: [1, 1],
             image_size: [1, 1],
             has_image: false,
@@ -1139,6 +1141,7 @@ impl ViewportRenderer {
                 &self.nearest_sampler,
             );
             self.active_texture = Some(texture);
+            self.active_texture_mips = mip_level_count;
             self.texture_size = [tex_w, tex_h];
             self.image_size = [width, height];
             self.has_image = true;
@@ -1186,6 +1189,7 @@ impl ViewportRenderer {
             &self.nearest_sampler,
         );
         self.active_texture = Some(ov_texture);
+        self.active_texture_mips = ov_mips;
         self.texture_size = [ov_w, ov_h];
         self.overview_scale = (ov_w as f32 / width as f32).max(ov_h as f32 / height as f32);
 
@@ -1343,11 +1347,12 @@ impl ViewportRenderer {
         }
 
         let (tex_w, tex_h, pixels) = prepare_texture_pixels(width, height, &frame.rgba, max_dim)?;
+        let mip_count = tex_w.max(tex_h).ilog2() + 1;
         if self.has_image
+            && self.active_texture_mips == mip_count
             && self.texture_size == [tex_w, tex_h]
             && let Some(texture) = &self.active_texture
         {
-            let mip_count = tex_w.max(tex_h).ilog2() + 1;
             Self::write_mip_level(queue, texture, 0, tex_w, tex_h, &pixels);
             if mip_count > 1 {
                 let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
@@ -1371,10 +1376,74 @@ impl ViewportRenderer {
         self.set_image_frame(device, queue, frame, precomputed_overview)
     }
 
+    /// Uploads a single-mip RGBA8 video frame to the GPU, reusing the existing texture when possible.
+    pub fn update_video_frame(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        width: u32,
+        height: u32,
+        rgba: &[u8],
+    ) -> Result<Option<(u32, u32)>, String> {
+        self.overlay_patch = None;
+        self.vector_detail = None;
+        self.filtered_preview = None;
+        if width == 0 || height == 0 {
+            self.clear_image();
+            return Ok(None);
+        }
+
+        let max_dim = self.effective_max_dim(device);
+        let (tex_w, tex_h, pixels) = prepare_texture_pixels(width, height, rgba, max_dim)?;
+        let downscaled = ((tex_w, tex_h) != (width, height)).then_some((tex_w, tex_h));
+
+        if self.has_image
+            && self.tiled.is_none()
+            && self.active_texture_mips == 1
+            && self.texture_size == [tex_w, tex_h]
+            && let Some(texture) = &self.active_texture
+        {
+            Self::write_mip_level(queue, texture, 0, tex_w, tex_h, &pixels);
+            self.image_size = [width, height];
+            self.source_generation = self.source_generation.wrapping_add(1);
+            return Ok(downscaled);
+        }
+
+        let texture = self.create_rgba_texture(
+            device,
+            queue,
+            "viewport_video_texture",
+            [tex_w, tex_h],
+            1,
+            &pixels,
+        );
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        self.bind_group = Self::create_bind_group(
+            device,
+            &self.bind_group_layout,
+            &self.uniform_buffer,
+            &view,
+            &self.linear_sampler,
+            &self.nearest_sampler,
+        );
+        self.active_texture = Some(texture);
+        self.active_texture_mips = 1;
+        self.texture_size = [tex_w, tex_h];
+        self.image_size = [width, height];
+        self.has_image = true;
+        self.source_generation = self.source_generation.wrapping_add(1);
+        self.filtered_preview = None;
+        self.tiled = None;
+        self.vector_detail = None;
+        self.overview_scale = 1.0;
+        Ok(downscaled)
+    }
+
     /// Marks the viewport as empty so only the backdrop is rendered.
     pub fn clear_image(&mut self) {
         self.has_image = false;
         self.source_generation = self.source_generation.wrapping_add(1);
+        self.active_texture_mips = 1;
         self.filtered_preview = None;
         self.tiled = None;
         self.vector_detail = None;

@@ -14,6 +14,7 @@ use super::{
 use crate::source::natural_sort::natural_path_cmp;
 use crate::source::{
     EntryId, EntryMeta, EntryRevision, EntrySummary, ImageSource, SourceCapabilities, SourceError,
+    is_supported_video_extension,
 };
 
 #[derive(Debug, Clone)]
@@ -342,7 +343,10 @@ fn advance_solid_rar(
                         .lock()
                         .expect("rar spill store mutex poisoned")
                         .contains(entry_idx);
-                    if !already_stored && meta.byte_size <= MAX_ARCHIVE_ENTRY_BYTES {
+                    if !already_stored
+                        && !is_supported_video_extension(&meta.extension)
+                        && meta.byte_size <= MAX_ARCHIVE_ENTRY_BYTES
+                    {
                         let (bytes, next) = header.read().map_err(|err| {
                             SourceError::from(map_unrar_error(&err, had_password))
                         })?;

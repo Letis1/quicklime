@@ -10,7 +10,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::SystemTime;
 
-use super::{ImageSource, SourceError, is_supported_image_extension};
+use super::{ImageSource, SourceError, is_supported_media_extension};
 
 /// Snapshot of an open archive's size and mtime used to detect external replacement before reopen.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -144,7 +144,7 @@ pub(crate) fn entry_file_name(normalized: &str) -> String {
 
 pub(crate) fn extract_supported_extension(normalized: &str) -> Option<String> {
     let ext = Path::new(normalized).extension()?.to_str()?;
-    if is_supported_image_extension(ext) {
+    if is_supported_media_extension(ext) {
         Some(ext.to_ascii_lowercase())
     } else {
         None

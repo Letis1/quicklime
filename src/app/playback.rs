@@ -1,11 +1,16 @@
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::cache::{CacheKey, cache_key_for};
 use crate::codec::stream::AnimationStreamPlayer;
 use crate::codec::{DecodedFrame, DecodedImage, ImageMetadata, LoopCount};
+use crate::source::{ImageSource, normalized_path_id, video_format_label};
+use crate::ui::VideoUiState;
+use crate::video::{VideoErrorKind, VideoInput, VideoLoadState, VideoOpenOptions, VideoPlayer};
 
 use super::edit::JpegLosslessPlan;
-use super::{AppEvent, QuicklimeApp};
+use super::{AppEvent, QuicklimeApp, archive_password_key};
 
 #[derive(Debug, Clone, Copy, Default)]
 pub(super) struct AnimPlayback {
@@ -172,20 +177,62 @@ impl AnimPlayback {
     }
 }
 
-#[derive(Default)]
 pub(super) struct MediaState {
     pub(super) active_image: Option<Arc<DecodedImage>>,
     pub(super) active_displayed_frame: Option<Arc<DecodedFrame>>,
     pub(super) anim_stream: Option<AnimationStreamPlayer>,
     pub(super) anim_waiting_frame: Option<usize>,
     pub(super) anim: AnimPlayback,
+    pub(super) video_player: Option<VideoPlayer>,
+    pub(super) active_video_path: Option<PathBuf>,
+    pub(super) retiring_videos: Vec<(Option<PathBuf>, VideoPlayer)>,
+    pub(super) active_video_key: Option<CacheKey>,
+    pub(super) video_session_id: u64,
+    pub(super) video_volume: f32,
+    pub(super) video_muted: bool,
+    pub(super) video_loop: bool,
+}
+
+impl MediaState {
+    pub(super) fn new(video_volume: f32, video_muted: bool, video_loop: bool) -> Self {
+        Self {
+            active_image: None,
+            active_displayed_frame: None,
+            anim_stream: None,
+            anim_waiting_frame: None,
+            anim: AnimPlayback::default(),
+            video_player: None,
+            active_video_path: None,
+            retiring_videos: Vec::new(),
+            active_video_key: None,
+            video_session_id: 0,
+            video_volume: video_volume.clamp(0.0, 1.0),
+            video_muted,
+            video_loop,
+        }
+    }
 }
 
 impl QuicklimeApp {
+    fn retire_active_video(&mut self) {
+        self.media
+            .retiring_videos
+            .retain(|(_, player)| !player.is_finished());
+        let path = self.media.active_video_path.take();
+        if let Some(player) = self.media.video_player.take() {
+            player.begin_shutdown();
+            self.media.retiring_videos.push((path, player));
+        }
+        self.media.active_video_key = None;
+        self.media.video_session_id = self.media.video_session_id.wrapping_add(1);
+    }
+
     pub(super) fn clear_active_media(&mut self) {
         self.cancel_and_clear_svg_zoom();
         self.media.active_image = None;
         self.media.active_displayed_frame = None;
+        self.retire_active_video();
+        self.ui_state.video = None;
         self.edit.session = None;
         self.edit.jpeg_lossless = None;
         self.clear_anim_edit_state();
@@ -202,6 +249,341 @@ impl QuicklimeApp {
         self.ui_state.expanded_metadata_keys.clear();
         self.sync_edit_ui_state();
         self.sync_anim_seeking_ui();
+    }
+
+    pub(super) fn take_video_players_for_path(&mut self, target_path: &Path) -> Vec<VideoPlayer> {
+        let target_id = normalized_path_id(target_path);
+        self.media
+            .retiring_videos
+            .retain(|(_, player)| !player.is_finished());
+
+        let mut players = Vec::new();
+        if self
+            .media
+            .active_video_path
+            .as_deref()
+            .is_some_and(|p| normalized_path_id(p) == target_id)
+            && let Some(player) = self.media.video_player.take()
+        {
+            player.begin_shutdown();
+            players.push(player);
+            self.media.active_video_path = None;
+            self.media.active_video_key = None;
+            self.media.video_session_id = self.media.video_session_id.wrapping_add(1);
+        }
+
+        let mut i = 0;
+        while i < self.media.retiring_videos.len() {
+            let matches = self.media.retiring_videos[i]
+                .0
+                .as_deref()
+                .is_some_and(|p| normalized_path_id(p) == target_id);
+            if matches {
+                let (_, player) = self.media.retiring_videos.swap_remove(i);
+                player.begin_shutdown();
+                players.push(player);
+            } else {
+                i += 1;
+            }
+        }
+        players
+    }
+
+    pub(super) fn begin_shutdown_all_videos(&mut self) {
+        if let Some(player) = self.media.video_player.take() {
+            player.begin_shutdown();
+        }
+        self.media.active_video_path = None;
+        self.media.active_video_key = None;
+        self.media.video_session_id = self.media.video_session_id.wrapping_add(1);
+        for (_, player) in self.media.retiring_videos.drain(..) {
+            player.begin_shutdown();
+        }
+    }
+
+    pub(super) fn open_video_entry(&mut self, source: &Arc<dyn ImageSource>, index: usize) {
+        self.retire_active_video();
+        let session_id = self.media.video_session_id;
+
+        let ext = source.entry_meta(index).and_then(|m| m.extension);
+        let file_path = source.entry_path(index);
+        self.media.active_video_path = file_path.clone();
+        let input = if let Some(path) = file_path {
+            VideoInput::FilePath(path)
+        } else {
+            VideoInput::ArchiveEntry {
+                source: Arc::clone(source),
+                index,
+                extension: ext.clone().unwrap_or_default(),
+            }
+        };
+
+        self.media.active_video_key = cache_key_for(source.as_ref(), self.source.source_id, index);
+        self.ui_state.format_name = Some(video_format_label(ext.as_deref()));
+        self.ui_state.loading = true;
+        self.ui_state.error_title = None;
+        self.ui_state.error_message = None;
+        self.ui_state.video = Some(VideoUiState::loading(
+            self.media.video_loop,
+            self.media.video_muted,
+            self.media.video_volume,
+        ));
+        self.refresh_fs_metadata();
+
+        let proxy = self.proxy.clone();
+        let on_update = Arc::new(move || {
+            let _ = proxy.send_event(AppEvent::VideoUpdated(session_id));
+        });
+        let options = VideoOpenOptions {
+            autoplay: true,
+            looping: self.media.video_loop,
+            muted: self.media.video_muted,
+            volume: self.media.video_volume,
+        };
+        self.media.video_player = Some(VideoPlayer::open(input, options, on_update));
+        self.sync_edit_ui_state();
+        self.sync_camera_transform();
+    }
+
+    pub(super) fn handle_video_updated(&mut self, session_id: u64) {
+        if session_id != self.media.video_session_id {
+            return;
+        }
+        let Some(player) = &self.media.video_player else {
+            return;
+        };
+        let snap = player.snapshot();
+        let latest_frame = player.take_latest_frame();
+
+        if let Some(frame) = latest_frame {
+            let mut downscaled_notice = None;
+            if let Some(gpu) = &mut self.gpu {
+                match gpu.frame_renderer.viewport_mut().update_video_frame(
+                    &gpu.device,
+                    &gpu.queue,
+                    frame.width,
+                    frame.height,
+                    &frame.rgba,
+                ) {
+                    Ok(scaled) => downscaled_notice = scaled,
+                    Err(err) => {
+                        self.ui_state.loading = false;
+                        self.ui_state.error_title =
+                            Some("Unable to display video frame".to_owned());
+                        self.ui_state.error_message = Some(err);
+                        self.request_redraw();
+                        return;
+                    }
+                }
+            }
+            self.ui_state.image_dimensions = Some((frame.width, frame.height));
+            self.media.active_displayed_frame = Some(frame);
+            self.sync_camera_transform();
+            if let Some((tw, th)) = downscaled_notice
+                && self.ui_state.loading
+            {
+                self.ui_state.show_toast(
+                    format!("Scaled to {tw}×{th} to fit GPU texture limit"),
+                    Duration::from_secs(3),
+                );
+            }
+        }
+
+        if let Some(video_ui) = &mut self.ui_state.video {
+            video_ui.playing = snap.playing;
+            video_ui.ended = snap.ended;
+            video_ui.looping = snap.looping;
+            video_ui.muted = snap.muted;
+            video_ui.volume = snap.volume;
+            video_ui.current_time = snap.current_time;
+            video_ui.duration = snap.duration;
+            video_ui.has_audio = snap.has_audio;
+        }
+
+        match snap.state {
+            VideoLoadState::Loading => {
+                if self.media.active_displayed_frame.is_some() {
+                    self.ui_state.loading = false;
+                }
+            }
+            VideoLoadState::Ready => {
+                self.ui_state.loading = false;
+                self.ui_state.error_title = None;
+                self.ui_state.error_message = None;
+            }
+            VideoLoadState::Error => {
+                self.ui_state.loading = false;
+                self.media.active_displayed_frame = None;
+                self.ui_state.image_dimensions = None;
+                if let Some(gpu) = &mut self.gpu {
+                    gpu.frame_renderer.viewport_mut().clear_image();
+                }
+                match snap.error_kind {
+                    Some(VideoErrorKind::PasswordRequired) => {
+                        if let Some(archive_path) = self.source.active_archive_path.clone() {
+                            self.open_password_prompt(
+                                archive_path,
+                                None,
+                                Some(self.source.active_index),
+                            );
+                        } else {
+                            self.ui_state.error_title = Some("Password required".to_owned());
+                            self.ui_state.error_message = snap.error;
+                        }
+                    }
+                    Some(VideoErrorKind::WrongPassword) => {
+                        if let Some(archive_path) = self.source.active_archive_path.clone() {
+                            self.source
+                                .archive_passwords
+                                .remove(&archive_password_key(&archive_path));
+                            self.open_password_prompt(
+                                archive_path,
+                                Some("Incorrect password. Please try again.".to_owned()),
+                                Some(self.source.active_index),
+                            );
+                        } else {
+                            self.ui_state.error_title = Some("Incorrect password".to_owned());
+                            self.ui_state.error_message = snap.error;
+                        }
+                    }
+                    Some(VideoErrorKind::Other) | None => {
+                        self.ui_state.error_title = Some("Unable to play video".to_owned());
+                        self.ui_state.error_message = Some(
+                            snap.error
+                                .unwrap_or_else(|| "Unknown video error".to_owned()),
+                        );
+                    }
+                }
+            }
+        }
+
+        self.request_redraw();
+    }
+
+    pub(super) fn toggle_video_play(&mut self) {
+        let Some(player) = &self.media.video_player else {
+            return;
+        };
+        player.toggle_play();
+        if let Some(video_ui) = &mut self.ui_state.video {
+            if video_ui.ended && !video_ui.looping {
+                video_ui.ended = false;
+                video_ui.current_time = 0.0;
+                video_ui.playing = true;
+            } else {
+                video_ui.playing = !video_ui.playing;
+            }
+        }
+        self.request_redraw();
+    }
+
+    pub(super) fn seek_video(&mut self, seconds: f64) {
+        let Some(player) = &self.media.video_player else {
+            return;
+        };
+        player.seek(seconds);
+        if let Some(video_ui) = &mut self.ui_state.video {
+            let dur = video_ui.duration;
+            video_ui.current_time = if dur.is_finite() && dur > 0.0 {
+                seconds.clamp(0.0, dur)
+            } else {
+                seconds.max(0.0)
+            };
+        }
+        self.request_redraw();
+    }
+
+    pub(super) fn seek_video_relative(&mut self, delta_secs: f64) {
+        let Some(player) = &self.media.video_player else {
+            return;
+        };
+        player.seek_relative(delta_secs);
+        self.request_redraw();
+    }
+
+    pub(super) fn step_video_frame(&mut self, forward: bool) {
+        let Some(player) = &self.media.video_player else {
+            return;
+        };
+        player.step_frame(forward);
+        if let Some(video_ui) = &mut self.ui_state.video {
+            video_ui.playing = false;
+        }
+        self.request_redraw();
+    }
+
+    pub(super) fn toggle_video_mute(&mut self) {
+        let currently_muted = self.media.video_muted || self.media.video_volume <= 0.001;
+        if currently_muted {
+            self.media.video_muted = false;
+            if self.media.video_volume <= 0.001 {
+                self.media.video_volume = 0.5;
+                if let Some(player) = &self.media.video_player {
+                    player.set_volume(self.media.video_volume);
+                }
+                if let Some(video_ui) = &mut self.ui_state.video {
+                    video_ui.volume = self.media.video_volume;
+                }
+            }
+        } else {
+            self.media.video_muted = true;
+        }
+        if let Some(player) = &self.media.video_player {
+            player.set_muted(self.media.video_muted);
+        }
+        if let Some(video_ui) = &mut self.ui_state.video {
+            video_ui.muted = self.media.video_muted;
+        }
+        self.sync_settings_from_runtime();
+        self.ui_state.show_toast(
+            if self.media.video_muted {
+                "Audio muted"
+            } else {
+                "Audio unmuted"
+            },
+            Duration::from_secs(2),
+        );
+        self.request_redraw();
+    }
+
+    pub(super) fn set_video_volume(&mut self, volume: f32) {
+        let clamped = volume.clamp(0.0, 1.0);
+        self.media.video_volume = clamped;
+        if self.media.video_muted && clamped > 0.0 {
+            self.media.video_muted = false;
+            if let Some(player) = &self.media.video_player {
+                player.set_muted(false);
+            }
+        }
+        if let Some(player) = &self.media.video_player {
+            player.set_volume(clamped);
+        }
+        if let Some(video_ui) = &mut self.ui_state.video {
+            video_ui.volume = clamped;
+            video_ui.muted = self.media.video_muted;
+        }
+        self.sync_settings_from_runtime();
+        self.request_redraw();
+    }
+
+    pub(super) fn toggle_video_loop(&mut self) {
+        self.media.video_loop = !self.media.video_loop;
+        if let Some(player) = &self.media.video_player {
+            player.set_looping(self.media.video_loop);
+        }
+        if let Some(video_ui) = &mut self.ui_state.video {
+            video_ui.looping = self.media.video_loop;
+        }
+        self.sync_settings_from_runtime();
+        self.ui_state.show_toast(
+            if self.media.video_loop {
+                "Loop: On"
+            } else {
+                "Loop: Off"
+            },
+            Duration::from_secs(2),
+        );
+        self.request_redraw();
     }
 
     pub(super) fn sync_anim_seeking_ui(&mut self) {

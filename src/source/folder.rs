@@ -8,7 +8,7 @@ use std::time::{Duration, SystemTime};
 use super::natural_sort::natural_cmp;
 use super::{
     EntryId, EntryMeta, EntryRevision, EntrySummary, FolderSortOrder, ImageSource, SortDirection,
-    SortKey, SourceCapabilities, SourceError, is_supported_image_extension, normalized_path_id,
+    SortKey, SourceCapabilities, SourceError, is_supported_media_extension, normalized_path_id,
 };
 
 /// Maximum encoded file size loaded from disk per image (2 GiB).
@@ -202,7 +202,7 @@ impl FolderSource {
             .cloned()
             .collect();
 
-        let is_supported = ext.as_deref().is_some_and(is_supported_image_extension);
+        let is_supported = ext.as_deref().is_some_and(is_supported_media_extension);
         let new_index = if is_supported {
             let new_entry = FolderEntry {
                 id: new_id,
@@ -308,7 +308,7 @@ impl FolderSource {
 
             let file_name = dir_entry.file_name();
             let ext_str = Path::new(&file_name).extension().and_then(|e| e.to_str());
-            let supported = ext_str.is_some_and(is_supported_image_extension);
+            let supported = ext_str.is_some_and(is_supported_media_extension);
             let is_target = target_file_name
                 .as_deref()
                 .is_some_and(|t| names_match(&file_name, t));
@@ -1008,6 +1008,44 @@ mod tests {
             .expect("rename non-image");
         assert_eq!(txt_idx, None);
         assert_eq!(names(&src3), vec!["03_c.png"]);
+
+        let _ = std::fs::remove_dir_all(&temp_dir);
+    }
+
+    #[test]
+    fn folder_source_enumerates_and_renames_video_files() {
+        use std::time::UNIX_EPOCH;
+
+        use crate::source::ImageSource;
+
+        let unique = format!(
+            "quicklime_video_src_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        let temp_dir = std::env::temp_dir().join(unique);
+        std::fs::create_dir_all(&temp_dir).expect("create temp dir");
+        let img_path = temp_dir.join("01_photo.png");
+        let vid_path = temp_dir.join("02_clip.mp4");
+        std::fs::write(&img_path, b"img").expect("write img");
+        std::fs::write(&vid_path, b"vid").expect("write vid");
+
+        let (src, idx) = FolderSource::open(&vid_path).expect("open folder on video");
+        assert_eq!(idx, 1);
+        assert_eq!(src.len(), 2);
+        assert_eq!(src.entry_meta(1).unwrap().display_name, "02_clip.mp4");
+
+        let vid_id = src.entry_id(1).expect("vid id");
+        let renamed_vid = temp_dir.join("00_intro.mp4");
+        std::fs::rename(&vid_path, &renamed_vid).expect("rename vid");
+        let (src2, new_idx) = src
+            .with_renamed_file(&vid_id, &renamed_vid)
+            .expect("with_renamed_file");
+        assert_eq!(new_idx, Some(0));
+        assert_eq!(src2.entry_meta(0).unwrap().display_name, "00_intro.mp4");
 
         let _ = std::fs::remove_dir_all(&temp_dir);
     }

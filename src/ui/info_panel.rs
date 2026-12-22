@@ -8,6 +8,7 @@ use super::theme::{
     ACCENT, BORDER_SUBTLE, CHROME_BG, ELEVATED_BG, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
     WELL_BG,
 };
+use super::video_bar::format_video_time;
 
 pub(super) fn build_info_panel(
     ui: &mut egui::Ui,
@@ -107,6 +108,27 @@ pub(super) fn build_info_panel(
                                     egui::RichText::new(format!("{}", state.anim_frame_count))
                                         .small()
                                         .color(TEXT_PRIMARY),
+                                );
+                                ui.end_row();
+                            }
+                            if let Some(video) = &state.video {
+                                ui.label(egui::RichText::new("Duration").small().color(TEXT_MUTED));
+                                ui.label(
+                                    egui::RichText::new(format_video_time(video.duration))
+                                        .small()
+                                        .color(TEXT_PRIMARY),
+                                );
+                                ui.end_row();
+
+                                ui.label(egui::RichText::new("Audio").small().color(TEXT_MUTED));
+                                ui.label(
+                                    egui::RichText::new(if video.has_audio {
+                                        "Yes"
+                                    } else {
+                                        "None"
+                                    })
+                                    .small()
+                                    .color(TEXT_PRIMARY),
                                 );
                                 ui.end_row();
                             }

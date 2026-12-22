@@ -3726,4 +3726,198 @@ mod tests {
             "set_image_frame must clear any prior vector detail overlay"
         );
     }
+
+    #[test]
+    fn headless_render_video_player_chrome() {
+        use crate::render::ZoomMode;
+        use crate::ui::VideoUiState;
+
+        let width = 1280u32;
+        let height = 800u32;
+        let vid_w = 640u32;
+        let vid_h = 360u32;
+
+        let mut frame_rgba = Vec::with_capacity((vid_w * vid_h * 4) as usize);
+        for y in 0..vid_h {
+            for x in 0..vid_w {
+                let in_badge = x.abs_diff(vid_w / 2) < 42 && y.abs_diff(vid_h / 2) < 42;
+                let (r, g, b) = if in_badge {
+                    (235, 185, 65)
+                } else {
+                    (
+                        ((x * 180) / vid_w + 30) as u8,
+                        ((y * 160) / vid_h + 45) as u8,
+                        145,
+                    )
+                };
+                frame_rgba.extend_from_slice(&[r, g, b, 255]);
+            }
+        }
+
+        let (device, queue) = create_headless_device();
+        let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+        let target_texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("offscreen_video_target"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let target_view = target_texture.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let egui_ctx = egui::Context::default();
+        ui::apply_theme(&egui_ctx);
+
+        let mut initial_red = Vec::with_capacity((vid_w * vid_h * 4) as usize);
+        for _ in 0..(vid_w * vid_h) {
+            initial_red.extend_from_slice(&[220, 30, 30, 255]);
+        }
+        let mut renderer = FrameRenderer::new(&device, &queue, format);
+        renderer
+            .viewport_mut()
+            .update_video_frame(&device, &queue, vid_w, vid_h, &initial_red)
+            .expect("upload initial video frame");
+        // Exercise texture reuse path with a distinct frame color.
+        renderer
+            .viewport_mut()
+            .update_video_frame(&device, &queue, vid_w, vid_h, &frame_rgba)
+            .expect("reuse video frame texture");
+
+        let mut state = UiState {
+            source_label: Some(r"C:\Videos\Trip".to_owned()),
+            active_path: Some(PathBuf::from(r"C:\Videos\Trip\sunset_timelapse.mp4")),
+            display_name: Some("sunset_timelapse.mp4".to_owned()),
+            entry_index: 1,
+            entry_count: 8,
+            image_dimensions: Some((vid_w, vid_h)),
+            file_size: Some(4_820_512),
+            format_name: Some("MP4"),
+            info_panel_open: true,
+            zoom_mode: ZoomMode::ShrinkToFit,
+            zoom_percent: 100.0,
+            video: Some(VideoUiState {
+                playing: true,
+                ended: false,
+                looping: true,
+                muted: false,
+                volume: 0.72,
+                current_time: 18.4,
+                duration: 45.0,
+                has_audio: true,
+                scrub_preview: None,
+                last_scrub_seek_at: None,
+            }),
+            ..Default::default()
+        };
+
+        let mut last_rect = crate::render::ViewportRect::default();
+        for _ in 0..2 {
+            let raw_input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::Vec2::new(width as f32, height as f32),
+                )),
+                ..Default::default()
+            };
+            let mut frame_output = None;
+            let full_output = egui_ctx.run_ui(raw_input, |ui| {
+                frame_output = Some(ui::build_ui(ui, &mut state));
+            });
+            let ui_output = frame_output.expect("egui UI closure always executes");
+            let delta = renderer.apply_texture_updates(&device, &queue, full_output.textures_delta);
+            let paint_jobs = egui_ctx.tessellate(full_output.shapes, full_output.pixels_per_point);
+            let (rect, _) = renderer.render_into_view(
+                &device,
+                &queue,
+                &target_view,
+                [width, height],
+                full_output.pixels_per_point,
+                ui_output.central_rect,
+                ViewportTransform::default(),
+                &paint_jobs,
+            );
+            last_rect = rect;
+            renderer.free_textures(&delta);
+        }
+
+        let bytes_per_pixel = 4u32;
+        let unpadded_row_bytes = width * bytes_per_pixel;
+        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let padded_row_bytes = unpadded_row_bytes.div_ceil(align) * align;
+        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("offscreen_video_readback"),
+            size: u64::from(padded_row_bytes) * u64::from(height),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("offscreen_video_copy_encoder"),
+        });
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &target_texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &readback,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded_row_bytes),
+                    rows_per_image: Some(height),
+                },
+            },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+        queue.submit(Some(encoder.finish()));
+        let slice = readback.slice(..);
+        slice.map_async(wgpu::MapMode::Read, |_| {});
+        let _ = device.poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: None,
+        });
+        let mapped = slice.get_mapped_range().expect("map readback buffer");
+        let mut rgba = Vec::with_capacity((unpadded_row_bytes * height) as usize);
+        for row in 0..height as usize {
+            let start = row * padded_row_bytes as usize;
+            let end = start + unpadded_row_bytes as usize;
+            rgba.extend_from_slice(&mapped[start..end]);
+        }
+        drop(mapped);
+        readback.unmap();
+
+        maybe_dump_png("video_player_mode", width, height, &rgba);
+
+        let center_x = last_rect.x + last_rect.width / 2;
+        let center_y = last_rect.y + last_rect.height / 2;
+        let center_idx = ((center_y * width + center_x) * 4) as usize;
+        let center_px = &rgba[center_idx..center_idx + 4];
+        assert!(
+            center_px[0] > 180 && center_px[1] > 140,
+            "expected second video upload amber badge at center instead of initial red frame, got {center_px:?}"
+        );
+
+        // Top toolbar (40px), bottom video bar (36px) + status bar (32px), and Info panel reserve unobstructed space.
+        assert_eq!(last_rect.y, 40);
+        assert!(
+            last_rect.height <= height - 40 - 36 - 32 + 2,
+            "expected central_rect height to exclude top_bar + video_bar + status_bar, got {last_rect:?}"
+        );
+        assert!(
+            last_rect.width < width - 180,
+            "expected Info panel to reserve space on the right, got {last_rect:?}"
+        );
+    }
 }
