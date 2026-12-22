@@ -2472,7 +2472,7 @@ mod tests {
     }
 
     #[test]
-    fn headless_render_save_as_panel() {
+    fn headless_render_save_as_modal() {
         use crate::codec::{AnimatedFormat, SaveFormat, SaveOptions};
         use crate::render::ZoomMode;
         use crate::ui::SavePanelState;
@@ -2511,6 +2511,7 @@ mod tests {
             format_name: Some("JPEG"),
             zoom_mode: ZoomMode::ShrinkToFit,
             zoom_percent: 100.0,
+            info_panel_open: true,
             save_panel: Some(SavePanelState {
                 title: "Save As",
                 default_stem: "sunset_04".to_owned(),
@@ -2542,22 +2543,18 @@ mod tests {
             Some((img_w, img_h, &rgba_img)),
             ViewportTransform::default(),
         );
-        maybe_dump_png("save_preview_jpeg", width, height, &rgba_jpeg);
+        maybe_dump_png("save_modal_jpeg", width, height, &rgba_jpeg);
 
+        // Info panel stays intact behind the modal (Save As no longer hijacks or closes it).
         assert!(
-            rect_jpeg.width < width && rect_jpeg.width >= width - 330,
-            "expected right Save As panel to reserve space outside central_rect, got {rect_jpeg:?}"
+            rect_jpeg.width < width && rect_jpeg.width >= width - 340,
+            "expected Info panel to remain open behind Save As modal, got {rect_jpeg:?}"
         );
-
-        let cx = rect_jpeg.x + rect_jpeg.width / 2;
-        let cy = rect_jpeg.y + rect_jpeg.height / 2;
-        let idx = ((cy * width + cx) * 4) as usize;
-        let center_px = &rgba_jpeg[idx..idx + 4];
+        // Center of the screen contains the Save As modal chrome rather than the green sample square.
+        let center_px = &rgba_jpeg[((height / 2 * width + width / 2) * 4) as usize..][..4];
         assert!(
-            (i16::from(center_px[0]) - 82).abs() <= 4
-                && (i16::from(center_px[1]) - 188).abs() <= 4
-                && (i16::from(center_px[2]) - 128).abs() <= 4,
-            "expected unobstructed center viewport pixels while Save As panel is open, got {center_px:?}"
+            center_px[1] < 100,
+            "expected Save As modal overlay at screen center, got {center_px:?}"
         );
 
         let mut webp_anim_state = UiState {
@@ -2605,8 +2602,8 @@ mod tests {
             Some((img_w, img_h, &rgba_img)),
             ViewportTransform::default(),
         );
-        maybe_dump_png("save_preview_webp_anim", width, height, &rgba_webp);
-        assert_eq!(rect_webp.width, rect_jpeg.width);
+        maybe_dump_png("save_modal_webp_anim", width, height, &rgba_webp);
+        assert_eq!(rect_webp.width, width);
     }
 
     #[test]

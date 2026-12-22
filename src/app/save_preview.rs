@@ -489,10 +489,6 @@ impl QuicklimeApp {
         if !target.is_crop_export {
             self.ui_state.crop = None;
         }
-        if self.ui_state.info_panel_open {
-            self.ui_state.info_panel_open = false;
-            self.sync_settings_from_runtime();
-        }
 
         let has_alpha = target.rgba.as_chunks::<4>().0.iter().any(|px| px[3] < 255);
         let anim_format = target.anim_source.as_ref().map(|a| a.format);

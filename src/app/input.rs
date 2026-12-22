@@ -274,36 +274,7 @@ impl QuicklimeApp {
         let alt = self.camera.modifiers.alt_key();
         let shift = self.camera.modifiers.shift_key();
 
-        if self.ui_state.save_panel.is_some() {
-            match code {
-                KeyCode::Enter | KeyCode::NumpadEnter if !key_event.repeat => {
-                    self.confirm_save_panel();
-                    return true;
-                }
-                KeyCode::Escape if !key_event.repeat => {
-                    if self.ui_state.context_menu_pos.is_some() {
-                        self.ui_state.context_menu_pos = None;
-                        self.request_redraw();
-                    } else {
-                        self.close_save_panel(true);
-                    }
-                    return true;
-                }
-                KeyCode::ArrowLeft
-                | KeyCode::ArrowRight
-                | KeyCode::Space
-                | KeyCode::PageUp
-                | KeyCode::PageDown
-                | KeyCode::Home
-                | KeyCode::End
-                | KeyCode::Backspace
-                | KeyCode::Delete
-                | KeyCode::F2 => {
-                    return false;
-                }
-                _ => {}
-            }
-        } else if self.ui_state.crop.is_some() {
+        if self.ui_state.crop.is_some() {
             match code {
                 KeyCode::Enter | KeyCode::NumpadEnter if !key_event.repeat => {
                     self.apply_crop();
@@ -718,9 +689,6 @@ impl QuicklimeApp {
             if self.ui_state.color_adjust.take().is_some() || self.ui_state.filter_panel.is_some() {
                 self.clear_filter_panel();
                 self.sync_camera_transform();
-            }
-            if self.ui_state.save_panel.is_some() {
-                self.close_save_panel(true);
             }
             self.ui_state.info_panel_open = true;
         }

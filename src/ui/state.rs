@@ -602,7 +602,8 @@ impl Default for UiState {
 impl UiState {
     /// Returns true when a modal overlay is currently open.
     pub fn has_modal(&self) -> bool {
-        self.password_prompt.is_some()
+        self.save_panel.is_some()
+            || self.password_prompt.is_some()
             || self.delete_confirm.is_some()
             || self.rename_prompt.is_some()
             || self.resize_modal.is_some()

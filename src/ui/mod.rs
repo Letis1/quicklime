@@ -81,9 +81,7 @@ pub fn build_ui(ui: &mut egui::Ui, state: &mut UiState) -> UiFrameOutput {
             }
         }
 
-        if state.save_panel.is_some() {
-            save_panel::build_save_panel(ui, state, &mut actions, has_modal);
-        } else if state.color_adjust.is_some() {
+        if state.color_adjust.is_some() {
             color_adjust::build_color_adjust_panel(ui, state, &mut actions, has_modal);
         } else if state.filter_panel.is_some() {
             filters::build_filter_panel(ui, state, &mut actions, has_modal);
@@ -113,8 +111,6 @@ pub fn build_ui(ui: &mut egui::Ui, state: &mut UiState) -> UiFrameOutput {
                 state.info_panel_width = measured.clamp(INFO_PANEL_MIN_WIDTH, INFO_PANEL_MAX_WIDTH);
             }
         }
-    } else if state.save_panel.is_some() {
-        save_panel::build_save_panel(ui, state, &mut actions, has_modal);
     } else if state.crop.is_some() {
         crop_censor::build_crop_bar(ui, state, &mut actions, has_modal);
     } else if state.censor.is_some() {
@@ -254,6 +250,7 @@ pub fn build_ui(ui: &mut egui::Ui, state: &mut UiState) -> UiFrameOutput {
     modals::build_delete_confirm_modal(ui, state, &mut actions);
     modals::build_rename_modal(ui, state, &mut actions);
     modals::build_resize_modal(ui, state, &mut actions);
+    save_panel::build_save_modal(ui, state, &mut actions);
     modals::build_unsaved_modal(ui, state, &mut actions);
     modals::build_wallpaper_modal(ui, state, &mut actions);
     print_modal::build_print_modal(ui, state, &mut actions);

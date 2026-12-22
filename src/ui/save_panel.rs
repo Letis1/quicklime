@@ -2,73 +2,88 @@ use egui::{
     Color32, CornerRadius, FontFamily, FontId, Frame, Margin, Pos2, Rect, Sense, Stroke, Vec2,
 };
 
-use super::icons::{Icon, icon_button};
+use super::icons::{Icon, draw_icon, icon_button};
 use super::info_panel::format_file_size;
 use super::state::{SavePanelState, UiAction, UiState};
 use super::theme::{
-    ACCENT, ACTIVE_PILL_BG, BORDER_STRONG, BORDER_SUBTLE, CHROME_BG, ELEVATED_BG, TEXT_MUTED,
-    TEXT_PRIMARY, TEXT_SECONDARY, WELL_BG,
+    ACCENT, ACTIVE_PILL_BG, BORDER_STRONG, BORDER_SUBTLE, CHROME_BG, ELEVATED_BG, POPUP_BG,
+    TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, WELL_BG,
 };
 use crate::codec::{PngCompressionLevel, SaveFormat, TiffCompression};
 
-const PANEL_WIDTH: f32 = 296.0;
-const FOOTER_HEIGHT: f32 = 46.0;
-
-pub(super) fn build_save_panel(
-    ui: &mut egui::Ui,
-    state: &mut UiState,
-    actions: &mut Vec<UiAction>,
-    has_modal: bool,
-) {
+pub(super) fn build_save_modal(ui: &egui::Ui, state: &mut UiState, actions: &mut Vec<UiAction>) {
     let Some(panel) = &mut state.save_panel else {
         return;
     };
 
+    let screen_rect = ui.ctx().content_rect();
+    egui::Area::new(ui.scope_id().with("save_modal_backdrop"))
+        .order(egui::Order::Middle)
+        .fade_in(false)
+        .fixed_pos(screen_rect.min)
+        .interactable(true)
+        .show(ui.ctx(), |ui| {
+            let (rect, _) = ui.allocate_exact_size(screen_rect.size(), Sense::click());
+            ui.painter()
+                .rect_filled(rect, 0.0, Color32::from_rgba_unmultiplied(0, 0, 0, 165));
+        });
+
     let mut changed = false;
-    let panel_frame = Frame::NONE
-        .fill(CHROME_BG)
-        .stroke(Stroke::new(1.0, BORDER_SUBTLE))
-        .inner_margin(Margin::same(10));
+    let mut confirm_now = false;
+    let mut cancel_now = ui.input(|i| i.key_pressed(egui::Key::Escape));
+    let can_save = panel.estimate_error.is_none();
+    if can_save
+        && !ui.ctx().egui_wants_keyboard_input()
+        && ui.input(|i| i.key_pressed(egui::Key::Enter))
+    {
+        confirm_now = true;
+    }
 
-    egui::Panel::right("save_options_panel")
-        .exact_size(PANEL_WIDTH)
-        .resizable(false)
-        .frame(panel_frame)
-        .show(ui, |ui| {
-            if has_modal {
-                ui.disable();
-            }
+    let modal_w = (screen_rect.width() - 48.0).clamp(320.0, 390.0);
+    let use_scroll = screen_rect.height() < 640.0;
+    let max_body_h = (screen_rect.height() - 180.0).max(160.0);
 
-            ui.horizontal(|ui| {
-                ui.label(
-                    egui::RichText::new(panel.title)
-                        .strong()
-                        .color(TEXT_PRIMARY),
-                );
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    if icon_button(
-                        ui,
-                        Icon::Close,
-                        Vec2::splat(22.0),
-                        false,
-                        true,
-                        "Close (Esc)",
-                    )
-                    .clicked()
-                    {
-                        actions.push(UiAction::CancelSavePanel);
-                    }
-                });
-            });
-            ui.separator();
-            ui.add_space(6.0);
+    egui::Area::new(ui.scope_id().with("save_options_modal"))
+        .order(egui::Order::Foreground)
+        .fade_in(false)
+        .anchor(egui::Align2::CENTER_CENTER, [0.0, 0.0])
+        .show(ui.ctx(), |ui| {
+            Frame::window(ui.style())
+                .fill(POPUP_BG)
+                .stroke(Stroke::new(1.0, BORDER_STRONG))
+                .corner_radius(CornerRadius::same(10))
+                .inner_margin(Margin::same(18))
+                .show(ui, |ui| {
+                    ui.set_width(modal_w);
 
-            let scroll_h = (ui.available_height() - FOOTER_HEIGHT).max(80.0);
-            ui.allocate_ui(Vec2::new(ui.available_width(), scroll_h), |ui| {
-                egui::ScrollArea::vertical()
-                    .id_salt("save_options_scroll")
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
+                    ui.horizontal(|ui| {
+                        let (icon_rect, _) =
+                            ui.allocate_exact_size(Vec2::splat(16.0), Sense::hover());
+                        draw_icon(ui, icon_rect, Icon::Save, ACCENT);
+                        ui.label(
+                            egui::RichText::new(panel.title)
+                                .strong()
+                                .color(TEXT_PRIMARY),
+                        );
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            if icon_button(
+                                ui,
+                                Icon::Close,
+                                Vec2::splat(22.0),
+                                false,
+                                true,
+                                "Close (Esc)",
+                            )
+                            .clicked()
+                            {
+                                cancel_now = true;
+                            }
+                        });
+                    });
+                    ui.separator();
+                    ui.add_space(8.0);
+
+                    let mut render_cards = |ui: &mut egui::Ui| {
                         ui.spacing_mut().item_spacing.y = 8.0;
 
                         build_size_preview_card(ui, panel);
@@ -78,43 +93,56 @@ pub(super) fn build_save_panel(
                         if build_format_options_card(ui, panel) {
                             changed = true;
                         }
+                    };
+                    if use_scroll {
+                        egui::ScrollArea::vertical()
+                            .id_salt("save_options_scroll")
+                            .max_height(max_body_h)
+                            .auto_shrink([false, true])
+                            .show(ui, |ui| render_cards(ui));
+                    } else {
+                        render_cards(ui);
+                    }
+
+                    ui.add_space(8.0);
+                    ui.separator();
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                            ui.spacing_mut().item_spacing.x = 6.0;
+                            let save_btn = egui::Button::new(
+                                egui::RichText::new("Save As...")
+                                    .strong()
+                                    .color(if can_save { Color32::WHITE } else { TEXT_MUTED }),
+                            )
+                            .fill(if can_save { ACTIVE_PILL_BG } else { WELL_BG })
+                            .stroke(Stroke::new(
+                                1.0,
+                                if can_save { ACCENT } else { BORDER_SUBTLE },
+                            ));
+                            if ui
+                                .add_enabled(can_save, save_btn)
+                                .on_hover_text("Save As... (Enter)")
+                                .clicked()
+                            {
+                                confirm_now = true;
+                            }
+
+                            if ui.button("Cancel").on_hover_text("Cancel (Esc)").clicked() {
+                                cancel_now = true;
+                            }
+                        });
                     });
-            });
-
-            // Pinned footer
-            ui.separator();
-            ui.add_space(6.0);
-            ui.horizontal(|ui| {
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.spacing_mut().item_spacing.x = 6.0;
-                    let can_save = panel.estimate_error.is_none();
-                    let save_btn = egui::Button::new(
-                        egui::RichText::new("Save As...")
-                            .strong()
-                            .color(if can_save { Color32::WHITE } else { TEXT_MUTED }),
-                    )
-                    .fill(if can_save { ACTIVE_PILL_BG } else { WELL_BG })
-                    .stroke(Stroke::new(
-                        1.0,
-                        if can_save { ACCENT } else { BORDER_SUBTLE },
-                    ));
-                    if ui
-                        .add_enabled(can_save, save_btn)
-                        .on_hover_text("Save As... (Enter)")
-                        .clicked()
-                    {
-                        actions.push(UiAction::ConfirmSavePanel);
-                    }
-
-                    if ui.button("Cancel").on_hover_text("Cancel (Esc)").clicked() {
-                        actions.push(UiAction::CancelSavePanel);
-                    }
                 });
-            });
         });
 
     if changed {
         actions.push(UiAction::SavePanelOptionsChanged);
+    }
+    if cancel_now {
+        actions.push(UiAction::CancelSavePanel);
+    } else if confirm_now {
+        actions.push(UiAction::ConfirmSavePanel);
     }
 }
 
