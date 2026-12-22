@@ -656,8 +656,8 @@ pub(super) fn build_censor_panel(
                     }
 
                     if ui
-                        .button("Done")
-                        .on_hover_text("Exit Censor Mode (Esc)")
+                        .button("Close")
+                        .on_hover_text("Close Censor panel (Esc)")
                         .clicked()
                     {
                         actions.push(UiAction::CancelCensor);
