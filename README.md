@@ -23,6 +23,9 @@ interface.
   transparency background, and automatic GPU texture tiling for oversized images (`> 16,384 px`).
 - **Animations & multi-page files:** Streaming playback for large animations without frame truncation, plus play/pause
   and single-frame/page stepping for GIF, APNG, animated WebP, animated JXL, and multi-page TIFF.
+- **Inline video playback:** Plays common video files inline from folders and archives via Windows Media Foundation
+  with non-occluding playback controls, plus a configurable large-file auto-play gate with one-click handoff to your
+  default media player.
 
 ### Direct Archive & Comic Viewing
 
@@ -61,6 +64,7 @@ interface.
 |-------------------|----------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------|
 | **View (Decode)** | JPEG, PNG, APNG, GIF, WebP (static & animated), JPEG XL (`.jxl`, static & animated), AVIF (`.avif`, `.avis`), TIFF (including multi-page), BMP, ICO/CUR, TGA, PCX, PNM (`.ppm`/`.pgm`/`.pbm`/`.pnm`), QOI, SVG/SVGZ, EXR, HDR, DDS, Farbfeld (`.ff`), plus Windows WIC fallback for HEIC/HEIF, JXR, WMF/EMF, and camera RAW (when system codecs are installed) |
 | **Save / Export** | PNG, JPEG, WebP (static & animated), AVIF, JPEG XL, GIF (static & animated), APNG (animated transforms), TIFF, BMP, TGA, QOI                                                                                                                                                                                                                                   |
+| **Video**         | `.mp4`, `.m4v`, `.mov`, `.webm`, `.mkv`, `.wmv`, `.avi` (inline playback via Windows Media Foundation using installed OS codecs)                                                                                                                                                                                                                               |
 | **Archives**      | ZIP / CBZ, 7z / CB7, RAR / CBR (including password-protected archives)                                                                                                                                                                                                                                                                                         |
 
 ## Building from Source

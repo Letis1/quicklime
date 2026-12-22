@@ -56,21 +56,16 @@ The old phase numbers have been retired. Below is the complete flat backlog of r
 
 ## 6. Rudimentary Video Playback (Scope Widening)
 
+Initial Windows Media Foundation (`IMFMediaEngine`) inline video playback is **implemented** for `.mp4`, `.m4v`, `.mov`, `.webm`, `.mkv`, `.wmv`, and `.avi` in folders and archives, including the non-occluding video bar, keyboard shortcuts, cancellable archive reads, file workflows (delete/restore, rename, Info metadata), and the configurable `[video].auto_play_max_mb` large-file gate with default-player handoff.
+
 | Feature | Description | Priority |
 |---|---|---|
-| Rudimentary Inline Video Playback | Play video files inline when browsing mixed media folders and archives so navigation does not silently skip over videos | TBD |
+| D3D11 Zero-Copy / Broader Codec Backend | Optional hardware-decoded D3D11 texture sharing or bundled codec backend (e.g., for heavy 4K HDR or surround-audio clips) | Maybe |
+| Fullscreen Video Bar Peek | Temporarily reveal playback controls on hover/key while remaining in fullscreen | P2 |
 
-- **Minimum Scope:**
-  - Include video files in folder/archive enumeration (`Files` tree, Next/Prev wheel & keyboard stepping) instead of skipping them.
-  - Inline viewport playback (`Space` play/pause, timeline scrubber/seek, mute + volume, auto-play / loop toggle) preserving existing fit/zoom/fullscreen ergonomics.
-  - Keep core viewer file workflows working identically on video entries (Recycle Bin delete + `Ctrl+Z` restore, rename, drag-out, Info metadata).
 - **Explicit Non-Goals:**
   - **Not** a full-fledged video player (no subtitle engines, chapter menus, multi-track selectors, audio/video DSP equalizers, video editing/transcoding, or network/URL streaming).
   - **Not** a media manager or library organizer.
-- **Open Design Questions (to decide later):**
-  - **Playback backend on Windows:** Windows Media Foundation (`IMFMediaEngine` / Source Reader + WASAPI) vs. embedded `libmpv` or FFmpeg.
-  - **Container / codec baseline:** MP4, WebM, MKV, MOV (H.264, HEVC, VP9, AV1) and reliable software fallback when hardware decoders are absent.
-  - **Archive streaming & fast cancellation:** Streaming or temp-spilling archive video entries and tearing down decoders immediately during rapid wheel/keyboard navigation.
 
 ---
 
