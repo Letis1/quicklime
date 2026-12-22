@@ -1213,15 +1213,15 @@ mod tests {
             ViewportTransform::default(),
             Some(egui::Id::unique("top_bar_edit_popover")),
         );
-        // Edit popover stays anchored on the right side; x=780, y=120 remains dark canvas.
-        let edit_outside_px = &rgba_edit[((120 * 1280 + 780) * 4) as usize..][..4];
+        // Edit popover stays anchored on the left side under Edit; x=520, y=120 remains dark canvas.
+        let edit_outside_px = &rgba_edit[((120 * 1280 + 520) * 4) as usize..][..4];
         assert!(
             edit_outside_px[0] < 24 && edit_outside_px[1] < 24 && edit_outside_px[2] < 28,
-            "edit popover leaked past compact width at x=780: {edit_outside_px:?}"
+            "edit popover leaked past compact width at x=520: {edit_outside_px:?}"
         );
-        // Inside the Edit popover near x=900..1120, y=60..220 should be bright popup glyphs.
+        // Inside the Edit popover near x=150..380, y=60..220 should be bright popup glyphs.
         let edit_has_popover = (60..220).any(|y| {
-            (900..1120).any(|x| {
+            (150..380).any(|x| {
                 let px = &rgba_edit[((y * 1280 + x) * 4) as usize..][..4];
                 px[0] > 140 || px[1] > 140 || px[2] > 140
             })

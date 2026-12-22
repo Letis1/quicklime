@@ -28,7 +28,7 @@ pub(super) fn build_top_bar(
             }
 
             let bar_rect = ui.max_rect();
-            let wide_labels = bar_rect.width() >= 820.0;
+            let wide_labels = bar_rect.width() >= 860.0;
             let btn_h = 28.0;
             let icon_btn = Vec2::splat(btn_h);
 
@@ -36,7 +36,7 @@ pub(super) fn build_top_bar(
             let edit_tool_active =
                 state.crop.is_some() || state.censor.is_some() || state.color_adjust.is_some();
 
-            // Left zone: Files drawer + Open + Save (when dirty)
+            // Left zone: Files drawer + Open + Edit + Save (when dirty)
             let left_content_rect = ui
                 .scope_builder(egui::UiBuilder::new().max_rect(bar_rect), |ui| {
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
@@ -69,6 +69,33 @@ pub(super) fn build_top_bar(
                             actions.push(UiAction::OpenFileDialog);
                         }
 
+                        let edit_popup_id = egui::Id::unique("top_bar_edit_popover");
+                        let edit_open = egui::Popup::is_id_open(ui.ctx(), edit_popup_id);
+                        let edit_resp = pill_dropdown_button(
+                            ui,
+                            Icon::Edit,
+                            wide_labels.then_some("Edit"),
+                            btn_h,
+                            edit_tool_active || edit_open,
+                            has_image_top,
+                            "Edit image",
+                        );
+                        if edit_resp.clicked() {
+                            state.context_menu_pos = None;
+                        }
+                        if !has_modal && has_image_top {
+                            egui::Popup::menu(&edit_resp)
+                                .id(edit_popup_id)
+                                .align(egui::RectAlign::BOTTOM_START)
+                                .gap(8.0)
+                                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                                .show(|ui| {
+                                    ui.set_width(MENU_WIDTH);
+                                    ui.set_max_width(MENU_WIDTH);
+                                    super::menus::build_edit_popover(ui, state, actions);
+                                });
+                        }
+
                         if state.edit_dirty {
                             let save_tip = if state.can_save_in_place {
                                 "Save edited image (Ctrl+S)"
@@ -96,7 +123,7 @@ pub(super) fn build_top_bar(
                 .inner;
             let left_end_x = left_content_rect.max.x;
 
-            // Right zone: Edit + Info + Fullscreen + Options (⋯)
+            // Right zone: Info + Fullscreen + Options (⋯)
             let right_bounds = Rect::from_min_max(
                 Pos2::new((left_end_x + 8.0).min(bar_rect.max.x), bar_rect.min.y),
                 bar_rect.max,
@@ -161,33 +188,6 @@ pub(super) fn build_top_bar(
                         .clicked()
                         {
                             actions.push(UiAction::ToggleInfoPanel);
-                        }
-
-                        let edit_popup_id = egui::Id::unique("top_bar_edit_popover");
-                        let edit_open = egui::Popup::is_id_open(ui.ctx(), edit_popup_id);
-                        let edit_resp = pill_dropdown_button(
-                            ui,
-                            Icon::Edit,
-                            wide_labels.then_some("Edit"),
-                            btn_h,
-                            edit_tool_active || edit_open,
-                            has_image_top,
-                            "Edit image",
-                        );
-                        if edit_resp.clicked() {
-                            state.context_menu_pos = None;
-                        }
-                        if !has_modal && has_image_top {
-                            egui::Popup::menu(&edit_resp)
-                                .id(edit_popup_id)
-                                .align(egui::RectAlign::BOTTOM_END)
-                                .gap(8.0)
-                                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-                                .show(|ui| {
-                                    ui.set_width(MENU_WIDTH);
-                                    ui.set_max_width(MENU_WIDTH);
-                                    super::menus::build_edit_popover(ui, state, actions);
-                                });
                         }
                     })
                     .response
