@@ -241,7 +241,7 @@ fn build_save_menu_rows(
     actions: &mut Vec<UiAction>,
     close_flag: &mut bool,
 ) {
-    let has_image = state.image_dimensions.is_some();
+    let has_image = state.image_dimensions.is_some() && !state.is_video();
     let can_save = has_image && state.can_save_in_place;
     if menu_action_row(ui, MENU_WIDTH, "Save", "Ctrl+S", can_save, false).clicked() {
         actions.push(UiAction::SaveImage);
