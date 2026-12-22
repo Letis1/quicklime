@@ -197,6 +197,13 @@ pub(super) enum AnimDeltaFallback {
     Resize(u32, u32, ResizeFilter),
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SaveOutcome {
+    Saved,
+    OpenedSaveAsPanel,
+    Failed,
+}
+
 pub(super) struct EditState {
     pub(super) session: Option<EditSession>,
     pub(super) jpeg_lossless: Option<JpegLosslessPlan>,
@@ -1574,9 +1581,9 @@ impl QuicklimeApp {
         }
     }
 
-    pub(super) fn save_active_image(&mut self, force_save_as: bool) -> bool {
+    pub(super) fn save_active_image(&mut self, force_save_as: bool) -> SaveOutcome {
         if self.media.video_player.is_some() {
-            return false;
+            return SaveOutcome::Failed;
         }
         if self
             .ui_state
@@ -1587,8 +1594,11 @@ impl QuicklimeApp {
             self.apply_color_adjust();
         }
         if force_save_as {
-            self.open_save_as_panel();
-            return false;
+            return if self.open_save_as_panel() {
+                SaveOutcome::OpenedSaveAsPanel
+            } else {
+                SaveOutcome::Failed
+            };
         }
 
         if self.edit.session.is_none()
@@ -1605,7 +1615,7 @@ impl QuicklimeApp {
                 self.ui_state
                     .show_toast("No image loaded to save", Duration::from_secs(2));
                 self.request_redraw();
-                return false;
+                return SaveOutcome::Failed;
             };
             let mut used_lossless = false;
             let encoded = if format == SaveFormat::Jpeg
@@ -1627,7 +1637,7 @@ impl QuicklimeApp {
                         self.ui_state
                             .show_toast(format!("Save failed: {err}"), Duration::from_secs(4));
                         self.request_redraw();
-                        return false;
+                        return SaveOutcome::Failed;
                     }
                 }
             };
@@ -1636,7 +1646,7 @@ impl QuicklimeApp {
                 self.ui_state
                     .show_toast(format!("Save failed: {err}"), Duration::from_secs(4));
                 self.request_redraw();
-                return false;
+                return SaveOutcome::Failed;
             }
             self.record_saved_active_path(&target_path, byte_len);
             if let Some(session) = &mut self.edit.session {
@@ -1649,14 +1659,20 @@ impl QuicklimeApp {
             self.ui_state
                 .show_toast(format!("Saved {name}{suffix}"), Duration::from_secs(2));
             self.request_redraw();
-            return true;
+            return SaveOutcome::Saved;
         }
 
-        self.open_save_as_panel();
-        false
+        if self.open_save_as_panel() {
+            SaveOutcome::OpenedSaveAsPanel
+        } else {
+            SaveOutcome::Failed
+        }
     }
 
-    pub(super) fn save_edited_animation_in_place(&mut self, anim_fmt: AnimatedFormat) -> bool {
+    pub(super) fn save_edited_animation_in_place(
+        &mut self,
+        anim_fmt: AnimatedFormat,
+    ) -> SaveOutcome {
         if self.ui_state.can_save_in_place
             && let Some(target_path) = self.ui_state.active_path.clone()
             && anim_fmt.matches_path(&target_path)
@@ -1667,7 +1683,7 @@ impl QuicklimeApp {
                     self.ui_state
                         .show_toast(format!("Save failed: {err}"), Duration::from_secs(4));
                     self.request_redraw();
-                    return false;
+                    return SaveOutcome::Failed;
                 }
             };
             let byte_len = encoded.len() as u64;
@@ -1675,7 +1691,7 @@ impl QuicklimeApp {
                 self.ui_state
                     .show_toast(format!("Save failed: {err}"), Duration::from_secs(4));
                 self.request_redraw();
-                return false;
+                return SaveOutcome::Failed;
             }
             self.record_saved_active_path(&target_path, byte_len);
             if let Some((_, session)) = &mut self.edit.anim_edit {
@@ -1687,11 +1703,14 @@ impl QuicklimeApp {
             self.ui_state
                 .show_toast(format!("Saved {name}"), Duration::from_secs(2));
             self.request_redraw();
-            return true;
+            return SaveOutcome::Saved;
         }
 
-        self.open_save_as_panel();
-        false
+        if self.open_save_as_panel() {
+            SaveOutcome::OpenedSaveAsPanel
+        } else {
+            SaveOutcome::Failed
+        }
     }
 
     pub(super) fn guard_unsaved(&mut self, action: PendingUnsavedAction) -> bool {

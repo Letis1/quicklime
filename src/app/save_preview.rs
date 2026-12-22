@@ -355,7 +355,7 @@ impl SavePreviewRuntime {
 }
 
 impl QuicklimeApp {
-    pub(super) fn open_save_as_panel(&mut self) {
+    pub(super) fn open_save_as_panel(&mut self) -> bool {
         if self
             .ui_state
             .color_adjust
@@ -364,14 +364,21 @@ impl QuicklimeApp {
         {
             self.apply_color_adjust();
         }
-        if self.ui_state.save_panel.is_some() {
-            return;
+        if self.ui_state.save_panel.is_some()
+            && !self
+                .edit
+                .save_preview
+                .target
+                .as_ref()
+                .is_some_and(|t| t.is_crop_export)
+        {
+            return true;
         }
         let Some((img_w, img_h, rgba)) = self.export_active_rgba() else {
             self.ui_state
                 .show_toast("No image loaded to save", Duration::from_secs(2));
             self.request_redraw();
-            return;
+            return false;
         };
 
         let anim_source = self.build_active_save_anim_source();
@@ -423,6 +430,7 @@ impl QuicklimeApp {
             dialog_title,
         });
         self.open_save_panel_with_target("Save As", target, initial_format, options);
+        true
     }
 
     pub(super) fn open_crop_save_panel(

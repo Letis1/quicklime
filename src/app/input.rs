@@ -8,6 +8,7 @@ use crate::render::ZoomMode;
 use crate::source::{FolderSortOrder, SourceError};
 use crate::ui::{UiAction, WindowsIntegrationState};
 
+use super::edit::SaveOutcome;
 use super::{QuicklimeApp, ZOOM_STEP_FACTOR};
 
 impl QuicklimeApp {
@@ -218,25 +219,33 @@ impl QuicklimeApp {
                 UiAction::EditUndo => self.undo_edit(),
                 UiAction::EditRedo => self.redo_edit(),
                 UiAction::SaveImage => {
-                    self.save_active_image(false);
+                    let _ = self.save_active_image(false);
                 }
                 UiAction::SaveImageAs => {
-                    self.save_active_image(true);
+                    let _ = self.save_active_image(true);
                 }
                 UiAction::SavePanelOptionsChanged => self.schedule_save_estimate(),
                 UiAction::ConfirmSavePanel => self.confirm_save_panel(),
                 UiAction::CancelSavePanel => self.close_save_panel(true),
                 UiAction::UnsavedSave => {
                     self.ui_state.unsaved_modal = None;
-                    if self.save_active_image(false)
-                        && let Some(action) = self.edit.pending_unsaved_action.take()
-                    {
-                        self.execute_pending_unsaved_action(action);
+                    match self.save_active_image(false) {
+                        SaveOutcome::Saved => {
+                            if let Some(action) = self.edit.pending_unsaved_action.take() {
+                                self.execute_pending_unsaved_action(action);
+                            }
+                        }
+                        SaveOutcome::OpenedSaveAsPanel => {}
+                        SaveOutcome::Failed => {
+                            self.edit.pending_unsaved_action = None;
+                        }
                     }
                 }
                 UiAction::UnsavedSaveAs => {
                     self.ui_state.unsaved_modal = None;
-                    self.open_save_as_panel();
+                    if !self.open_save_as_panel() {
+                        self.edit.pending_unsaved_action = None;
+                    }
                 }
                 UiAction::UnsavedDiscard => {
                     self.ui_state.unsaved_modal = None;
@@ -571,7 +580,7 @@ impl QuicklimeApp {
 
         match ch {
             's' if !key_event.repeat && ctrl && !alt => {
-                self.save_active_image(shift);
+                let _ = self.save_active_image(shift);
                 true
             }
             's' if !key_event.repeat && !ctrl && !alt => {
