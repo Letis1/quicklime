@@ -296,7 +296,7 @@ impl QuicklimeApp {
 
         if let Some((tw, th)) = downscaled_notice {
             self.ui_state.show_toast(
-                format!("Scaled to {tw}x{th} to fit GPU texture limit"),
+                format!("Scaled to {tw}×{th} to fit GPU texture limit"),
                 Duration::from_secs(3),
             );
         } else if img.truncated_frames {

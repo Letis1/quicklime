@@ -272,20 +272,6 @@ impl QuicklimeApp {
                 .is_some_and(|c| c.drag.is_some())
     }
 
-    fn point_hits_undo_toast(&self, pos_phys: [f32; 2], scale: f32) -> bool {
-        let has_undo = self.ui_state.toast.as_ref().is_some_and(|t| t.show_undo)
-            && self.ui_state.undo_delete_name.is_some();
-        if !has_undo || !self.camera.last_viewport_rect.is_valid() {
-            return false;
-        }
-        let vp = self.camera.last_viewport_rect;
-        let center_x = vp.x as f32 + vp.width as f32 * 0.5;
-        let bottom_y = (vp.y + vp.height) as f32;
-        (pos_phys[0] - center_x).abs() <= 220.0 * scale
-            && pos_phys[1] >= bottom_y - 84.0 * scale
-            && pos_phys[1] <= bottom_y
-    }
-
     fn cancel_egui_primary_pointer(&mut self) {
         let scale = self.window_scale_factor().max(0.1);
         let pos = self
@@ -754,7 +740,7 @@ impl ApplicationHandler<AppEvent> for QuicklimeApp {
                 allow_navigation: allow_nav,
                 box_tool_active: self.ui_state.crop.is_some() || self.ui_state.censor.is_some(),
                 box_tool_dragging: self.is_box_tool_dragging(),
-                overlay_blocked: overlay_blocks_gesture || self.point_hits_undo_toast(pos, scale),
+                overlay_blocked: overlay_blocks_gesture,
             };
             let outcome =
                 self.camera

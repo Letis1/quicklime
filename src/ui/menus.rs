@@ -951,7 +951,7 @@ pub(super) fn build_sort_strip(
                 );
             }
 
-            let tip = format!("Sort by {} (click again to flip order)", key.label());
+            let tip = format!("Sort by {}", key.label());
             if resp.on_hover_text(tip).clicked() {
                 if selected {
                     let flipped = match state.sort_order.direction {
@@ -969,11 +969,7 @@ pub(super) fn build_sort_strip(
             SortDirection::Ascending => (Icon::ArrowUp, SortDirection::Descending),
             SortDirection::Descending => (Icon::ArrowDown, SortDirection::Ascending),
         };
-        let mut dir_tip = format!(
-            "{} — click for {}",
-            state.sort_order.direction.label(),
-            flipped_dir.label()
-        );
+        let mut dir_tip = state.sort_order.direction.label().to_owned();
         if state.sort_matched_explorer {
             dir_tip.push_str(" (matched Explorer)");
         }

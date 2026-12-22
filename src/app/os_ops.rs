@@ -48,7 +48,6 @@ pub(crate) enum FileOpResultKind {
     },
     PermanentDelete {
         entry_id: EntryId,
-        display_name: String,
         result: Result<(), String>,
     },
     Restore {
@@ -58,7 +57,6 @@ pub(crate) enum FileOpResultKind {
     Rename {
         old_id: EntryId,
         old_key: CacheKey,
-        new_name: String,
         result: Result<PathBuf, String>,
     },
 }
@@ -348,12 +346,6 @@ impl QuicklimeApp {
             return;
         };
 
-        self.ui_state.show_toast(
-            format!("Setting wallpaper ({})...", style.label()),
-            Duration::from_secs(2),
-        );
-        self.request_redraw();
-
         let proxy = self.proxy.clone();
         if let Err(err) = std::thread::Builder::new()
             .name("quicklime-wallpaper".to_owned())
@@ -384,19 +376,11 @@ impl QuicklimeApp {
     }
 
     pub(super) fn handle_wallpaper_finished(&mut self, outcome: Result<WallpaperStyle, String>) {
-        match outcome {
-            Ok(style) => {
-                self.ui_state.show_toast(
-                    format!("Wallpaper set ({})", style.label()),
-                    Duration::from_secs(2),
-                );
-            }
-            Err(err) => {
-                self.ui_state
-                    .show_toast(format!("Wallpaper failed: {err}"), Duration::from_secs(3));
-            }
+        if let Err(err) = outcome {
+            self.ui_state
+                .show_toast(format!("Wallpaper failed: {err}"), Duration::from_secs(3));
+            self.request_redraw();
         }
-        self.request_redraw();
     }
 
     pub(super) fn copy_active_image_to_clipboard(&mut self) {
@@ -553,8 +537,6 @@ impl QuicklimeApp {
                     "Clipboard image is empty.",
                 );
                 self.ui_state.source_kind = "Clipboard";
-                self.ui_state
-                    .show_toast("Pasted image from clipboard", Duration::from_secs(2));
             }
             Ok(Some(ClipboardContent::Rgba {
                 width,
@@ -605,10 +587,6 @@ impl QuicklimeApp {
                     "Clipboard image is empty.",
                 );
                 self.ui_state.source_kind = "Clipboard";
-                self.ui_state.show_toast(
-                    format!("Pasted {width}×{height} from clipboard"),
-                    Duration::from_secs(2),
-                );
             }
             Ok(None) => {
                 self.ui_state.show_toast(
@@ -729,8 +707,6 @@ impl QuicklimeApp {
                 match platform::start_file_drag_out(&path) {
                     Ok(DragOutOutcome::Copied) => {
                         self.os_ops.last_drag_out = Some((path, Instant::now()));
-                        self.ui_state
-                            .show_toast("Dropped image copy", Duration::from_secs(2));
                     }
                     Ok(DragOutOutcome::Cancelled) => {
                         self.os_ops.last_drag_out = None;
@@ -971,23 +947,16 @@ impl QuicklimeApp {
         let entry_id = confirm.entry_id;
         let expected_revision = confirm.expected_revision;
         let path = confirm.path;
-        let display_name = confirm.display_name;
         let panic_id = entry_id.clone();
-        let panic_name = display_name.clone();
         let _ = self.spawn_file_op_worker(
             "Deleting...",
             folder_dir,
             move |_| {
                 let result = delete_permanently_if_revision_matches(&path, expected_revision);
-                FileOpResultKind::PermanentDelete {
-                    entry_id,
-                    display_name,
-                    result,
-                }
+                FileOpResultKind::PermanentDelete { entry_id, result }
             },
             move || FileOpResultKind::PermanentDelete {
                 entry_id: panic_id,
-                display_name: panic_name,
                 result: Err("unexpected internal error during permanent delete".to_owned()),
             },
         );
@@ -1161,10 +1130,8 @@ impl QuicklimeApp {
         };
         let expected_rev = rename.expected_revision;
         let old_path = rename.old_path;
-        let new_name_worker = validated.clone();
         let panic_id = old_id.clone();
         let panic_key = old_key.clone();
-        let panic_name = validated;
 
         let _ = self.spawn_file_op_worker(
             "Renaming...",
@@ -1175,14 +1142,12 @@ impl QuicklimeApp {
                 FileOpResultKind::Rename {
                     old_id,
                     old_key,
-                    new_name: new_name_worker,
                     result,
                 }
             },
             move || FileOpResultKind::Rename {
                 old_id: panic_id,
                 old_key: panic_key,
-                new_name: panic_name,
                 result: Err("unexpected internal error during rename".to_owned()),
             },
         );
@@ -1267,19 +1232,9 @@ impl QuicklimeApp {
                     });
                     self.sync_undo_ui_state();
                     self.reconcile_entry_removed(&entry_id, &path);
-                    self.ui_state.show_undo_toast(
-                        format!("Moved {display_name} to Recycle Bin"),
-                        Duration::from_secs(4),
-                    );
                 }
                 Ok(RecycleOutcome::RecycledWithoutRestoreId) => {
                     self.reconcile_entry_removed(&entry_id, &path);
-                    self.ui_state.show_toast(
-                        format!(
-                            "Moved {display_name} to Recycle Bin (restore from Windows Recycle Bin)"
-                        ),
-                        Duration::from_secs(4),
-                    );
                 }
                 Ok(RecycleOutcome::NotRecyclable(reason)) => {
                     if same_source && !self.ui_state.has_modal() {
@@ -1304,11 +1259,7 @@ impl QuicklimeApp {
                         .show_toast(format!("Delete failed: {err}"), Duration::from_secs(3));
                 }
             },
-            FileOpResultKind::PermanentDelete {
-                entry_id,
-                display_name,
-                result,
-            } => match result {
+            FileOpResultKind::PermanentDelete { entry_id, result } => match result {
                 Ok(()) => {
                     let dummy_path = match &entry_id {
                         EntryId::FilePath(p) => p.as_path(),
@@ -1322,10 +1273,6 @@ impl QuicklimeApp {
                         .unwrap_or_else(|| entry_id.clone());
                     self.cache.remove_entry(self.source.source_id, &resolved_id);
                     self.reconcile_entry_removed(&resolved_id, dummy_path);
-                    self.ui_state.show_toast(
-                        format!("Permanently deleted {display_name}"),
-                        Duration::from_secs(3),
-                    );
                 }
                 Err(err) => {
                     self.ui_state.show_toast(
@@ -1348,10 +1295,6 @@ impl QuicklimeApp {
                                 .update_entries_preserving_filter(source.entry_summaries());
                             self.source.source = Some(source);
                             self.select_entry(restored_index);
-                            self.ui_state.show_toast(
-                                format!("Restored {}", record.display_name),
-                                Duration::from_secs(2),
-                            );
                         }
                         Err(err) => {
                             self.ui_state.show_toast(
@@ -1380,7 +1323,6 @@ impl QuicklimeApp {
             FileOpResultKind::Rename {
                 old_id,
                 old_key,
-                new_name,
                 result,
             } => match result {
                 Ok(new_path) => {
@@ -1416,10 +1358,6 @@ impl QuicklimeApp {
                                     self.enter_empty_folder_state();
                                 }
                             }
-                            self.ui_state.show_toast(
-                                format!("Renamed to {new_name}"),
-                                Duration::from_secs(2),
-                            );
                         }
                         Err(err) => {
                             self.ui_state.show_toast(

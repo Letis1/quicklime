@@ -251,7 +251,7 @@ impl QuicklimeApp {
                             .remove(&archive_password_key(&outcome.path));
                         self.open_password_prompt(
                             outcome.path,
-                            Some("Incorrect password. Please try again.".to_owned()),
+                            Some("Incorrect password.".to_owned()),
                             resume_entry_index,
                         );
                         self.request_redraw();
@@ -696,7 +696,7 @@ impl QuicklimeApp {
                             .remove(&archive_password_key(&archive_path));
                         self.open_password_prompt(
                             archive_path,
-                            Some("Incorrect password. Please try again.".to_owned()),
+                            Some("Incorrect password.".to_owned()),
                             Some(self.source.active_index),
                         );
                     } else {
@@ -828,14 +828,6 @@ impl QuicklimeApp {
             self.update_window_title();
         }
 
-        self.ui_state.show_toast(
-            format!(
-                "Sorted by {} ({})",
-                order.key.label(),
-                order.direction.short_label()
-            ),
-            Duration::from_secs(2),
-        );
         self.request_redraw();
     }
 

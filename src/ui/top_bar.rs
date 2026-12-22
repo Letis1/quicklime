@@ -387,16 +387,9 @@ fn build_file_pill(
 
     let tip = {
         let name = state.active_file_name().unwrap_or("Image");
-        let loc = state.copyable_location();
-        match (loc, has_image) {
-            (Some(path), true) => {
-                format!("{name}\n{path}\n\nDrag to copy file to another app (or Alt+Drag image)")
-            }
-            (Some(path), false) => format!("{name}\n{path}"),
-            (None, true) => {
-                format!("{name}\n\nDrag to copy file to another app (or Alt+Drag image)")
-            }
-            (None, false) => name.to_owned(),
+        match state.copyable_location() {
+            Some(path) => format!("{name}\n{path}"),
+            None => name.to_owned(),
         }
     };
     let resp = resp.on_hover_text(tip);

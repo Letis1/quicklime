@@ -492,7 +492,7 @@ impl QuicklimeApp {
         self.request_redraw();
     }
 
-    pub(super) fn apply_orientation_edit(&mut self, toast_label: &str, op: CropTransform) {
+    pub(super) fn apply_orientation_edit(&mut self, op: CropTransform) {
         if let Some((anim_fmt, (src_w, src_h))) = self.editable_anim_info() {
             if let Err(err) = self.ensure_anim_source_bytes() {
                 self.ui_state.show_toast(
@@ -517,7 +517,7 @@ impl QuicklimeApp {
             return;
         }
 
-        self.apply_pixel_transform(Some(toast_label), PixelEditKind::Orientation(op), |f| {
+        self.apply_pixel_transform(PixelEditKind::Orientation(op), |f| {
             Ok(match op {
                 CropTransform::RotateCw => rotate_90_cw(f),
                 CropTransform::RotateCcw => rotate_90_ccw(f),
@@ -530,7 +530,6 @@ impl QuicklimeApp {
 
     pub(super) fn apply_pixel_transform(
         &mut self,
-        toast_label: Option<&str>,
         kind: PixelEditKind,
         transform: impl FnOnce(&DecodedFrame) -> Result<DecodedFrame, String>,
     ) -> bool {
@@ -591,13 +590,10 @@ impl QuicklimeApp {
         self.activate_edited_frame(next_frame, prev_dims, crop_op);
 
         if first_edit && was_multiframe {
-            let msg = match toast_label {
-                Some(label) => {
-                    format!("{label} (editing current frame; Save As exports static image)")
-                }
-                None => "Editing current frame; Save As exports static image".to_owned(),
-            };
-            self.ui_state.show_toast(msg, Duration::from_secs(3));
+            self.ui_state.show_toast(
+                "Editing current frame; Save As exports static image",
+                Duration::from_secs(3),
+            );
         }
         true
     }
@@ -756,23 +752,13 @@ impl QuicklimeApp {
             return;
         };
         let Some(rect) = censor.rect else {
-            self.ui_state.show_toast(
-                "Drag on image to select region to censor",
-                Duration::from_secs(2),
-            );
-            self.request_redraw();
             return;
         };
         let mode = censor.mode;
         let strength = censor.strength;
         self.edit.last_censor_mode = mode;
         self.edit.last_censor_strength = strength;
-        let label = match mode {
-            CensorMode::Pixelate => format!("Pixelated {}×{}", rect.width, rect.height),
-            CensorMode::Blur => format!("Blurred {}×{}", rect.width, rect.height),
-            CensorMode::Black => format!("Blacked out {}×{}", rect.width, rect.height),
-        };
-        if self.apply_pixel_transform(Some(&label), PixelEditKind::Lossy, |frame| {
+        if self.apply_pixel_transform(PixelEditKind::Lossy, |frame| {
             censor_rgba_region(frame, rect, mode, strength)
         }) && let Some(censor) = &mut self.ui_state.censor
         {
@@ -824,7 +810,7 @@ impl QuicklimeApp {
             self.request_redraw();
             return;
         }
-        self.apply_pixel_transform(None, PixelEditKind::Lossy, |frame| {
+        self.apply_pixel_transform(PixelEditKind::Lossy, |frame| {
             apply_color_adjustments_rgba(frame, params)
         });
     }
@@ -909,13 +895,13 @@ impl QuicklimeApp {
             self.request_redraw();
             return;
         };
-        self.apply_pixel_transform(None, PixelEditKind::Lossy, |frame| {
+        self.apply_pixel_transform(PixelEditKind::Lossy, |frame| {
             apply_spatial_filter_rgba(frame, filter)
         });
     }
 
     pub(super) fn apply_quick_filter(&mut self, filter: QuickFilter) {
-        self.apply_pixel_transform(None, PixelEditKind::Lossy, |frame| {
+        self.apply_pixel_transform(PixelEditKind::Lossy, |frame| {
             apply_quick_filter_rgba(frame, filter)
         });
     }
@@ -925,9 +911,6 @@ impl QuicklimeApp {
             return;
         };
         let Some(rect) = crop.rect else {
-            self.ui_state
-                .show_toast("No crop area selected", Duration::from_secs(2));
-            self.request_redraw();
             return;
         };
 
@@ -965,12 +948,7 @@ impl QuicklimeApp {
 
         self.edit.anim_resume_after_crop = false;
         self.ui_state.crop = None;
-        let dims = (rect.width, rect.height);
-        self.apply_pixel_transform(
-            Some(&format!("Cropped to {}×{}", dims.0, dims.1)),
-            PixelEditKind::Crop(rect),
-            |frame| crop_rgba(frame, rect),
-        );
+        self.apply_pixel_transform(PixelEditKind::Crop(rect), |frame| crop_rgba(frame, rect));
     }
 
     pub(super) fn crop_to_clipboard(&mut self) {
@@ -1139,11 +1117,9 @@ impl QuicklimeApp {
             return;
         }
 
-        self.apply_pixel_transform(
-            Some(&format!("Resized to {width}×{height}")),
-            PixelEditKind::Lossy,
-            |frame| resize_rgba(frame, width, height, filter),
-        );
+        self.apply_pixel_transform(PixelEditKind::Lossy, |frame| {
+            resize_rgba(frame, width, height, filter)
+        });
     }
 
     pub(super) fn ensure_jpeg_source_bytes(&mut self) -> Option<Arc<[u8]>> {
@@ -1835,7 +1811,7 @@ impl QuicklimeApp {
             return;
         }
 
-        self.apply_pixel_transform(None, PixelEditKind::Lossy, |f| Ok(apply_monochrome_rgba(f)));
+        self.apply_pixel_transform(PixelEditKind::Lossy, |f| Ok(apply_monochrome_rgba(f)));
     }
 
     /// Exports the currently displayed frame with live display filters baked into RGBA8.

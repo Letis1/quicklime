@@ -1,5 +1,3 @@
-use std::time::Duration;
-
 use winit::event::{ElementState, KeyEvent};
 use winit::keyboard::{Key, KeyCode, PhysicalKey};
 use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
@@ -130,14 +128,6 @@ impl QuicklimeApp {
                 UiAction::ToggleMatchExplorerSort => {
                     self.ui_state.match_explorer_sort = !self.ui_state.match_explorer_sort;
                     self.sync_settings_from_runtime();
-                    self.ui_state.show_toast(
-                        if self.ui_state.match_explorer_sort {
-                            "Explorer sort matching enabled"
-                        } else {
-                            "Explorer sort matching disabled"
-                        },
-                        Duration::from_secs(2),
-                    );
                     self.request_redraw();
                 }
                 UiAction::ToggleFullscreen => self.toggle_fullscreen(),
@@ -167,7 +157,7 @@ impl QuicklimeApp {
                             Err(SourceError::WrongPassword) => {
                                 self.open_password_prompt(
                                     path,
-                                    Some("Incorrect password. Please try again.".to_owned()),
+                                    Some("Incorrect password.".to_owned()),
                                     resume_entry_index,
                                 );
                                 self.request_redraw();
@@ -199,22 +189,19 @@ impl QuicklimeApp {
                 UiAction::ApplySpatialFilter => self.apply_spatial_filter(),
                 UiAction::CancelFilterPanel => self.cancel_filter_panel(),
                 UiAction::RotateCw => {
-                    self.apply_orientation_edit("Rotated 90° Right", CropTransform::RotateCw);
+                    self.apply_orientation_edit(CropTransform::RotateCw);
                 }
                 UiAction::RotateCcw => {
-                    self.apply_orientation_edit("Rotated 90° Left", CropTransform::RotateCcw);
+                    self.apply_orientation_edit(CropTransform::RotateCcw);
                 }
                 UiAction::Rotate180 => {
-                    self.apply_orientation_edit("Rotated 180°", CropTransform::Rotate180);
+                    self.apply_orientation_edit(CropTransform::Rotate180);
                 }
                 UiAction::FlipHorizontal => {
-                    self.apply_orientation_edit(
-                        "Flipped Horizontal",
-                        CropTransform::FlipHorizontal,
-                    );
+                    self.apply_orientation_edit(CropTransform::FlipHorizontal);
                 }
                 UiAction::FlipVertical => {
-                    self.apply_orientation_edit("Flipped Vertical", CropTransform::FlipVertical);
+                    self.apply_orientation_edit(CropTransform::FlipVertical);
                 }
                 UiAction::OpenResizeDialog => self.open_resize_dialog(),
                 UiAction::ApplyResize {
@@ -637,7 +624,7 @@ impl QuicklimeApp {
                 true
             }
             'r' if !key_event.repeat && !ctrl && !alt && !shift => {
-                self.apply_orientation_edit("Rotated 90° Right", CropTransform::RotateCw);
+                self.apply_orientation_edit(CropTransform::RotateCw);
                 true
             }
             'l' if !key_event.repeat && ctrl && shift && !alt => {
@@ -649,15 +636,15 @@ impl QuicklimeApp {
                 true
             }
             'l' if !key_event.repeat && !ctrl && !alt && !shift => {
-                self.apply_orientation_edit("Rotated 90° Left", CropTransform::RotateCcw);
+                self.apply_orientation_edit(CropTransform::RotateCcw);
                 true
             }
             'h' if !key_event.repeat && !ctrl && !alt && !shift => {
-                self.apply_orientation_edit("Flipped Horizontal", CropTransform::FlipHorizontal);
+                self.apply_orientation_edit(CropTransform::FlipHorizontal);
                 true
             }
             'v' if !key_event.repeat && !ctrl && !alt && !shift => {
-                self.apply_orientation_edit("Flipped Vertical", CropTransform::FlipVertical);
+                self.apply_orientation_edit(CropTransform::FlipVertical);
                 true
             }
             'p' if !key_event.repeat && ctrl && !alt && !shift => {

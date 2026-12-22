@@ -63,10 +63,7 @@ pub(super) fn build_password_modal(
                     );
                     ui.separator();
                     ui.add_space(6.0);
-                    ui.label(
-                        egui::RichText::new(format!("Enter password for {}:", prompt.archive_name))
-                            .color(TEXT_SECONDARY),
-                    );
+                    ui.label(egui::RichText::new(&prompt.archive_name).color(TEXT_SECONDARY));
                     ui.add_space(8.0);
 
                     let input_resp = ui.add(

@@ -442,10 +442,7 @@ fn build_zoom_stepper(ui: &mut egui::Ui, state: &UiState, actions: &mut Vec<UiAc
                     color,
                 );
             }
-            if pct_resp
-                .on_hover_text("Click to toggle 100% / Shrink to fit")
-                .clicked()
-            {
+            if pct_resp.on_hover_text("100% / Shrink to fit").clicked() {
                 if state.zoom_mode == ZoomMode::ActualSize {
                     actions.push(UiAction::ZoomShrinkToFit);
                 } else {
@@ -538,9 +535,9 @@ fn build_smooth_pill(ui: &mut egui::Ui, state: &UiState, actions: &mut Vec<UiAct
     }
 
     let tip = if state.smooth_scaling {
-        "Smooth scaling: On (S) — click for crisp pixel sampling"
+        "Smooth scaling: On (S)"
     } else {
-        "Smooth scaling: Off (S) — crisp nearest-neighbor pixels"
+        "Smooth scaling: Off (S)"
     };
     if resp.on_hover_text(tip).clicked() {
         actions.push(UiAction::ToggleSmooth);

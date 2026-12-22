@@ -34,7 +34,7 @@ pub(super) fn build_crop_bar(
         .inner_margin(Margin::symmetric(10, 6));
 
     egui::Panel::bottom("crop_bar")
-        .min_size(38.0)
+        .min_size(46.0)
         .frame(bar_frame)
         .show(ui, |ui| {
             if has_modal {
@@ -101,15 +101,8 @@ pub(super) fn build_crop_bar(
                         }
                         *rect = rect.clamped(img_w, img_h);
                     }
-                } else {
-                    ui.label(
-                        egui::RichText::new("Drag on image to select crop area")
-                            .small()
-                            .color(TEXT_SECONDARY),
-                    );
+                    ui.separator();
                 }
-
-                ui.separator();
 
                 // Aspect ratio presets & orientation swap.
                 for preset in CropAspectPreset::ALL_BAR_PRESETS {
@@ -263,7 +256,7 @@ pub(super) fn build_censor_bar(
         .inner_margin(Margin::symmetric(10, 6));
 
     egui::Panel::bottom("censor_bar")
-        .min_size(38.0)
+        .min_size(46.0)
         .frame(bar_frame)
         .show(ui, |ui| {
             if has_modal {
@@ -306,12 +299,6 @@ pub(super) fn build_censor_bar(
                         egui::RichText::new(format!("{} × {} px", rect.width, rect.height))
                             .small()
                             .color(TEXT_PRIMARY),
-                    );
-                } else {
-                    ui.label(
-                        egui::RichText::new("Drag on image to select region to censor")
-                            .small()
-                            .color(TEXT_SECONDARY),
                     );
                 }
 

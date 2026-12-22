@@ -741,7 +741,7 @@ mod tests {
             archive_path: PathBuf::from(r"C:\Comics\Locked.7z"),
             archive_name: "Locked.7z".to_owned(),
             password: "secret".to_owned(),
-            error_message: Some("Incorrect password. Please try again.".to_owned()),
+            error_message: Some("Incorrect password.".to_owned()),
             request_focus: false,
             resume_entry_index: Some(0),
         });
@@ -1068,9 +1068,8 @@ mod tests {
             sort_matched_explorer: true,
             undo_delete_name: Some("photo_01.png".to_owned()),
             toast: Some(ui::Toast {
-                message: "Moved photo_01.png to Recycle Bin".to_owned(),
+                message: "Saved photo_01.png (lossless)".to_owned(),
                 expires_at: std::time::Instant::now() + std::time::Duration::from_secs(10),
-                show_undo: true,
             }),
             ..Default::default()
         };

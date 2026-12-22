@@ -116,7 +116,6 @@ pub enum UiAction {
 pub struct Toast {
     pub message: String,
     pub expires_at: Instant,
-    pub show_undo: bool,
 }
 
 /// Reason a file deletion requires explicit permanent-delete confirmation.
@@ -722,16 +721,6 @@ impl UiState {
         self.toast = Some(Toast {
             message: message.into(),
             expires_at: Instant::now() + duration,
-            show_undo: false,
-        });
-    }
-
-    /// Displays a transient toast notification with an inline clickable Undo button.
-    pub fn show_undo_toast(&mut self, message: impl Into<String>, duration: Duration) {
-        self.toast = Some(Toast {
-            message: message.into(),
-            expires_at: Instant::now() + duration,
-            show_undo: true,
         });
     }
 

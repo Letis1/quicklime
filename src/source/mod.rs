@@ -76,14 +76,6 @@ impl SortDirection {
             Self::Descending => "Descending",
         }
     }
-
-    /// Compact direction tag for tooltips and toast summaries.
-    pub fn short_label(self) -> &'static str {
-        match self {
-            Self::Ascending => "Asc",
-            Self::Descending => "Desc",
-        }
-    }
 }
 
 /// Active sort criterion and direction for a folder source.

@@ -32,8 +32,8 @@ use egui::{Color32, CornerRadius, Frame, Margin, Pos2, Rect, Sense, Stroke, Vec2
 
 use self::icons::{Icon, draw_icon};
 use self::theme::{
-    ACCENT, BORDER_STRONG, BORDER_SUBTLE, CHROME_BG, ELEVATED_BG, POPUP_BG, TEXT_MUTED,
-    TEXT_PRIMARY, TEXT_SECONDARY, WELL_BG,
+    ACCENT, BORDER_STRONG, BORDER_SUBTLE, CHROME_BG, POPUP_BG, TEXT_MUTED, TEXT_PRIMARY,
+    TEXT_SECONDARY, WELL_BG,
 };
 use crate::settings::{
     FILES_SIDEBAR_MAX_WIDTH, FILES_SIDEBAR_MIN_WIDTH, INFO_PANEL_MAX_WIDTH, INFO_PANEL_MIN_WIDTH,
@@ -243,7 +243,7 @@ pub fn build_ui(ui: &mut egui::Ui, state: &mut UiState) -> UiFrameOutput {
                 );
             }
 
-            build_toast(ui, rect, state, &mut actions);
+            build_toast(ui, rect, state);
             build_anim_seek_indicator(ui, rect, state);
             rect
         })
@@ -336,19 +336,18 @@ fn build_empty_folder_state(
     });
 }
 
-fn build_toast(ui: &mut egui::Ui, rect: Rect, state: &UiState, actions: &mut Vec<UiAction>) {
+fn build_toast(ui: &mut egui::Ui, rect: Rect, state: &UiState) {
     let Some(toast) = &state.toast else {
         return;
     };
 
-    let has_undo_btn = toast.show_undo && state.undo_delete_name.is_some();
     let toast_pos = Pos2::new(rect.center().x, rect.bottom() - 22.0);
     egui::Area::new(ui.scope_id().with("viewport_toast"))
         .order(egui::Order::Foreground)
         .fade_in(false)
         .fixed_pos(toast_pos)
         .pivot(egui::Align2::CENTER_BOTTOM)
-        .interactable(has_undo_btn)
+        .interactable(false)
         .show(ui.ctx(), |ui| {
             Frame::NONE
                 .fill(POPUP_BG)
@@ -362,21 +361,7 @@ fn build_toast(ui: &mut egui::Ui, rect: Rect, state: &UiState, actions: &mut Vec
                 })
                 .inner_margin(Margin::symmetric(14, 8))
                 .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 10.0;
-                        ui.label(egui::RichText::new(&toast.message).color(TEXT_PRIMARY));
-                        if has_undo_btn {
-                            let undo_btn = egui::Button::new(
-                                egui::RichText::new("Undo").color(ACCENT).strong(),
-                            )
-                            .fill(ELEVATED_BG)
-                            .stroke(Stroke::new(1.0, BORDER_STRONG))
-                            .corner_radius(CornerRadius::same(5));
-                            if ui.add(undo_btn).clicked() {
-                                actions.push(UiAction::RestoreLastDeleted);
-                            }
-                        }
-                    });
+                    ui.label(egui::RichText::new(&toast.message).color(TEXT_PRIMARY));
                 });
         });
 }

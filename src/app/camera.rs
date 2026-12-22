@@ -1,6 +1,5 @@
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
-use std::time::Duration;
 
 use winit::keyboard::ModifiersState;
 
@@ -137,14 +136,6 @@ impl QuicklimeApp {
         self.camera.smooth_scaling = !self.camera.smooth_scaling;
         self.sync_camera_transform();
         self.sync_settings_from_runtime();
-        self.ui_state.show_toast(
-            if self.camera.smooth_scaling {
-                "Smooth scaling enabled"
-            } else {
-                "Crisp pixel scaling (nearest)"
-            },
-            Duration::from_secs(2),
-        );
         self.request_redraw();
     }
 
