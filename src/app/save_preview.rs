@@ -777,11 +777,15 @@ impl QuicklimeApp {
         self.edit.save_options = panel.options;
         self.close_save_panel(false);
 
+        let saved_full_document =
+            !target.is_crop_export && (self.edit.anim_edit.is_none() || encoded.used_animated);
         if !target.is_crop_export {
             if let Some(session) = &mut self.edit.session {
                 session.mark_saved();
             }
-            if let Some((_, session)) = &mut self.edit.anim_edit {
+            if encoded.used_animated
+                && let Some((_, session)) = &mut self.edit.anim_edit
+            {
                 session.mark_saved();
             }
             self.record_saved_active_path(&target_path, byte_len);
@@ -801,13 +805,17 @@ impl QuicklimeApp {
         };
         let msg = if target.is_crop_export {
             format!("Saved crop to {name}{suffix}")
+        } else if target.anim_source.is_some() && !encoded.used_animated {
+            format!("Saved frame to {name}{suffix}")
         } else {
             format!("Saved {name}{suffix}")
         };
         self.ui_state.show_toast(msg, Duration::from_secs(2));
 
-        if !target.is_crop_export
-            && let Some(action) = self.edit.pending_unsaved_action.take()
+        let pending_action = self.edit.pending_unsaved_action.take();
+        if saved_full_document
+            && !self.edit.has_unsaved_edits()
+            && let Some(action) = pending_action
         {
             self.execute_pending_unsaved_action(action);
         }
