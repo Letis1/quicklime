@@ -669,110 +669,124 @@ fn levels_section_card(
                 &mut p.levels_in_white,
             );
 
-            ui.horizontal(|ui| {
-                let col_w = ((ui.available_width() - 8.0) / 3.0).max(56.0);
-                ui.spacing_mut().item_spacing.x = 4.0;
-                let max_black = (p.levels_in_white - 1.0).clamp(0.0, 254.0);
-                let min_white = (p.levels_in_black + 1.0).clamp(1.0, 255.0);
+            let avail_w = ui.available_width();
+            let gap = 4.0;
+            let col_w = ((avail_w - gap * 2.0) / 3.0).max(56.0);
+            let row_h = 26.0;
+            let max_black = (p.levels_in_white - 1.0).clamp(0.0, 254.0);
+            let min_white = (p.levels_in_black + 1.0).clamp(1.0, 255.0);
 
-                ui.scope(|ui| {
-                    if p.levels_in_black > 0.4 {
-                        ui.visuals_mut().override_text_color = Some(ACCENT);
-                    }
-                    let resp = ui
-                        .add_sized(
-                            [col_w, 18.0],
-                            egui::DragValue::new(&mut p.levels_in_black)
-                                .range(0.0..=max_black)
-                                .speed(1.0)
-                                .fixed_decimals(0),
-                        )
-                        .on_hover_text("Input black point");
-                    if resp.double_clicked() {
-                        p.levels_in_black = 0.0;
-                    }
-                });
+            let (in_row, _) = ui.allocate_exact_size(Vec2::new(avail_w, row_h), Sense::hover());
+            let in_rects = [
+                Rect::from_min_size(in_row.min, Vec2::new(col_w, row_h)),
+                Rect::from_min_size(
+                    Pos2::new(in_row.min.x + col_w + gap, in_row.min.y),
+                    Vec2::new(col_w, row_h),
+                ),
+                Rect::from_min_size(
+                    Pos2::new(in_row.max.x - col_w, in_row.min.y),
+                    Vec2::new(col_w, row_h),
+                ),
+            ];
 
-                ui.scope(|ui| {
-                    if (p.levels_midtone - 1.0).abs() > 0.005 {
-                        ui.visuals_mut().override_text_color = Some(ACCENT);
-                    }
-                    let resp = ui
-                        .add_sized(
-                            [col_w, 18.0],
-                            egui::DragValue::new(&mut p.levels_midtone)
-                                .range(0.20..=5.00)
-                                .speed(0.01)
-                                .fixed_decimals(2),
-                        )
-                        .on_hover_text("Midtone gamma");
-                    if resp.double_clicked() {
-                        p.levels_midtone = 1.0;
-                    }
+            let draw_level_drag = |ui: &mut egui::Ui,
+                                   rect: Rect,
+                                   value: &mut f32,
+                                   range: std::ops::RangeInclusive<f32>,
+                                   speed: f32,
+                                   decimals: usize,
+                                   default: f32,
+                                   modified_eps: f32,
+                                   tip: &str| {
+                let modified = (*value - default).abs() > modified_eps;
+                ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        if modified {
+                            ui.visuals_mut().override_text_color = Some(ACCENT);
+                        }
+                        let resp = ui
+                            .add_sized(
+                                [rect.width(), 24.0],
+                                egui::DragValue::new(value)
+                                    .range(range)
+                                    .speed(speed)
+                                    .fixed_decimals(decimals),
+                            )
+                            .on_hover_text(tip);
+                        if resp.double_clicked() {
+                            *value = default;
+                        }
+                    });
                 });
+            };
 
-                ui.scope(|ui| {
-                    if p.levels_in_white < 254.6 {
-                        ui.visuals_mut().override_text_color = Some(ACCENT);
-                    }
-                    let resp = ui
-                        .add_sized(
-                            [col_w, 18.0],
-                            egui::DragValue::new(&mut p.levels_in_white)
-                                .range(min_white..=255.0)
-                                .speed(1.0)
-                                .fixed_decimals(0),
-                        )
-                        .on_hover_text("Input white point");
-                    if resp.double_clicked() {
-                        p.levels_in_white = 255.0;
-                    }
-                });
-            });
+            draw_level_drag(
+                ui,
+                in_rects[0],
+                &mut p.levels_in_black,
+                0.0..=max_black,
+                1.0,
+                0,
+                0.0,
+                0.4,
+                "Input black point",
+            );
+            draw_level_drag(
+                ui,
+                in_rects[1],
+                &mut p.levels_midtone,
+                0.20..=5.00,
+                0.01,
+                2,
+                1.0,
+                0.005,
+                "Midtone gamma",
+            );
+            draw_level_drag(
+                ui,
+                in_rects[2],
+                &mut p.levels_in_white,
+                min_white..=255.0,
+                1.0,
+                0,
+                255.0,
+                0.4,
+                "Input white point",
+            );
 
             ui.add_space(2.0);
             ui.label(egui::RichText::new("Output").small().color(TEXT_SECONDARY));
             output_levels_bar(ui, &mut p.levels_out_black, &mut p.levels_out_white);
 
-            ui.horizontal(|ui| {
-                ui.scope(|ui| {
-                    if p.levels_out_black > 0.4 {
-                        ui.visuals_mut().override_text_color = Some(ACCENT);
-                    }
-                    let resp = ui
-                        .add_sized(
-                            [60.0, 18.0],
-                            egui::DragValue::new(&mut p.levels_out_black)
-                                .range(0.0..=255.0)
-                                .speed(1.0)
-                                .fixed_decimals(0),
-                        )
-                        .on_hover_text("Output black point");
-                    if resp.double_clicked() {
-                        p.levels_out_black = 0.0;
-                    }
-                });
-
-                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    ui.scope(|ui| {
-                        if p.levels_out_white < 254.6 {
-                            ui.visuals_mut().override_text_color = Some(ACCENT);
-                        }
-                        let resp = ui
-                            .add_sized(
-                                [60.0, 18.0],
-                                egui::DragValue::new(&mut p.levels_out_white)
-                                    .range(0.0..=255.0)
-                                    .speed(1.0)
-                                    .fixed_decimals(0),
-                            )
-                            .on_hover_text("Output white point");
-                        if resp.double_clicked() {
-                            p.levels_out_white = 255.0;
-                        }
-                    });
-                });
-            });
+            let (out_row, _) = ui.allocate_exact_size(Vec2::new(avail_w, row_h), Sense::hover());
+            let out_box_w = 60.0;
+            let out_left = Rect::from_min_size(out_row.min, Vec2::new(out_box_w, row_h));
+            let out_right = Rect::from_min_size(
+                Pos2::new(out_row.max.x - out_box_w, out_row.min.y),
+                Vec2::new(out_box_w, row_h),
+            );
+            draw_level_drag(
+                ui,
+                out_left,
+                &mut p.levels_out_black,
+                0.0..=255.0,
+                1.0,
+                0,
+                0.0,
+                0.4,
+                "Output black point",
+            );
+            draw_level_drag(
+                ui,
+                out_right,
+                &mut p.levels_out_white,
+                0.0..=255.0,
+                1.0,
+                0,
+                255.0,
+                0.4,
+                "Output white point",
+            );
         });
 }
 

@@ -85,94 +85,96 @@ pub(super) fn build_crop_panel(
 
                         let mut unused_reset = false;
                         section_card(ui, "Selection", false, &mut unused_reset, |ui| {
+                            let avail_w = ui.available_width();
+                            let half_w = ((avail_w - 6.0) * 0.5).max(60.0);
                             if let Some(ref mut rect) = crop.rect {
                                 let mut x = rect.x;
                                 let mut y = rect.y;
                                 let mut w = rect.width;
                                 let mut h = rect.height;
 
-                                let field_w = ((ui.available_width() - 56.0) * 0.5).max(52.0);
+                                let label_w = 14.0;
+                                let label_gap = 4.0;
+                                let field_w = (half_w - label_w - label_gap).max(48.0);
                                 let mut changed_xy = false;
                                 let mut changed_w = false;
                                 let mut changed_h = false;
 
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 6.0;
-                                    ui.add_sized(
-                                        [14.0, 22.0],
-                                        egui::Label::new(
-                                            egui::RichText::new("X").small().color(TEXT_MUTED),
-                                        ),
-                                    );
-                                    if ui
-                                        .add_sized(
-                                            [field_w, 22.0],
-                                            egui::DragValue::new(&mut x)
-                                                .speed(1.0)
-                                                .range(0..=img_w.saturating_sub(1)),
+                                let draw_axis_field = |ui: &mut egui::Ui,
+                                                       rect: Rect,
+                                                       label: &str,
+                                                       val: &mut u32,
+                                                       range: std::ops::RangeInclusive<u32>|
+                                 -> bool {
+                                    ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
+                                        ui.with_layout(
+                                            egui::Layout::left_to_right(egui::Align::Center),
+                                            |ui| {
+                                                ui.spacing_mut().item_spacing.x = 0.0;
+                                                ui.add_sized(
+                                                    [label_w, 24.0],
+                                                    egui::Label::new(
+                                                        egui::RichText::new(label)
+                                                            .small()
+                                                            .color(TEXT_MUTED),
+                                                    ),
+                                                );
+                                                ui.add_space(label_gap);
+                                                ui.add_sized(
+                                                    [field_w, 24.0],
+                                                    egui::DragValue::new(val)
+                                                        .speed(1.0)
+                                                        .range(range),
+                                                )
+                                                .changed()
+                                            },
                                         )
-                                        .changed()
-                                    {
-                                        changed_xy = true;
-                                    }
-                                    ui.add_space(4.0);
-                                    ui.add_sized(
-                                        [14.0, 22.0],
-                                        egui::Label::new(
-                                            egui::RichText::new("Y").small().color(TEXT_MUTED),
-                                        ),
-                                    );
-                                    if ui
-                                        .add_sized(
-                                            [field_w, 22.0],
-                                            egui::DragValue::new(&mut y)
-                                                .speed(1.0)
-                                                .range(0..=img_h.saturating_sub(1)),
-                                        )
-                                        .changed()
-                                    {
-                                        changed_xy = true;
-                                    }
-                                });
+                                        .inner
+                                    })
+                                    .inner
+                                };
 
-                                ui.horizontal(|ui| {
-                                    ui.spacing_mut().item_spacing.x = 6.0;
-                                    ui.add_sized(
-                                        [14.0, 22.0],
-                                        egui::Label::new(
-                                            egui::RichText::new("W").small().color(TEXT_MUTED),
-                                        ),
-                                    );
-                                    if ui
-                                        .add_sized(
-                                            [field_w, 22.0],
-                                            egui::DragValue::new(&mut w)
-                                                .speed(1.0)
-                                                .range(1..=img_w),
-                                        )
-                                        .changed()
-                                    {
-                                        changed_w = true;
-                                    }
-                                    ui.add_space(4.0);
-                                    ui.add_sized(
-                                        [14.0, 22.0],
-                                        egui::Label::new(
-                                            egui::RichText::new("H").small().color(TEXT_MUTED),
-                                        ),
-                                    );
-                                    if ui
-                                        .add_sized(
-                                            [field_w, 22.0],
-                                            egui::DragValue::new(&mut h)
-                                                .speed(1.0)
-                                                .range(1..=img_h),
-                                        )
-                                        .changed()
-                                    {
-                                        changed_h = true;
-                                    }
-                                });
+                                let (xy_row, _) = ui
+                                    .allocate_exact_size(Vec2::new(avail_w, 26.0), Sense::hover());
+                                let x_rect =
+                                    Rect::from_min_size(xy_row.min, Vec2::new(half_w, 26.0));
+                                let y_rect = Rect::from_min_size(
+                                    Pos2::new(xy_row.min.x + half_w + 6.0, xy_row.min.y),
+                                    Vec2::new(half_w, 26.0),
+                                );
+                                if draw_axis_field(
+                                    ui,
+                                    x_rect,
+                                    "X",
+                                    &mut x,
+                                    0..=img_w.saturating_sub(1),
+                                ) {
+                                    changed_xy = true;
+                                }
+                                if draw_axis_field(
+                                    ui,
+                                    y_rect,
+                                    "Y",
+                                    &mut y,
+                                    0..=img_h.saturating_sub(1),
+                                ) {
+                                    changed_xy = true;
+                                }
+
+                                let (wh_row, _) = ui
+                                    .allocate_exact_size(Vec2::new(avail_w, 26.0), Sense::hover());
+                                let w_rect =
+                                    Rect::from_min_size(wh_row.min, Vec2::new(half_w, 26.0));
+                                let h_rect = Rect::from_min_size(
+                                    Pos2::new(wh_row.min.x + half_w + 6.0, wh_row.min.y),
+                                    Vec2::new(half_w, 26.0),
+                                );
+                                if draw_axis_field(ui, w_rect, "W", &mut w, 1..=img_w) {
+                                    changed_w = true;
+                                }
+                                if draw_axis_field(ui, h_rect, "H", &mut h, 1..=img_h) {
+                                    changed_h = true;
+                                }
 
                                 if changed_xy {
                                     rect.x = x.min(img_w.saturating_sub(1));
@@ -219,35 +221,43 @@ pub(super) fn build_crop_panel(
                                 );
                             }
 
-                            let half_w = ((ui.available_width() - 6.0) * 0.5).max(60.0);
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 6.0;
-                                if ui
-                                    .add_sized([half_w, 24.0], egui::Button::new("Full"))
-                                    .on_hover_text("Select full image")
-                                    .clicked()
-                                {
-                                    let full = CropRect::full(img_w, img_h);
-                                    crop.rect =
-                                        Some(match crop.preset.ratio(img_w, img_h, crop.swapped) {
-                                            Some((ar_w, ar_h)) => {
-                                                fit_crop_to_aspect(full, img_w, img_h, ar_w, ar_h)
-                                            }
-                                            None => full,
-                                        });
-                                }
-                                if ui
-                                    .add_enabled_ui(has_selection, |ui| {
-                                        ui.add_sized([half_w, 24.0], egui::Button::new("Clear"))
-                                    })
-                                    .inner
-                                    .on_hover_text("Clear crop selection (Backspace / Delete)")
-                                    .clicked()
-                                {
-                                    crop.rect = None;
-                                    crop.drag = None;
-                                }
-                            });
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(avail_w, 24.0),
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    if ui
+                                        .add(
+                                            egui::Button::new("Full")
+                                                .min_size(Vec2::new(half_w, 24.0)),
+                                        )
+                                        .on_hover_text("Select full image")
+                                        .clicked()
+                                    {
+                                        let full = CropRect::full(img_w, img_h);
+                                        crop.rect = Some(
+                                            match crop.preset.ratio(img_w, img_h, crop.swapped) {
+                                                Some((ar_w, ar_h)) => fit_crop_to_aspect(
+                                                    full, img_w, img_h, ar_w, ar_h,
+                                                ),
+                                                None => full,
+                                            },
+                                        );
+                                    }
+                                    if ui
+                                        .add_enabled(
+                                            has_selection,
+                                            egui::Button::new("Clear")
+                                                .min_size(Vec2::new(half_w, 24.0)),
+                                        )
+                                        .on_hover_text("Clear crop selection (Backspace / Delete)")
+                                        .clicked()
+                                    {
+                                        crop.rect = None;
+                                        crop.drag = None;
+                                    }
+                                },
+                            );
                         });
 
                         section_card(ui, "Aspect Ratio", false, &mut unused_reset, |ui| {
@@ -362,23 +372,34 @@ pub(super) fn build_crop_panel(
                                 }
                             });
 
-                            let half_w = ((ui.available_width() - 6.0) * 0.5).max(60.0);
-                            ui.horizontal(|ui| {
-                                ui.spacing_mut().item_spacing.x = 6.0;
-                                if ui
-                                    .add_sized([half_w, 24.0], egui::Button::new("Rotate 180°"))
-                                    .clicked()
-                                {
-                                    actions.push(UiAction::Rotate180);
-                                }
-                                if ui
-                                    .add_sized([half_w, 24.0], egui::Button::new("Resize..."))
-                                    .on_hover_text("Resize Image... (Ctrl+R)")
-                                    .clicked()
-                                {
-                                    actions.push(UiAction::OpenResizeDialog);
-                                }
-                            });
+                            let avail_w = ui.available_width();
+                            let half_w = ((avail_w - 6.0) * 0.5).max(60.0);
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(avail_w, 24.0),
+                                egui::Layout::left_to_right(egui::Align::Center),
+                                |ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    if ui
+                                        .add(
+                                            egui::Button::new("Rotate 180°")
+                                                .min_size(Vec2::new(half_w, 24.0)),
+                                        )
+                                        .clicked()
+                                    {
+                                        actions.push(UiAction::Rotate180);
+                                    }
+                                    if ui
+                                        .add(
+                                            egui::Button::new("Resize...")
+                                                .min_size(Vec2::new(half_w, 24.0)),
+                                        )
+                                        .on_hover_text("Resize Image... (Ctrl+R)")
+                                        .clicked()
+                                    {
+                                        actions.push(UiAction::OpenResizeDialog);
+                                    }
+                                },
+                            );
                         });
                     });
             });
@@ -386,30 +407,35 @@ pub(super) fn build_crop_panel(
             // Pinned footer
             ui.separator();
             ui.add_space(6.0);
-            let half_w = ((ui.available_width() - 6.0) * 0.5).max(60.0);
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                if ui
-                    .add_enabled_ui(has_selection, |ui| {
-                        ui.add_sized([half_w, 24.0], egui::Button::new("Copy"))
-                    })
-                    .inner
-                    .on_hover_text("Copy cropped region to Clipboard")
-                    .clicked()
-                {
-                    actions.push(UiAction::CropToClipboard);
-                }
-                if ui
-                    .add_enabled_ui(has_selection, |ui| {
-                        ui.add_sized([half_w, 24.0], egui::Button::new("Save..."))
-                    })
-                    .inner
-                    .on_hover_text("Save cropped region directly to a new file")
-                    .clicked()
-                {
-                    actions.push(UiAction::CropToFile);
-                }
-            });
+            let avail_w = ui.available_width();
+            let half_w = ((avail_w - 6.0) * 0.5).max(60.0);
+            ui.allocate_ui_with_layout(
+                Vec2::new(avail_w, 24.0),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    if ui
+                        .add_enabled(
+                            has_selection,
+                            egui::Button::new("Copy").min_size(Vec2::new(half_w, 24.0)),
+                        )
+                        .on_hover_text("Copy cropped region to Clipboard")
+                        .clicked()
+                    {
+                        actions.push(UiAction::CropToClipboard);
+                    }
+                    if ui
+                        .add_enabled(
+                            has_selection,
+                            egui::Button::new("Save...").min_size(Vec2::new(half_w, 24.0)),
+                        )
+                        .on_hover_text("Save cropped region directly to a new file")
+                        .clicked()
+                    {
+                        actions.push(UiAction::CropToFile);
+                    }
+                },
+            );
 
             ui.add_space(6.0);
             ui.horizontal(|ui| {
