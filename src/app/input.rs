@@ -286,25 +286,32 @@ impl QuicklimeApp {
 
         if self.ui_state.crop.is_some() {
             match code {
-                KeyCode::Enter | KeyCode::NumpadEnter if !key_event.repeat => {
-                    self.apply_crop();
-                    return true;
-                }
-                KeyCode::Escape if !key_event.repeat => {
-                    if self.ui_state.context_menu_pos.is_some() {
-                        self.ui_state.context_menu_pos = None;
-                        self.request_redraw();
-                    } else {
-                        self.cancel_crop_mode();
+                KeyCode::Enter | KeyCode::NumpadEnter => {
+                    if !key_event.repeat {
+                        self.apply_crop();
+                        return true;
                     }
-                    return true;
+                    return false;
+                }
+                KeyCode::Escape => {
+                    if !key_event.repeat {
+                        if self.ui_state.context_menu_pos.is_some() {
+                            self.ui_state.context_menu_pos = None;
+                            self.request_redraw();
+                        } else {
+                            self.cancel_crop_mode();
+                        }
+                        return true;
+                    }
+                    return false;
                 }
                 KeyCode::ArrowLeft
                 | KeyCode::ArrowRight
                 | KeyCode::ArrowUp
-                | KeyCode::ArrowDown
-                    if !alt =>
-                {
+                | KeyCode::ArrowDown => {
+                    if alt {
+                        return false;
+                    }
                     let step = if ctrl { 10 } else { 1 };
                     let (dx, dy) = match code {
                         KeyCode::ArrowLeft => (-step, 0),
@@ -329,15 +336,17 @@ impl QuicklimeApp {
                     }
                     return true;
                 }
-                KeyCode::Backspace | KeyCode::Delete if !key_event.repeat => {
-                    if let Some(crop) = &mut self.ui_state.crop
+                KeyCode::Backspace | KeyCode::Delete => {
+                    if !key_event.repeat
+                        && let Some(crop) = &mut self.ui_state.crop
                         && crop.rect.is_some()
                     {
                         crop.rect = None;
                         crop.drag = None;
                         self.request_redraw();
+                        return true;
                     }
-                    return true;
+                    return false;
                 }
                 KeyCode::Space
                 | KeyCode::PageUp
@@ -351,18 +360,24 @@ impl QuicklimeApp {
             }
         } else if self.ui_state.color_adjust.is_some() {
             match code {
-                KeyCode::Enter | KeyCode::NumpadEnter if !key_event.repeat => {
-                    self.apply_color_adjust();
-                    return true;
-                }
-                KeyCode::Escape if !key_event.repeat => {
-                    if self.ui_state.context_menu_pos.is_some() {
-                        self.ui_state.context_menu_pos = None;
-                        self.request_redraw();
-                    } else {
-                        self.cancel_color_adjust_mode();
+                KeyCode::Enter | KeyCode::NumpadEnter => {
+                    if !key_event.repeat {
+                        self.apply_color_adjust();
+                        return true;
                     }
-                    return true;
+                    return false;
+                }
+                KeyCode::Escape => {
+                    if !key_event.repeat {
+                        if self.ui_state.context_menu_pos.is_some() {
+                            self.ui_state.context_menu_pos = None;
+                            self.request_redraw();
+                        } else {
+                            self.cancel_color_adjust_mode();
+                        }
+                        return true;
+                    }
+                    return false;
                 }
                 KeyCode::ArrowLeft
                 | KeyCode::ArrowRight
@@ -380,25 +395,32 @@ impl QuicklimeApp {
             }
         } else if self.ui_state.censor.is_some() {
             match code {
-                KeyCode::Enter | KeyCode::NumpadEnter if !key_event.repeat => {
-                    self.apply_censor();
-                    return true;
-                }
-                KeyCode::Escape if !key_event.repeat => {
-                    if self.ui_state.context_menu_pos.is_some() {
-                        self.ui_state.context_menu_pos = None;
-                        self.request_redraw();
-                    } else {
-                        self.cancel_censor_mode();
+                KeyCode::Enter | KeyCode::NumpadEnter => {
+                    if !key_event.repeat {
+                        self.apply_censor();
+                        return true;
                     }
-                    return true;
+                    return false;
+                }
+                KeyCode::Escape => {
+                    if !key_event.repeat {
+                        if self.ui_state.context_menu_pos.is_some() {
+                            self.ui_state.context_menu_pos = None;
+                            self.request_redraw();
+                        } else {
+                            self.cancel_censor_mode();
+                        }
+                        return true;
+                    }
+                    return false;
                 }
                 KeyCode::ArrowLeft
                 | KeyCode::ArrowRight
                 | KeyCode::ArrowUp
-                | KeyCode::ArrowDown
-                    if !alt =>
-                {
+                | KeyCode::ArrowDown => {
+                    if alt {
+                        return false;
+                    }
                     let step = if ctrl { 10 } else { 1 };
                     let (dx, dy) = match code {
                         KeyCode::ArrowLeft => (-step, 0),
@@ -416,15 +438,17 @@ impl QuicklimeApp {
                     }
                     return true;
                 }
-                KeyCode::Backspace | KeyCode::Delete if !key_event.repeat => {
-                    if let Some(censor) = &mut self.ui_state.censor
+                KeyCode::Backspace | KeyCode::Delete => {
+                    if !key_event.repeat
+                        && let Some(censor) = &mut self.ui_state.censor
                         && censor.rect.is_some()
                     {
                         censor.rect = None;
                         censor.drag = None;
                         self.request_redraw();
+                        return true;
                     }
-                    return true;
+                    return false;
                 }
                 KeyCode::Space
                 | KeyCode::PageUp
