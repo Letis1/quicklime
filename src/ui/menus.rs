@@ -335,7 +335,16 @@ pub(super) fn build_more_popover(ui: &mut egui::Ui, state: &UiState, actions: &m
         actions.push(UiAction::OpenWallpaperDialog);
         close_now = true;
     }
-    if menu_action_row(ui, MENU_WIDTH, "Print...", "Ctrl+P", has_image, false).clicked() {
+    if menu_action_row(
+        ui,
+        MENU_WIDTH,
+        "Print...",
+        "Ctrl+P",
+        has_image && !is_video,
+        false,
+    )
+    .clicked()
+    {
         actions.push(UiAction::OpenPrintDialog);
         close_now = true;
     }
@@ -548,8 +557,15 @@ pub(super) fn build_context_menu_overlay(
                         actions.push(UiAction::OpenWallpaperDialog);
                         close_menu = true;
                     }
-                    if menu_action_row(ui, MENU_WIDTH, "Print...", "Ctrl+P", has_image, false)
-                        .clicked()
+                    if menu_action_row(
+                        ui,
+                        MENU_WIDTH,
+                        "Print...",
+                        "Ctrl+P",
+                        has_image && !is_video,
+                        false,
+                    )
+                    .clicked()
                     {
                         actions.push(UiAction::OpenPrintDialog);
                         close_menu = true;

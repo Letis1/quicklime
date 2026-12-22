@@ -126,7 +126,10 @@ impl QuicklimeApp {
     }
 
     pub(super) fn open_print_dialog(&mut self) {
-        if self.ui_state.has_modal() {
+        if self.ui_state.has_modal()
+            || self.media.video_player.is_some()
+            || self.ui_state.video_gate.is_some()
+        {
             return;
         }
         let Some((img_w, img_h, rgba)) = self.export_active_rgba() else {

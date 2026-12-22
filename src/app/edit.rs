@@ -618,7 +618,10 @@ impl QuicklimeApp {
             self.cancel_crop_mode();
             return;
         }
-        if self.ui_state.image_dimensions.is_none() {
+        if self.ui_state.image_dimensions.is_none()
+            || self.media.video_player.is_some()
+            || self.ui_state.video_gate.is_some()
+        {
             return;
         }
         if let Some(censor) = self.ui_state.censor.take() {
@@ -727,7 +730,10 @@ impl QuicklimeApp {
             self.cancel_censor_mode();
             return;
         }
-        if self.ui_state.image_dimensions.is_none() {
+        if self.ui_state.image_dimensions.is_none()
+            || self.media.video_player.is_some()
+            || self.ui_state.video_gate.is_some()
+        {
             return;
         }
         self.ui_state.crop = None;
@@ -784,7 +790,10 @@ impl QuicklimeApp {
             self.cancel_color_adjust_mode();
             return;
         }
-        if self.ui_state.image_dimensions.is_none() {
+        if self.ui_state.image_dimensions.is_none()
+            || self.media.video_player.is_some()
+            || self.ui_state.video_gate.is_some()
+        {
             return;
         }
         self.ui_state.crop = None;
