@@ -73,6 +73,8 @@ pub enum UiAction {
     VideoToggleMute,
     VideoSetVolume(f32),
     VideoToggleLoop,
+    VideoPlayGated,
+    OpenActiveInDefaultApp,
     SubmitArchivePassword {
         path: PathBuf,
         password: String,
@@ -113,6 +115,16 @@ pub enum UiAction {
     UnsavedSaveAs,
     UnsavedDiscard,
     UnsavedCancel,
+}
+
+/// Gate card state displayed instead of auto-playing a video above the size threshold.
+#[derive(Debug, Clone)]
+pub struct VideoGateState {
+    pub display_name: String,
+    pub byte_size: u64,
+    pub format_name: &'static str,
+    pub threshold_mb: u64,
+    pub can_open_external: bool,
 }
 
 /// Ephemeral notification displayed inside the canvas without blocking input.
@@ -537,6 +549,7 @@ pub struct UiState {
     pub anim_seeking: bool,
     pub anim_seek_progress: Option<f32>,
     pub video: Option<VideoUiState>,
+    pub video_gate: Option<VideoGateState>,
     pub image_metadata: ImageMetadata,
     pub fs_metadata: Option<FileSystemMeta>,
     pub expanded_metadata_keys: HashSet<String>,
@@ -612,6 +625,7 @@ impl Default for UiState {
             anim_seeking: false,
             anim_seek_progress: None,
             video: None,
+            video_gate: None,
             image_metadata: ImageMetadata::default(),
             fs_metadata: None,
             expanded_metadata_keys: HashSet::new(),
@@ -638,6 +652,11 @@ impl Default for UiState {
 }
 
 impl UiState {
+    /// Returns true when a video entry (playing or gated by size) is selected.
+    pub fn is_video(&self) -> bool {
+        self.video.is_some() || self.video_gate.is_some()
+    }
+
     /// Returns true when a modal overlay is currently open.
     pub fn has_modal(&self) -> bool {
         self.save_panel.is_some()

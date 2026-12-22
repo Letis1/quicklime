@@ -5,8 +5,9 @@ use std::time::{Duration, Instant};
 use crate::cache::{CacheKey, cache_key_for};
 use crate::codec::stream::AnimationStreamPlayer;
 use crate::codec::{DecodedFrame, DecodedImage, ImageMetadata, LoopCount};
+use crate::platform;
 use crate::source::{ImageSource, normalized_path_id, video_format_label};
-use crate::ui::VideoUiState;
+use crate::ui::{VideoGateState, VideoUiState};
 use crate::video::{VideoErrorKind, VideoInput, VideoLoadState, VideoOpenOptions, VideoPlayer};
 
 use super::edit::JpegLosslessPlan;
@@ -233,6 +234,7 @@ impl QuicklimeApp {
         self.media.active_displayed_frame = None;
         self.retire_active_video();
         self.ui_state.video = None;
+        self.ui_state.video_gate = None;
         self.edit.session = None;
         self.edit.jpeg_lossless = None;
         self.clear_anim_edit_state();
@@ -302,6 +304,44 @@ impl QuicklimeApp {
     }
 
     pub(super) fn open_video_entry(&mut self, source: &Arc<dyn ImageSource>, index: usize) {
+        let meta = source.entry_meta(index);
+        let max_mb = self.settings.current.video_auto_play_max_mb;
+        let max_bytes = max_mb.saturating_mul(1024 * 1024);
+        if max_mb > 0
+            && let Some(byte_size) = meta.as_ref().and_then(|m| m.byte_size)
+            && byte_size > max_bytes
+        {
+            self.retire_active_video();
+            self.media.active_video_key =
+                cache_key_for(source.as_ref(), self.source.source_id, index);
+            let ext = meta.as_ref().and_then(|m| m.extension.as_deref());
+            let display_name = meta
+                .as_ref()
+                .map(|m| m.display_name.clone())
+                .unwrap_or_else(|| "Video".to_owned());
+            let format_name = video_format_label(ext);
+            self.ui_state.format_name = Some(format_name);
+            self.ui_state.loading = false;
+            self.ui_state.error_title = None;
+            self.ui_state.error_message = None;
+            self.ui_state.video = None;
+            self.ui_state.video_gate = Some(VideoGateState {
+                display_name,
+                byte_size,
+                format_name,
+                threshold_mb: max_mb,
+                can_open_external: source.entry_path(index).is_some(),
+            });
+            self.refresh_fs_metadata();
+            self.sync_edit_ui_state();
+            self.sync_camera_transform();
+            return;
+        }
+        self.open_video_entry_force(source, index);
+    }
+
+    pub(super) fn open_video_entry_force(&mut self, source: &Arc<dyn ImageSource>, index: usize) {
+        self.ui_state.video_gate = None;
         self.retire_active_video();
         let session_id = self.media.video_session_id;
 
@@ -343,6 +383,34 @@ impl QuicklimeApp {
         self.media.video_player = Some(VideoPlayer::open(input, options, on_update));
         self.sync_edit_ui_state();
         self.sync_camera_transform();
+    }
+
+    pub(super) fn play_gated_video(&mut self) {
+        if self.ui_state.video_gate.is_none() {
+            return;
+        }
+        let Some(source) = self.source.source.clone() else {
+            return;
+        };
+        let idx = self.source.active_index;
+        if idx >= source.len() {
+            return;
+        }
+        self.open_video_entry_force(&source, idx);
+        self.request_redraw();
+    }
+
+    pub(super) fn open_active_in_default_app(&mut self) {
+        let Some(path) = self.ui_state.active_path.as_deref() else {
+            self.ui_state
+                .show_toast("No file on disk to open externally", Duration::from_secs(2));
+            self.request_redraw();
+            return;
+        };
+        if let Err(err) = platform::open_with_default_app(path) {
+            self.ui_state.show_toast(err, Duration::from_secs(3));
+            self.request_redraw();
+        }
     }
 
     pub(super) fn handle_video_updated(&mut self, session_id: u64) {

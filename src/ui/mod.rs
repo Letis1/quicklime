@@ -20,7 +20,8 @@ pub use state::{
     CensorUiState, ColorAdjustUiState, CropDragState, CropUiState, DeleteConfirmState,
     FileTreeNode, PasswordPromptState, PermanentDeleteReason, PrintModalState, RenameState,
     ResizeModalState, SavePanelState, Toast, UiAction, UiFrameOutput, UiState, UnsavedModalState,
-    VideoUiState, WallpaperModalState, WindowsIntegrationState, build_wallpaper_preview_image,
+    VideoGateState, VideoUiState, WallpaperModalState, WindowsIntegrationState,
+    build_wallpaper_preview_image,
 };
 #[allow(unused_imports)]
 pub use theme::{
@@ -201,6 +202,8 @@ pub fn build_ui(ui: &mut egui::Ui, state: &mut UiState) -> UiFrameOutput {
                         ui.label(egui::RichText::new(opening).color(TEXT_SECONDARY));
                     });
                 });
+            } else if let Some(gate) = &state.video_gate {
+                build_video_gate_state(ui, rect, gate, has_modal, &mut actions);
             } else if state.loading && state.image_dimensions.is_none() {
                 ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
                     ui.vertical_centered(|ui| {
@@ -300,6 +303,99 @@ fn build_empty_state(ui: &mut egui::Ui, rect: Rect, actions: &mut Vec<UiAction>)
                             if ui.add(open_btn).clicked() {
                                 actions.push(UiAction::OpenFileDialog);
                             }
+                        });
+                    });
+            });
+    });
+}
+
+fn build_video_gate_state(
+    ui: &mut egui::Ui,
+    rect: Rect,
+    gate: &VideoGateState,
+    has_modal: bool,
+    actions: &mut Vec<UiAction>,
+) {
+    ui.scope_builder(egui::UiBuilder::new().max_rect(rect), |ui| {
+        egui::Area::new(ui.scope_id().with("video_gate_card"))
+            .order(egui::Order::Background)
+            .fade_in(false)
+            .fixed_pos(rect.center())
+            .pivot(egui::Align2::CENTER_CENTER)
+            .show(ui.ctx(), |ui| {
+                if has_modal {
+                    ui.disable();
+                }
+                Frame::NONE
+                    .fill(CHROME_BG)
+                    .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                    .corner_radius(CornerRadius::same(12))
+                    .inner_margin(Margin::same(28))
+                    .show(ui, |ui| {
+                        ui.set_max_width(420.0);
+                        ui.vertical_centered(|ui| {
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(&gate.display_name)
+                                        .size(16.0)
+                                        .strong()
+                                        .color(TEXT_PRIMARY),
+                                )
+                                .wrap(),
+                            );
+                            ui.add_space(4.0);
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "{} · {}",
+                                    gate.format_name,
+                                    format_file_size(gate.byte_size)
+                                ))
+                                .color(TEXT_SECONDARY),
+                            );
+                            ui.add_space(10.0);
+                            ui.add(
+                                egui::Label::new(
+                                    egui::RichText::new(format!(
+                                        "Exceeds the {} MB auto-play limit. Inline playback is intended for shorter clips.",
+                                        gate.threshold_mb
+                                    ))
+                                    .color(TEXT_SECONDARY),
+                                )
+                                .wrap(),
+                            );
+                            ui.add_space(16.0);
+
+                            let primary_btn = |label: &str| {
+                                egui::Button::new(egui::RichText::new(label).color(Color32::WHITE))
+                                    .fill(Color32::from_rgb(44, 62, 86))
+                                    .stroke(Stroke::new(1.0, ACCENT.gamma_multiply(0.7)))
+                                    .corner_radius(CornerRadius::same(6))
+                                    .min_size(Vec2::new(144.0, 32.0))
+                            };
+                            let secondary_btn = |label: &str| {
+                                egui::Button::new(egui::RichText::new(label).color(TEXT_PRIMARY))
+                                    .fill(ELEVATED_BG)
+                                    .stroke(Stroke::new(1.0, BORDER_STRONG))
+                                    .corner_radius(CornerRadius::same(6))
+                                    .min_size(Vec2::new(136.0, 32.0))
+                            };
+
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 10.0;
+                                let est_row_w = if gate.can_open_external { 294.0 } else { 144.0 };
+                                let lead_pad = ((ui.available_width() - est_row_w) * 0.5).max(0.0);
+                                ui.add_space(lead_pad);
+                                if gate.can_open_external {
+                                    if ui.add(primary_btn("Open in Default Player")).clicked() {
+                                        actions.push(UiAction::OpenActiveInDefaultApp);
+                                    }
+                                    if ui.add(secondary_btn("Play Inline Anyway")).clicked() {
+                                        actions.push(UiAction::VideoPlayGated);
+                                    }
+                                } else if ui.add(primary_btn("Play Inline Anyway")).clicked() {
+                                    actions.push(UiAction::VideoPlayGated);
+                                }
+                            });
                         });
                     });
             });

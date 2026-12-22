@@ -143,6 +143,8 @@ impl QuicklimeApp {
                 UiAction::VideoToggleMute => self.toggle_video_mute(),
                 UiAction::VideoSetVolume(vol) => self.set_video_volume(vol),
                 UiAction::VideoToggleLoop => self.toggle_video_loop(),
+                UiAction::VideoPlayGated => self.play_gated_video(),
+                UiAction::OpenActiveInDefaultApp => self.open_active_in_default_app(),
                 UiAction::SubmitArchivePassword {
                     path,
                     password,

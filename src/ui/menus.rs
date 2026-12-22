@@ -22,7 +22,7 @@ fn build_edit_menu_section(
     close_flag: &mut bool,
     with_section_dividers: bool,
 ) {
-    let has_image = state.image_dimensions.is_some() && state.video.is_none();
+    let has_image = state.image_dimensions.is_some() && !state.is_video();
 
     if menu_tool_row(
         ui,
@@ -274,7 +274,7 @@ pub(super) fn build_edit_popover(ui: &mut egui::Ui, state: &UiState, actions: &m
 pub(super) fn build_more_popover(ui: &mut egui::Ui, state: &UiState, actions: &mut Vec<UiAction>) {
     ui.spacing_mut().item_spacing.y = 1.5;
     let has_image = state.image_dimensions.is_some();
-    let is_video = state.video.is_some();
+    let is_video = state.is_video();
     let copy_label = if is_video { "Copy Frame" } else { "Copy Image" };
     let can_delete_now =
         state.can_delete_entry && state.entry_count > 0 && state.file_op_label.is_none();
@@ -452,7 +452,7 @@ pub(super) fn build_context_menu_overlay(
     }
 
     let has_image = state.image_dimensions.is_some();
-    let is_video = state.video.is_some();
+    let is_video = state.is_video();
     let copy_label = if is_video { "Copy Frame" } else { "Copy Image" };
     let can_delete_now =
         state.can_delete_entry && state.entry_count > 0 && state.file_op_label.is_none();

@@ -545,6 +545,19 @@ pub fn reveal_in_explorer(path: &Path) -> Result<(), String> {
     }
 }
 
+/// Launches `path` with the OS default application.
+pub fn open_with_default_app(path: &Path) -> Result<(), String> {
+    #[cfg(windows)]
+    {
+        windows::open_with_default_app(path)
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = path;
+        Err("Open in default application is only supported on Windows".to_owned())
+    }
+}
+
 /// Queries native filesystem timestamps, exact byte size, attribute flags, and symlink target.
 pub fn query_filesystem_metadata(path: &Path) -> Option<FileSystemMeta> {
     #[cfg(windows)]

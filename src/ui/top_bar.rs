@@ -35,7 +35,7 @@ pub(super) fn build_top_bar(
             let has_image_top = state.image_dimensions.is_some();
             let edit_tool_active =
                 state.crop.is_some() || state.censor.is_some() || state.color_adjust.is_some();
-            let can_edit_image = has_image_top && state.video.is_none();
+            let can_edit_image = has_image_top && !state.is_video();
 
             // Left zone: Files drawer + Open + Edit + Save (when dirty)
             let left_content_rect = ui

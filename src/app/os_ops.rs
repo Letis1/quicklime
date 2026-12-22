@@ -1190,6 +1190,7 @@ impl QuicklimeApp {
     fn reopen_active_video_if_released(&mut self) {
         if self.media.video_player.is_none()
             && self.media.active_image.is_none()
+            && self.ui_state.video_gate.is_none()
             && let Some(source) = self.source.source.clone()
             && entry_is_video(source.as_ref(), self.source.active_index)
         {

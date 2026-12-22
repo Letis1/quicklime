@@ -3920,4 +3920,145 @@ mod tests {
             "expected Info panel to reserve space on the right, got {last_rect:?}"
         );
     }
+
+    #[test]
+    fn headless_render_large_video_gate_card() {
+        use crate::render::ZoomMode;
+        use crate::ui::VideoGateState;
+
+        let width = 1280u32;
+        let height = 800u32;
+        let (device, queue) = create_headless_device();
+        let format = wgpu::TextureFormat::Rgba8UnormSrgb;
+        let target_texture = device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("offscreen_video_gate_target"),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            view_formats: &[],
+        });
+        let target_view = target_texture.create_view(&wgpu::TextureViewDescriptor::default());
+
+        let egui_ctx = egui::Context::default();
+        ui::apply_theme(&egui_ctx);
+        let mut renderer = FrameRenderer::new(&device, &queue, format);
+
+        let mut state = UiState {
+            source_label: Some(r"D:\Movies".to_owned()),
+            active_path: Some(PathBuf::from(r"D:\Movies\Sample.2160p.HDR.HEVC.mkv")),
+            display_name: Some("Sample.2160p.HDR.HEVC.mkv".to_owned()),
+            entry_index: 0,
+            entry_count: 4,
+            file_size: Some(6_442_450_944),
+            format_name: Some("MKV"),
+            zoom_mode: ZoomMode::ShrinkToFit,
+            zoom_percent: 100.0,
+            video_gate: Some(VideoGateState {
+                display_name: "Sample.2160p.HDR.HEVC.mkv".to_owned(),
+                byte_size: 6_442_450_944,
+                format_name: "MKV",
+                threshold_mb: 500,
+                can_open_external: true,
+            }),
+            ..Default::default()
+        };
+
+        let mut last_rect = crate::render::ViewportRect::default();
+        for _ in 0..2 {
+            let raw_input = egui::RawInput {
+                screen_rect: Some(egui::Rect::from_min_size(
+                    egui::Pos2::ZERO,
+                    egui::Vec2::new(width as f32, height as f32),
+                )),
+                ..Default::default()
+            };
+            let mut frame_output = None;
+            let full_output = egui_ctx.run_ui(raw_input, |ui| {
+                frame_output = Some(ui::build_ui(ui, &mut state));
+            });
+            let ui_output = frame_output.expect("egui UI closure always executes");
+            let delta = renderer.apply_texture_updates(&device, &queue, full_output.textures_delta);
+            let paint_jobs = egui_ctx.tessellate(full_output.shapes, full_output.pixels_per_point);
+            let (rect, _) = renderer.render_into_view(
+                &device,
+                &queue,
+                &target_view,
+                [width, height],
+                full_output.pixels_per_point,
+                ui_output.central_rect,
+                ViewportTransform::default(),
+                &paint_jobs,
+            );
+            last_rect = rect;
+            renderer.free_textures(&delta);
+        }
+
+        let bytes_per_pixel = 4u32;
+        let unpadded_row_bytes = width * bytes_per_pixel;
+        let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+        let padded_row_bytes = unpadded_row_bytes.div_ceil(align) * align;
+        let readback = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("offscreen_video_gate_readback"),
+            size: u64::from(padded_row_bytes) * u64::from(height),
+            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+            mapped_at_creation: false,
+        });
+        let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("offscreen_video_gate_copy_encoder"),
+        });
+        encoder.copy_texture_to_buffer(
+            wgpu::TexelCopyTextureInfo {
+                texture: &target_texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            wgpu::TexelCopyBufferInfo {
+                buffer: &readback,
+                layout: wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(padded_row_bytes),
+                    rows_per_image: Some(height),
+                },
+            },
+            wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+        );
+        queue.submit(Some(encoder.finish()));
+        let slice = readback.slice(..);
+        slice.map_async(wgpu::MapMode::Read, |_| {});
+        let _ = device.poll(wgpu::PollType::Wait {
+            submission_index: None,
+            timeout: None,
+        });
+        let mapped = slice.get_mapped_range().expect("map readback buffer");
+        let mut rgba = Vec::with_capacity((unpadded_row_bytes * height) as usize);
+        for row in 0..height as usize {
+            let start = row * padded_row_bytes as usize;
+            let end = start + unpadded_row_bytes as usize;
+            rgba.extend_from_slice(&mapped[start..end]);
+        }
+        drop(mapped);
+        readback.unmap();
+
+        maybe_dump_png("video_gate_card", width, height, &rgba);
+        assert_eq!(last_rect.y, 40);
+        // Verify card surface is painted over the backdrop at viewport center.
+        let center_idx = (((height / 2) * width + (width / 2)) * 4) as usize;
+        assert!(
+            rgba[center_idx] > 18 || rgba[center_idx + 1] > 18 || rgba[center_idx + 2] > 22,
+            "expected video gate card surface near viewport center, got {:?}",
+            &rgba[center_idx..center_idx + 4]
+        );
+    }
 }

@@ -2015,6 +2015,29 @@ pub fn open_windows_default_apps() -> Result<(), String> {
     }
 }
 
+pub(super) fn open_with_default_app(path: &Path) -> Result<(), String> {
+    let stripped = strip_verbatim_prefix(path);
+    let wide: Vec<u16> = stripped.as_os_str().encode_wide().chain(Some(0)).collect();
+    let hinst = unsafe {
+        ShellExecuteW(
+            None,
+            w!("open"),
+            PCWSTR(wide.as_ptr()),
+            None,
+            None,
+            SW_SHOWNORMAL,
+        )
+    };
+    if (hinst.0 as usize) > 32 {
+        Ok(())
+    } else {
+        Err(format!(
+            "Could not open {} in default player",
+            stripped.display()
+        ))
+    }
+}
+
 fn watcher_loop(
     dir_handle: SendHandle,
     stop_event: SendHandle,

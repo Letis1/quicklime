@@ -10,6 +10,8 @@ use crate::render::ZoomMode;
 use crate::source::{FolderSortOrder, SortDirection, SortKey};
 
 pub const SETTINGS_VERSION: i64 = 1;
+pub const VIDEO_AUTO_PLAY_MAX_MB_DEFAULT: u64 = 500;
+pub const VIDEO_AUTO_PLAY_MAX_MB_CAP: u64 = 100_000;
 pub const FILES_SIDEBAR_DEFAULT_WIDTH: f32 = 260.0;
 pub const FILES_SIDEBAR_MIN_WIDTH: f32 = 200.0;
 pub const FILES_SIDEBAR_MAX_WIDTH: f32 = 420.0;
@@ -54,6 +56,7 @@ pub struct Settings {
     pub video_volume: f32,
     pub video_muted: bool,
     pub video_loop: bool,
+    pub video_auto_play_max_mb: u64,
 }
 
 impl Default for Settings {
@@ -72,6 +75,7 @@ impl Default for Settings {
             video_volume: 1.0,
             video_muted: false,
             video_loop: true,
+            video_auto_play_max_mb: VIDEO_AUTO_PLAY_MAX_MB_DEFAULT,
         }
     }
 }
@@ -248,6 +252,11 @@ pub fn parse_toml(text: &str) -> Result<Settings, String> {
         if let Some(loop_playback) = video.get("loop_playback").and_then(Item::as_bool) {
             settings.video_loop = loop_playback;
         }
+        if let Some(max_mb) = video.get("auto_play_max_mb").and_then(Item::as_integer)
+            && max_mb >= 0
+        {
+            settings.video_auto_play_max_mb = (max_mb as u64).min(VIDEO_AUTO_PLAY_MAX_MB_CAP);
+        }
     }
 
     Ok(settings)
@@ -342,6 +351,8 @@ impl Settings {
             video["volume"] = value(vol);
             video["muted"] = value(self.video_muted);
             video["loop_playback"] = value(self.video_loop);
+            video["auto_play_max_mb"] =
+                value(self.video_auto_play_max_mb.min(VIDEO_AUTO_PLAY_MAX_MB_CAP) as i64);
         }
 
         doc.to_string()
@@ -499,8 +510,9 @@ mod tests {
 
     use super::{
         FILES_SIDEBAR_MAX_WIDTH, FILES_SIDEBAR_MIN_WIDTH, INFO_PANEL_MAX_WIDTH, MonitorRect,
-        Settings, WindowRect, clamp_window_rect_to_monitors, load_from_path, parse_toml,
-        resolve_settings_path, resolve_wallpaper_path, save_to_path,
+        Settings, VIDEO_AUTO_PLAY_MAX_MB_CAP, VIDEO_AUTO_PLAY_MAX_MB_DEFAULT, WindowRect,
+        clamp_window_rect_to_monitors, load_from_path, parse_toml, resolve_settings_path,
+        resolve_wallpaper_path, save_to_path,
     };
     use crate::render::ZoomMode;
     use crate::source::{FolderSortOrder, SortDirection, SortKey};
@@ -597,6 +609,10 @@ keep_me = \"yes\"
         assert_eq!(parsed.video_volume, 1.0);
         assert!(!parsed.video_muted);
         assert!(parsed.video_loop);
+        assert_eq!(
+            parsed.video_auto_play_max_mb,
+            VIDEO_AUTO_PLAY_MAX_MB_DEFAULT
+        );
 
         let updated = Settings {
             window_maximized: true,
@@ -608,6 +624,7 @@ keep_me = \"yes\"
             video_volume: 0.65,
             video_muted: true,
             video_loop: false,
+            video_auto_play_max_mb: 750,
             ..parsed
         };
         let serialized = updated.to_toml_string(Some(existing));
@@ -637,6 +654,9 @@ info_panel_width = 1000
 [sort]
 key = \"bogus\"
 direction = \"sideways\"
+
+[video]
+auto_play_max_mb = 999999999
 ";
         let fallback = parse_toml(partial).expect("parse partial TOML");
         assert_eq!(fallback.window_rect, None);
@@ -645,6 +665,7 @@ direction = \"sideways\"
         assert_eq!(fallback.info_panel_width, INFO_PANEL_MAX_WIDTH);
         assert_eq!(fallback.sort_order, FolderSortOrder::default());
         assert!(fallback.match_explorer_sort);
+        assert_eq!(fallback.video_auto_play_max_mb, VIDEO_AUTO_PLAY_MAX_MB_CAP);
     }
 
     #[test]

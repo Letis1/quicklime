@@ -520,10 +520,12 @@ impl QuicklimeApp {
         let entry_key = cache_key_for(source.as_ref(), self.source.source_id, index);
         let is_video = entry_is_video(source.as_ref(), index);
         let already_active = if is_video {
-            self.media
+            (self
+                .media
                 .video_player
                 .as_ref()
                 .is_some_and(|p| p.snapshot().state != VideoLoadState::Error)
+                || self.ui_state.video_gate.is_some())
                 && entry_key.is_some()
                 && self.media.active_video_key == entry_key
         } else {
