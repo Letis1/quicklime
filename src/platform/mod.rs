@@ -410,6 +410,7 @@ pub struct WindowsIntegrationStatus {
     pub exe_path: String,
     pub images_registered: bool,
     pub images_path_matches: bool,
+    pub images_needs_refresh: bool,
     pub archive_menu_registered: bool,
     pub archive_menu_path_matches: bool,
     pub folder_menu_registered: bool,
@@ -602,7 +603,7 @@ pub fn query_windows_integration_status() -> WindowsIntegrationStatus {
     }
 }
 
-/// Registers or unregisters per-user (`HKCU`) Quicklime image file associations.
+/// Registers or unregisters per-user (`HKCU`) Quicklime image associations and video Open With entries.
 pub fn set_image_associations(enabled: bool) -> Result<(), String> {
     #[cfg(windows)]
     {

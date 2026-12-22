@@ -758,13 +758,14 @@ pub(super) fn build_windows_integration_modal(
                         ui.add_space(8.0);
                     }
 
-                    // 1. Image File Associations
+                    // 1. File Associations
                     integration_card(
                         ui,
-                        "Image File Associations",
-                        "Registers HKCU Open With & Default Apps entries for supported image formats.",
+                        "File Associations",
+                        "Registers HKCU Open With & Default Apps for images, plus Open With for supported videos.",
                         integ.status.images_registered,
                         integ.status.images_path_matches,
+                        integ.status.images_needs_refresh,
                         |ui| {
                             if integ.status.images_registered && !integ.status.images_path_matches {
                                 if ui.button("Update Path").clicked() {
@@ -774,16 +775,19 @@ pub(super) fn build_windows_integration_modal(
                                     actions.push(UiAction::SetImageAssociations(false));
                                 }
                             } else if integ.status.images_registered {
+                                if integ.status.images_needs_refresh
+                                    && ui.button("Update").clicked()
+                                {
+                                    actions.push(UiAction::SetImageAssociations(true));
+                                }
                                 if ui.button("Open Default Apps").clicked() {
                                     actions.push(UiAction::OpenWindowsDefaultApps);
                                 }
                                 if ui.button("Remove").clicked() {
                                     actions.push(UiAction::SetImageAssociations(false));
                                 }
-                            } else {
-                                if ui.button("Register").clicked() {
-                                    actions.push(UiAction::SetImageAssociations(true));
-                                }
+                            } else if ui.button("Register").clicked() {
+                                actions.push(UiAction::SetImageAssociations(true));
                             }
                         },
                     );
@@ -796,6 +800,7 @@ pub(super) fn build_windows_integration_modal(
                         "Adds \"Open with Quicklime\" for .zip, .cbz, .7z, .cb7, .rar, .cbr without altering WinRAR/default handlers.",
                         integ.status.archive_menu_registered,
                         integ.status.archive_menu_path_matches,
+                        false,
                         |ui| {
                             if integ.status.archive_menu_registered
                                 && !integ.status.archive_menu_path_matches
@@ -824,6 +829,7 @@ pub(super) fn build_windows_integration_modal(
                         "Adds \"Open in Quicklime\" to folders and folder backgrounds.",
                         integ.status.folder_menu_registered,
                         integ.status.folder_menu_path_matches,
+                        false,
                         |ui| {
                             if integ.status.folder_menu_registered
                                 && !integ.status.folder_menu_path_matches
@@ -874,6 +880,7 @@ fn integration_card(
     description: &str,
     registered: bool,
     path_matches: bool,
+    needs_refresh: bool,
     add_buttons: impl FnOnce(&mut egui::Ui),
 ) {
     Frame::NONE
@@ -886,8 +893,10 @@ fn integration_card(
             ui.horizontal(|ui| {
                 ui.label(egui::RichText::new(title).strong().color(TEXT_PRIMARY));
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                    let (badge, color) = if registered && path_matches {
+                    let (badge, color) = if registered && path_matches && !needs_refresh {
                         ("Active", ACCENT)
+                    } else if registered && path_matches {
+                        ("Update Available", Color32::from_rgb(235, 185, 95))
                     } else if registered {
                         ("Path Differs", Color32::from_rgb(235, 185, 95))
                     } else {

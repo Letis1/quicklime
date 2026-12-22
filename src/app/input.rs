@@ -68,9 +68,9 @@ impl QuicklimeApp {
                     self.update_windows_integration_feedback(
                         res,
                         if enabled {
-                            "Image file associations updated."
+                            "File associations updated."
                         } else {
-                            "Image file associations removed."
+                            "File associations removed."
                         },
                     );
                 }

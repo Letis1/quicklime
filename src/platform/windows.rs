@@ -72,8 +72,8 @@ use super::{
     RestoreError, WallpaperStyle, WindowsIntegrationStatus, dib_to_rgba,
 };
 use crate::source::{
-    FolderSortOrder, SUPPORTED_ARCHIVE_EXTENSIONS, SUPPORTED_IMAGE_EXTENSIONS, SortDirection,
-    SortKey,
+    FolderSortOrder, SUPPORTED_ARCHIVE_EXTENSIONS, SUPPORTED_IMAGE_EXTENSIONS,
+    SUPPORTED_VIDEO_EXTENSIONS, SortDirection, SortKey,
 };
 
 struct OleScope {
@@ -1691,6 +1691,28 @@ fn reg_read_hkcu_sz(subkey: &str, name: Option<&str>) -> Option<String> {
     Some(String::from_utf16_lossy(trimmed))
 }
 
+fn reg_value_exists_hkcu(subkey: &str, name: &str) -> bool {
+    let subkey_w: Vec<u16> = subkey.encode_utf16().chain(Some(0)).collect();
+    let mut hkey = HKEY::default();
+    if unsafe {
+        RegOpenKeyExW(
+            HKEY_CURRENT_USER,
+            PCWSTR(subkey_w.as_ptr()),
+            Some(0),
+            KEY_READ,
+            &mut hkey,
+        )
+    }
+    .is_err()
+    {
+        return false;
+    }
+    let _guard = RegKeyGuard(hkey);
+
+    let name_w: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
+    unsafe { RegQueryValueExW(hkey, PCWSTR(name_w.as_ptr()), None, None, None, None) }.is_ok()
+}
+
 fn reg_delete_hkcu_tree(subkey: &str) -> Result<(), String> {
     let subkey_w: Vec<u16> = subkey.encode_utf16().chain(Some(0)).collect();
     let status = unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, PCWSTR(subkey_w.as_ptr())) };
@@ -1825,6 +1847,25 @@ pub fn query_windows_integration_status() -> WindowsIntegrationStatus {
     let images_path_matches = img_cmd
         .as_deref()
         .is_some_and(|c| c.eq_ignore_ascii_case(&expected_1));
+    let videos_up_to_date = SUPPORTED_VIDEO_EXTENSIONS.iter().all(|&ext| {
+        let prog_id = format!("Quicklime.{ext}");
+        let cmd_matches = reg_read_hkcu_sz(
+            &format!(r"Software\Classes\{prog_id}\shell\open\command"),
+            None,
+        )
+        .as_deref()
+        .is_some_and(|c| c.eq_ignore_ascii_case(&expected_1));
+        let open_with_exists = reg_value_exists_hkcu(
+            &format!(r"Software\Classes\.{ext}\OpenWithProgids"),
+            &prog_id,
+        );
+        let supported_exists = reg_value_exists_hkcu(
+            r"Software\Classes\Applications\quicklime.exe\SupportedTypes",
+            &format!(".{ext}"),
+        );
+        cmd_matches && open_with_exists && supported_exists
+    });
+    let images_needs_refresh = images_registered && images_path_matches && !videos_up_to_date;
 
     let arch_cmd = reg_read_hkcu_sz(
         r"Software\Classes\SystemFileAssociations\.zip\shell\Quicklime\command",
@@ -1845,6 +1886,7 @@ pub fn query_windows_integration_status() -> WindowsIntegrationStatus {
         exe_path,
         images_registered,
         images_path_matches,
+        images_needs_refresh,
         archive_menu_registered,
         archive_menu_path_matches,
         folder_menu_registered,
@@ -1908,11 +1950,36 @@ pub fn set_image_associations(enabled: bool) -> Result<(), String> {
                 &prog_id,
             )?;
         }
+
+        // Register Open With entries for supported videos without adding them to
+        // Capabilities\FileAssociations so Quicklime stays secondary to dedicated video players.
+        let app_icon_loc = format_icon_location(&exe);
+        for &ext in SUPPORTED_VIDEO_EXTENSIONS {
+            let prog_id = format!("Quicklime.{ext}");
+            let prog_key = format!(r"Software\Classes\{prog_id}");
+            let upper = ext.to_ascii_uppercase();
+            reg_write_hkcu_sz(&prog_key, None, &format!("{upper} Video (Quicklime)"))?;
+            reg_write_hkcu_sz(&format!(r"{prog_key}\DefaultIcon"), None, &app_icon_loc)?;
+            reg_write_hkcu_sz(&format!(r"{prog_key}\shell\open\command"), None, &open_cmd)?;
+            reg_write_hkcu_sz(
+                &format!(r"Software\Classes\.{ext}\OpenWithProgids"),
+                Some(&prog_id),
+                "",
+            )?;
+            reg_write_hkcu_sz(
+                r"Software\Classes\Applications\quicklime.exe\SupportedTypes",
+                Some(&format!(".{ext}")),
+                "",
+            )?;
+        }
     } else {
         reg_delete_hkcu_value(r"Software\RegisteredApplications", "Quicklime")?;
         reg_delete_hkcu_tree(r"Software\Quicklime\Capabilities")?;
         reg_delete_hkcu_tree(r"Software\Classes\Applications\quicklime.exe")?;
-        for &ext in SUPPORTED_IMAGE_EXTENSIONS {
+        for &ext in SUPPORTED_IMAGE_EXTENSIONS
+            .iter()
+            .chain(SUPPORTED_VIDEO_EXTENSIONS.iter())
+        {
             let prog_id = format!("Quicklime.{ext}");
             reg_delete_hkcu_tree(&format!(r"Software\Classes\{prog_id}"))?;
             reg_delete_hkcu_value(
@@ -2465,7 +2532,7 @@ mod tests {
             format_icon_location, format_icon_resource_location, format_open_command,
             icon_resource_id_for_extension, rename_file_no_replace,
         };
-        use crate::source::SUPPORTED_IMAGE_EXTENSIONS;
+        use crate::source::{SUPPORTED_IMAGE_EXTENSIONS, SUPPORTED_VIDEO_EXTENSIONS};
 
         let unique = format!(
             "quicklime_rename_win_{}_{}",
@@ -2525,6 +2592,12 @@ mod tests {
             assert!(
                 (101..=121).contains(&id),
                 "unexpected icon resource id {id} for {ext}"
+            );
+            assert!(
+                !SUPPORTED_VIDEO_EXTENSIONS
+                    .iter()
+                    .any(|v| v.eq_ignore_ascii_case(ext)),
+                "image and video extensions must not overlap ({ext})"
             );
         }
 
