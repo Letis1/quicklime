@@ -94,6 +94,7 @@ pub(super) struct OsOpsState {
     pub(super) last_drag_out: Option<(PathBuf, Instant)>,
     pub(super) last_wallpaper_style: Option<WallpaperStyle>,
     pub(super) last_print_settings: Option<PrintSettings>,
+    pub(super) pending_print_image: Option<(u32, u32, Vec<u8>)>,
 }
 
 impl OsOpsState {
@@ -108,6 +109,7 @@ impl OsOpsState {
             last_drag_out: None,
             last_wallpaper_style: None,
             last_print_settings: None,
+            pending_print_image: None,
         }
     }
 }
@@ -173,7 +175,8 @@ impl QuicklimeApp {
             })
             .unwrap_or_else(|| "Quicklime Image".to_owned());
 
-        let preview_image = build_wallpaper_preview_image(img_w, img_h, rgba);
+        let preview_image = build_wallpaper_preview_image(img_w, img_h, &rgba);
+        self.os_ops.pending_print_image = Some((img_w, img_h, rgba));
         self.ui_state.print_modal = Some(PrintModalState::new(
             printers,
             settings,
@@ -182,6 +185,11 @@ impl QuicklimeApp {
             preview_image,
         ));
         self.request_redraw();
+    }
+
+    pub(super) fn close_print_modal(&mut self) {
+        self.ui_state.print_modal = None;
+        self.os_ops.pending_print_image = None;
     }
 
     pub(super) fn open_printer_properties(&mut self) {
@@ -229,6 +237,7 @@ impl QuicklimeApp {
 
     pub(super) fn submit_print_from_modal(&mut self) {
         let Some(modal) = self.ui_state.print_modal.take() else {
+            self.os_ops.pending_print_image = None;
             return;
         };
         if modal.settings.printer_name.trim().is_empty() {
@@ -238,7 +247,7 @@ impl QuicklimeApp {
             self.request_redraw();
             return;
         }
-        let Some((width, height, rgba)) = self.export_active_rgba() else {
+        let Some((width, height, rgba)) = self.os_ops.pending_print_image.take() else {
             self.ui_state
                 .show_toast("No image loaded", Duration::from_secs(2));
             self.request_redraw();
@@ -317,7 +326,7 @@ impl QuicklimeApp {
             .or_else(platform::query_desktop_wallpaper_style)
             .unwrap_or(WallpaperStyle::Fill);
         let bg_color = platform::query_desktop_background_color().unwrap_or([18, 22, 28]);
-        let preview_image = build_wallpaper_preview_image(img_w, img_h, rgba);
+        let preview_image = build_wallpaper_preview_image(img_w, img_h, &rgba);
         self.ui_state.wallpaper_modal = Some(WallpaperModalState::new(
             style,
             (img_w, img_h),

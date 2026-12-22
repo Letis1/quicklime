@@ -247,6 +247,7 @@ impl QuicklimeApp {
         self.close_save_panel(true);
         self.ui_state.resize_modal = None;
         self.ui_state.wallpaper_modal = None;
+        self.close_print_modal();
         self.ui_state.image_metadata = ImageMetadata::default();
         self.ui_state.expanded_metadata_keys.clear();
         self.sync_edit_ui_state();
@@ -686,6 +687,7 @@ impl QuicklimeApp {
         self.close_save_panel(true);
         self.ui_state.resize_modal = None;
         self.ui_state.wallpaper_modal = None;
+        self.close_print_modal();
         self.sync_anim_seeking_ui();
 
         let Some(frame) = img.frames.first().cloned() else {

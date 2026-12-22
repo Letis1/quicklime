@@ -444,11 +444,11 @@ impl PrintModalState {
     }
 }
 
-/// Builds a bounded-resolution `egui::ColorImage` suitable for the wallpaper preview widget.
+/// Builds a bounded-resolution `egui::ColorImage` suitable for the wallpaper and print preview widgets.
 pub fn build_wallpaper_preview_image(
     width: u32,
     height: u32,
-    rgba: Vec<u8>,
+    rgba: &[u8],
 ) -> Option<Arc<egui::ColorImage>> {
     if width == 0 || height == 0 {
         return None;
@@ -463,7 +463,7 @@ pub fn build_wallpaper_preview_image(
     if width <= MAX_WALLPAPER_PREVIEW_DIM && height <= MAX_WALLPAPER_PREVIEW_DIM {
         return Some(Arc::new(egui::ColorImage::from_rgba_unmultiplied(
             [width as usize, height as usize],
-            &rgba,
+            rgba,
         )));
     }
 
@@ -472,7 +472,7 @@ pub fn build_wallpaper_preview_image(
     let pw = ((f64::from(width) * scale).round() as u32).clamp(1, MAX_WALLPAPER_PREVIEW_DIM);
     let ph = ((f64::from(height) * scale).round() as u32).clamp(1, MAX_WALLPAPER_PREVIEW_DIM);
 
-    let img = image::RgbaImage::from_raw(width, height, rgba)?;
+    let img = image::ImageBuffer::<image::Rgba<u8>, &[u8]>::from_raw(width, height, rgba)?;
     let resized = image::imageops::resize(&img, pw, ph, image::imageops::FilterType::Triangle);
     Some(Arc::new(egui::ColorImage::from_rgba_unmultiplied(
         [pw as usize, ph as usize],

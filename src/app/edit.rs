@@ -1721,6 +1721,9 @@ impl QuicklimeApp {
             .clone()
             .unwrap_or_else(|| "Current image".to_owned());
 
+        self.close_print_modal();
+        self.ui_state.wallpaper_modal = None;
+        self.ui_state.resize_modal = None;
         self.sync_edit_ui_state();
         self.edit.pending_unsaved_action = Some(action);
         self.ui_state.unsaved_modal = Some(UnsavedModalState {

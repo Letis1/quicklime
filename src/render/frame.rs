@@ -1952,8 +1952,8 @@ mod tests {
                 }
             }
         }
-        let preview = build_wallpaper_preview_image(img_w, img_h, rgba_img.clone())
-            .expect("preview build failed");
+        let preview =
+            build_wallpaper_preview_image(img_w, img_h, &rgba_img).expect("preview build failed");
         let desktop_bg = [24, 52, 86];
 
         let render_style = |style: WallpaperStyle, dump_name: &str| -> Vec<u8> {
@@ -2060,7 +2060,7 @@ mod tests {
             }
         }
         let preview =
-            build_wallpaper_preview_image(img_w, img_h, rgba_img.clone()).expect("preview build");
+            build_wallpaper_preview_image(img_w, img_h, &rgba_img).expect("preview build");
 
         let printers = vec![
             PrinterInfo {

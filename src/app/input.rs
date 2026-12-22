@@ -37,7 +37,7 @@ impl QuicklimeApp {
                 UiAction::OpenPrinterProperties => self.request_open_printer_properties(),
                 UiAction::SubmitPrint => self.submit_print_from_modal(),
                 UiAction::CancelPrintDialog => {
-                    self.ui_state.print_modal = None;
+                    self.close_print_modal();
                     self.request_redraw();
                 }
                 UiAction::CopyImage => self.copy_active_image_to_clipboard(),
