@@ -1,10 +1,13 @@
-use egui::{Color32, CornerRadius, FontFamily, FontId, Frame, Margin, Pos2, Rect, Stroke, Vec2};
+use egui::{
+    Color32, CornerRadius, FontFamily, FontId, Frame, Margin, Pos2, Rect, Sense, Stroke, Vec2,
+};
 
-use super::icons::{Icon, icon_button};
+use super::color_adjust::{PANEL_WIDTH, SliderSpec, adjust_slider_row, section_card};
+use super::icons::{Icon, draw_icon, icon_button};
 use super::state::{CropDragState, UiAction, UiState};
 use super::theme::{
-    ACCENT, ACTIVE_PILL_BG, BORDER_STRONG, BORDER_SUBTLE, CHROME_BG, TEXT_MUTED, TEXT_PRIMARY,
-    TEXT_SECONDARY, WELL_BG,
+    ACCENT, ACTIVE_PILL_BG, BORDER_STRONG, BORDER_SUBTLE, CHROME_BG, ELEVATED_BG, TEXT_MUTED,
+    TEXT_PRIMARY, TEXT_SECONDARY, WELL_BG,
 };
 use crate::ops::{
     CensorMode, CropAspectPreset, CropHandle, CropRect, apply_crop_drag, fit_crop_to_aspect,
@@ -12,7 +15,10 @@ use crate::ops::{
 use crate::render::viewport::ImageScreenMapping;
 use crate::render::{CROP_VIEWPORT_PADDING_LOGICAL, compute_image_screen_mapping};
 
-pub(super) fn build_crop_bar(
+const CROP_FOOTER_HEIGHT: f32 = 76.0;
+const CENSOR_FOOTER_HEIGHT: f32 = 46.0;
+
+pub(super) fn build_crop_panel(
     ui: &mut egui::Ui,
     state: &mut UiState,
     actions: &mut Vec<UiAction>,
@@ -28,156 +34,385 @@ pub(super) fn build_crop_bar(
         crop.rect = Some(r.clamped(img_w, img_h));
     }
 
-    let bar_frame = Frame::NONE
+    let panel_frame = Frame::NONE
         .fill(CHROME_BG)
         .stroke(Stroke::new(1.0, BORDER_SUBTLE))
-        .inner_margin(Margin::symmetric(10, 6));
+        .inner_margin(Margin::same(10));
 
-    egui::Panel::bottom("crop_bar")
-        .min_size(46.0)
-        .frame(bar_frame)
+    egui::Panel::left("crop_panel")
+        .exact_size(PANEL_WIDTH)
+        .resizable(false)
+        .frame(panel_frame)
         .show(ui, |ui| {
             if has_modal {
                 ui.disable();
             }
 
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
-                let locked = crop.preset.ratio(img_w, img_h, crop.swapped);
-
-                if let Some(ref mut rect) = crop.rect {
-                    let mut x = rect.x;
-                    let mut y = rect.y;
-                    let mut w = rect.width;
-                    let mut h = rect.height;
-
-                    ui.label(egui::RichText::new("X").small().color(TEXT_MUTED));
-                    let rx = ui.add(
-                        egui::DragValue::new(&mut x)
-                            .speed(1.0)
-                            .range(0..=img_w.saturating_sub(1)),
-                    );
-                    ui.label(egui::RichText::new("Y").small().color(TEXT_MUTED));
-                    let ry = ui.add(
-                        egui::DragValue::new(&mut y)
-                            .speed(1.0)
-                            .range(0..=img_h.saturating_sub(1)),
-                    );
-                    ui.label(egui::RichText::new("W").small().color(TEXT_MUTED));
-                    let rw = ui.add(egui::DragValue::new(&mut w).speed(1.0).range(1..=img_w));
-                    ui.label(egui::RichText::new("H").small().color(TEXT_MUTED));
-                    let rh = ui.add(egui::DragValue::new(&mut h).speed(1.0).range(1..=img_h));
-
-                    if rx.changed() || ry.changed() {
-                        rect.x = x.min(img_w.saturating_sub(1));
-                        rect.y = y.min(img_h.saturating_sub(1));
-                        *rect = rect.clamped(img_w, img_h);
-                    } else if rw.changed() {
-                        let max_w = (img_w - rect.x).max(1);
-                        let clamped_w = w.clamp(1, max_w);
-                        if let Some((ar_w, ar_h)) = locked {
-                            let target_h = ((f64::from(clamped_w) * ar_h / ar_w).round() as u32)
-                                .clamp(1, (img_h - rect.y).max(1));
-                            let adj_w = ((f64::from(target_h) * ar_w / ar_h).round() as u32)
-                                .clamp(1, max_w);
-                            rect.width = adj_w;
-                            rect.height = target_h;
-                        } else {
-                            rect.width = clamped_w;
-                        }
-                        *rect = rect.clamped(img_w, img_h);
-                    } else if rh.changed() {
-                        let max_h = (img_h - rect.y).max(1);
-                        let clamped_h = h.clamp(1, max_h);
-                        if let Some((ar_w, ar_h)) = locked {
-                            let target_w = ((f64::from(clamped_h) * ar_w / ar_h).round() as u32)
-                                .clamp(1, (img_w - rect.x).max(1));
-                            let adj_h = ((f64::from(target_w) * ar_h / ar_w).round() as u32)
-                                .clamp(1, max_h);
-                            rect.width = target_w;
-                            rect.height = adj_h;
-                        } else {
-                            rect.height = clamped_h;
-                        }
-                        *rect = rect.clamped(img_w, img_h);
-                    }
-                    ui.separator();
-                }
-
-                // Aspect ratio presets & orientation swap.
-                for preset in CropAspectPreset::ALL_BAR_PRESETS {
-                    let selected = crop.preset == preset;
-                    if compact_filter_pill(ui, preset.label(), selected)
-                        .on_hover_text(match preset {
-                            CropAspectPreset::Free => "Freeform aspect ratio",
-                            CropAspectPreset::Original => "Lock to original image aspect ratio",
-                            CropAspectPreset::Square => "Lock 1:1 square aspect ratio",
-                            CropAspectPreset::Ratio4x3 => "Lock 4:3 aspect ratio",
-                            CropAspectPreset::Ratio3x2 => "Lock 3:2 aspect ratio",
-                            CropAspectPreset::Ratio16x9 => "Lock 16:9 aspect ratio",
-                        })
-                        .clicked()
-                    {
-                        crop.preset = preset;
-                        if let Some(rect) = crop.rect
-                            && let Some((ar_w, ar_h)) = preset.ratio(img_w, img_h, crop.swapped)
-                        {
-                            crop.rect = Some(fit_crop_to_aspect(rect, img_w, img_h, ar_w, ar_h));
-                        }
-                    }
-                }
-
-                let can_swap = crop
-                    .preset
-                    .ratio(img_w, img_h, false)
-                    .is_some_and(|(aw, ah)| (aw - ah).abs() > 1e-6);
-                if icon_button(
-                    ui,
-                    Icon::Swap,
-                    Vec2::splat(24.0),
-                    crop.swapped && can_swap,
-                    can_swap,
-                    "Swap aspect ratio orientation (landscape / portrait)",
-                )
-                .clicked()
-                {
-                    crop.swapped = !crop.swapped;
-                    if let Some(rect) = crop.rect
-                        && let Some((ar_w, ar_h)) = crop.preset.ratio(img_w, img_h, crop.swapped)
-                    {
-                        crop.rect = Some(fit_crop_to_aspect(rect, img_w, img_h, ar_w, ar_h));
-                    }
-                }
-
-                if compact_filter_pill(ui, "Grid", crop.show_thirds)
-                    .on_hover_text("Toggle rule-of-thirds overlay guides")
+            ui.horizontal(|ui| {
+                ui.label(
+                    egui::RichText::new("Crop & Transform")
+                        .strong()
+                        .color(TEXT_PRIMARY),
+                );
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if icon_button(
+                        ui,
+                        Icon::Close,
+                        Vec2::splat(22.0),
+                        false,
+                        true,
+                        "Cancel (Esc)",
+                    )
                     .clicked()
-                {
-                    crop.show_thirds = !crop.show_thirds;
-                }
+                    {
+                        actions.push(UiAction::CancelCrop);
+                    }
+                });
+            });
+            ui.separator();
+            ui.add_space(6.0);
 
-                if ui
-                    .button("Full")
-                    .on_hover_text("Select full image")
-                    .clicked()
-                {
-                    let full = CropRect::full(img_w, img_h);
-                    crop.rect = Some(match crop.preset.ratio(img_w, img_h, crop.swapped) {
-                        Some((ar_w, ar_h)) => fit_crop_to_aspect(full, img_w, img_h, ar_w, ar_h),
-                        None => full,
+            let locked = crop.preset.ratio(img_w, img_h, crop.swapped);
+            let has_selection = crop.rect.is_some();
+
+            let scroll_h = (ui.available_height() - CROP_FOOTER_HEIGHT).max(80.0);
+            ui.allocate_ui(Vec2::new(ui.available_width(), scroll_h), |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt("crop_panel_scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 8.0;
+
+                        let mut unused_reset = false;
+                        section_card(ui, "Selection", false, &mut unused_reset, |ui| {
+                            if let Some(ref mut rect) = crop.rect {
+                                let mut x = rect.x;
+                                let mut y = rect.y;
+                                let mut w = rect.width;
+                                let mut h = rect.height;
+
+                                let field_w = ((ui.available_width() - 56.0) * 0.5).max(52.0);
+                                let mut changed_xy = false;
+                                let mut changed_w = false;
+                                let mut changed_h = false;
+
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    ui.add_sized(
+                                        [14.0, 22.0],
+                                        egui::Label::new(
+                                            egui::RichText::new("X").small().color(TEXT_MUTED),
+                                        ),
+                                    );
+                                    if ui
+                                        .add_sized(
+                                            [field_w, 22.0],
+                                            egui::DragValue::new(&mut x)
+                                                .speed(1.0)
+                                                .range(0..=img_w.saturating_sub(1)),
+                                        )
+                                        .changed()
+                                    {
+                                        changed_xy = true;
+                                    }
+                                    ui.add_space(4.0);
+                                    ui.add_sized(
+                                        [14.0, 22.0],
+                                        egui::Label::new(
+                                            egui::RichText::new("Y").small().color(TEXT_MUTED),
+                                        ),
+                                    );
+                                    if ui
+                                        .add_sized(
+                                            [field_w, 22.0],
+                                            egui::DragValue::new(&mut y)
+                                                .speed(1.0)
+                                                .range(0..=img_h.saturating_sub(1)),
+                                        )
+                                        .changed()
+                                    {
+                                        changed_xy = true;
+                                    }
+                                });
+
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    ui.add_sized(
+                                        [14.0, 22.0],
+                                        egui::Label::new(
+                                            egui::RichText::new("W").small().color(TEXT_MUTED),
+                                        ),
+                                    );
+                                    if ui
+                                        .add_sized(
+                                            [field_w, 22.0],
+                                            egui::DragValue::new(&mut w)
+                                                .speed(1.0)
+                                                .range(1..=img_w),
+                                        )
+                                        .changed()
+                                    {
+                                        changed_w = true;
+                                    }
+                                    ui.add_space(4.0);
+                                    ui.add_sized(
+                                        [14.0, 22.0],
+                                        egui::Label::new(
+                                            egui::RichText::new("H").small().color(TEXT_MUTED),
+                                        ),
+                                    );
+                                    if ui
+                                        .add_sized(
+                                            [field_w, 22.0],
+                                            egui::DragValue::new(&mut h)
+                                                .speed(1.0)
+                                                .range(1..=img_h),
+                                        )
+                                        .changed()
+                                    {
+                                        changed_h = true;
+                                    }
+                                });
+
+                                if changed_xy {
+                                    rect.x = x.min(img_w.saturating_sub(1));
+                                    rect.y = y.min(img_h.saturating_sub(1));
+                                    *rect = rect.clamped(img_w, img_h);
+                                } else if changed_w {
+                                    let max_w = (img_w - rect.x).max(1);
+                                    let clamped_w = w.clamp(1, max_w);
+                                    if let Some((ar_w, ar_h)) = locked {
+                                        let target_h =
+                                            ((f64::from(clamped_w) * ar_h / ar_w).round() as u32)
+                                                .clamp(1, (img_h - rect.y).max(1));
+                                        let adj_w = ((f64::from(target_h) * ar_w / ar_h).round()
+                                            as u32)
+                                            .clamp(1, max_w);
+                                        rect.width = adj_w;
+                                        rect.height = target_h;
+                                    } else {
+                                        rect.width = clamped_w;
+                                    }
+                                    *rect = rect.clamped(img_w, img_h);
+                                } else if changed_h {
+                                    let max_h = (img_h - rect.y).max(1);
+                                    let clamped_h = h.clamp(1, max_h);
+                                    if let Some((ar_w, ar_h)) = locked {
+                                        let target_w =
+                                            ((f64::from(clamped_h) * ar_w / ar_h).round() as u32)
+                                                .clamp(1, (img_w - rect.x).max(1));
+                                        let adj_h = ((f64::from(target_w) * ar_h / ar_w).round()
+                                            as u32)
+                                            .clamp(1, max_h);
+                                        rect.width = target_w;
+                                        rect.height = adj_h;
+                                    } else {
+                                        rect.height = clamped_h;
+                                    }
+                                    *rect = rect.clamped(img_w, img_h);
+                                }
+                            } else {
+                                ui.label(
+                                    egui::RichText::new("No selection")
+                                        .small()
+                                        .color(TEXT_MUTED),
+                                );
+                            }
+
+                            let half_w = ((ui.available_width() - 6.0) * 0.5).max(60.0);
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                if ui
+                                    .add_sized([half_w, 24.0], egui::Button::new("Full"))
+                                    .on_hover_text("Select full image")
+                                    .clicked()
+                                {
+                                    let full = CropRect::full(img_w, img_h);
+                                    crop.rect =
+                                        Some(match crop.preset.ratio(img_w, img_h, crop.swapped) {
+                                            Some((ar_w, ar_h)) => {
+                                                fit_crop_to_aspect(full, img_w, img_h, ar_w, ar_h)
+                                            }
+                                            None => full,
+                                        });
+                                }
+                                if ui
+                                    .add_enabled_ui(has_selection, |ui| {
+                                        ui.add_sized([half_w, 24.0], egui::Button::new("Clear"))
+                                    })
+                                    .inner
+                                    .on_hover_text("Clear crop selection (Backspace / Delete)")
+                                    .clicked()
+                                {
+                                    crop.rect = None;
+                                    crop.drag = None;
+                                }
+                            });
+                        });
+
+                        section_card(ui, "Aspect Ratio", false, &mut unused_reset, |ui| {
+                            let third_w = ((ui.available_width() - 12.0) / 3.0).floor().max(48.0);
+                            for row in CropAspectPreset::ALL_BAR_PRESETS.chunks(3) {
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    for &preset in row {
+                                        let selected = crop.preset == preset;
+                                        let tip = match preset {
+                                            CropAspectPreset::Free => "Freeform aspect ratio",
+                                            CropAspectPreset::Original => {
+                                                "Lock to original image aspect ratio"
+                                            }
+                                            CropAspectPreset::Square => {
+                                                "Lock 1:1 square aspect ratio"
+                                            }
+                                            CropAspectPreset::Ratio4x3 => "Lock 4:3 aspect ratio",
+                                            CropAspectPreset::Ratio3x2 => "Lock 3:2 aspect ratio",
+                                            CropAspectPreset::Ratio16x9 => "Lock 16:9 aspect ratio",
+                                        };
+                                        if sized_filter_pill(ui, preset.label(), selected, third_w)
+                                            .on_hover_text(tip)
+                                            .clicked()
+                                        {
+                                            crop.preset = preset;
+                                            if let Some(rect) = crop.rect
+                                                && let Some((ar_w, ar_h)) =
+                                                    preset.ratio(img_w, img_h, crop.swapped)
+                                            {
+                                                crop.rect = Some(fit_crop_to_aspect(
+                                                    rect, img_w, img_h, ar_w, ar_h,
+                                                ));
+                                            }
+                                        }
+                                    }
+                                });
+                            }
+
+                            let can_swap = crop
+                                .preset
+                                .ratio(img_w, img_h, false)
+                                .is_some_and(|(aw, ah)| (aw - ah).abs() > 1e-6);
+                            if swap_orientation_button(
+                                ui,
+                                ui.available_width(),
+                                crop.swapped && can_swap,
+                                can_swap,
+                            )
+                            .on_hover_text("Swap aspect ratio orientation (landscape / portrait)")
+                            .clicked()
+                            {
+                                crop.swapped = !crop.swapped;
+                                if let Some(rect) = crop.rect
+                                    && let Some((ar_w, ar_h)) =
+                                        crop.preset.ratio(img_w, img_h, crop.swapped)
+                                {
+                                    crop.rect =
+                                        Some(fit_crop_to_aspect(rect, img_w, img_h, ar_w, ar_h));
+                                }
+                            }
+                        });
+
+                        section_card(ui, "Guides", false, &mut unused_reset, |ui| {
+                            ui.checkbox(&mut crop.show_thirds, "Rule of thirds");
+                        });
+
+                        section_card(ui, "Transform", false, &mut unused_reset, |ui| {
+                            let quarter_w = ((ui.available_width() - 18.0) / 4.0).floor().max(40.0);
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                let btn_size = Vec2::new(quarter_w, 26.0);
+                                if framed_icon_action(
+                                    ui,
+                                    Icon::RotateLeft,
+                                    btn_size,
+                                    "Rotate 90° Left (L)",
+                                )
+                                .clicked()
+                                {
+                                    actions.push(UiAction::RotateCcw);
+                                }
+                                if framed_icon_action(
+                                    ui,
+                                    Icon::RotateRight,
+                                    btn_size,
+                                    "Rotate 90° Right (R)",
+                                )
+                                .clicked()
+                                {
+                                    actions.push(UiAction::RotateCw);
+                                }
+                                if framed_icon_action(
+                                    ui,
+                                    Icon::FlipHorizontal,
+                                    btn_size,
+                                    "Flip Horizontal (H)",
+                                )
+                                .clicked()
+                                {
+                                    actions.push(UiAction::FlipHorizontal);
+                                }
+                                if framed_icon_action(
+                                    ui,
+                                    Icon::FlipVertical,
+                                    btn_size,
+                                    "Flip Vertical (V)",
+                                )
+                                .clicked()
+                                {
+                                    actions.push(UiAction::FlipVertical);
+                                }
+                            });
+
+                            let half_w = ((ui.available_width() - 6.0) * 0.5).max(60.0);
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                if ui
+                                    .add_sized([half_w, 24.0], egui::Button::new("Rotate 180°"))
+                                    .clicked()
+                                {
+                                    actions.push(UiAction::Rotate180);
+                                }
+                                if ui
+                                    .add_sized([half_w, 24.0], egui::Button::new("Resize..."))
+                                    .on_hover_text("Resize Image... (Ctrl+R)")
+                                    .clicked()
+                                {
+                                    actions.push(UiAction::OpenResizeDialog);
+                                }
+                            });
+                        });
                     });
-                }
+            });
 
-                let has_selection = crop.rect.is_some();
+            // Pinned footer
+            ui.separator();
+            ui.add_space(6.0);
+            let half_w = ((ui.available_width() - 6.0) * 0.5).max(60.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
                 if ui
-                    .add_enabled(has_selection, egui::Button::new("Clear"))
-                    .on_hover_text("Clear crop selection (Backspace / Delete)")
+                    .add_enabled_ui(has_selection, |ui| {
+                        ui.add_sized([half_w, 24.0], egui::Button::new("Copy"))
+                    })
+                    .inner
+                    .on_hover_text("Copy cropped region to Clipboard")
                     .clicked()
                 {
-                    crop.rect = None;
-                    crop.drag = None;
+                    actions.push(UiAction::CropToClipboard);
                 }
+                if ui
+                    .add_enabled_ui(has_selection, |ui| {
+                        ui.add_sized([half_w, 24.0], egui::Button::new("Save..."))
+                    })
+                    .inner
+                    .on_hover_text("Save cropped region directly to a new file")
+                    .clicked()
+                {
+                    actions.push(UiAction::CropToFile);
+                }
+            });
 
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                     ui.spacing_mut().item_spacing.x = 6.0;
 
@@ -212,28 +447,12 @@ pub(super) fn build_crop_bar(
                     {
                         actions.push(UiAction::CancelCrop);
                     }
-
-                    if ui
-                        .add_enabled(has_selection, egui::Button::new("Save..."))
-                        .on_hover_text("Save cropped region directly to a new file")
-                        .clicked()
-                    {
-                        actions.push(UiAction::CropToFile);
-                    }
-
-                    if ui
-                        .add_enabled(has_selection, egui::Button::new("Copy"))
-                        .on_hover_text("Copy cropped region to Clipboard")
-                        .clicked()
-                    {
-                        actions.push(UiAction::CropToClipboard);
-                    }
                 });
             });
         });
 }
 
-pub(super) fn build_censor_bar(
+pub(super) fn build_censor_panel(
     ui: &mut egui::Ui,
     state: &mut UiState,
     actions: &mut Vec<UiAction>,
@@ -250,65 +469,163 @@ pub(super) fn build_censor_bar(
         censor.rect = Some(r.clamped(img_w, img_h));
     }
 
-    let bar_frame = Frame::NONE
+    let panel_frame = Frame::NONE
         .fill(CHROME_BG)
         .stroke(Stroke::new(1.0, BORDER_SUBTLE))
-        .inner_margin(Margin::symmetric(10, 6));
+        .inner_margin(Margin::same(10));
 
-    egui::Panel::bottom("censor_bar")
-        .min_size(46.0)
-        .frame(bar_frame)
+    egui::Panel::left("censor_panel")
+        .exact_size(PANEL_WIDTH)
+        .resizable(false)
+        .frame(panel_frame)
         .show(ui, |ui| {
             if has_modal {
                 ui.disable();
             }
 
-            ui.horizontal_wrapped(|ui| {
-                ui.spacing_mut().item_spacing = Vec2::new(6.0, 4.0);
-
-                for mode in [CensorMode::Pixelate, CensorMode::Blur, CensorMode::Black] {
-                    if compact_filter_pill(ui, mode.label(), censor.mode == mode)
-                        .on_hover_text(match mode {
-                            CensorMode::Pixelate => "Mosaic pixelation censor filter",
-                            CensorMode::Blur => "Smooth Gaussian blur censor filter",
-                            CensorMode::Black => "Solid opaque black redaction bar",
-                        })
-                        .clicked()
+            ui.horizontal(|ui| {
+                ui.label(egui::RichText::new("Censor").strong().color(TEXT_PRIMARY));
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if icon_button(
+                        ui,
+                        Icon::Close,
+                        Vec2::splat(22.0),
+                        false,
+                        true,
+                        "Exit Censor Mode (Esc)",
+                    )
+                    .clicked()
                     {
-                        censor.mode = mode;
+                        actions.push(UiAction::CancelCensor);
                     }
-                }
-
-                ui.separator();
-
-                let uses_strength = censor.mode != CensorMode::Black;
-                ui.add_enabled_ui(uses_strength, |ui| {
-                    ui.label(egui::RichText::new("Strength").small().color(TEXT_MUTED));
-                    ui.add(
-                        egui::Slider::new(&mut censor.strength, 2..=128)
-                            .logarithmic(true)
-                            .suffix(" px"),
-                    );
                 });
+            });
+            ui.separator();
+            ui.add_space(6.0);
 
-                ui.separator();
+            let has_selection = censor.rect.is_some();
 
-                let has_selection = censor.rect.is_some();
-                if let Some(rect) = censor.rect {
-                    ui.label(
-                        egui::RichText::new(format!("{} × {} px", rect.width, rect.height))
-                            .small()
-                            .color(TEXT_PRIMARY),
-                    );
-                }
+            let scroll_h = (ui.available_height() - CENSOR_FOOTER_HEIGHT).max(80.0);
+            ui.allocate_ui(Vec2::new(ui.available_width(), scroll_h), |ui| {
+                egui::ScrollArea::vertical()
+                    .id_salt("censor_panel_scroll")
+                    .auto_shrink([false, false])
+                    .show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.y = 8.0;
 
+                        let mut unused_reset = false;
+                        section_card(ui, "Style", false, &mut unused_reset, |ui| {
+                            let third_w = ((ui.available_width() - 12.0) / 3.0).floor().max(48.0);
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 6.0;
+                                for mode in
+                                    [CensorMode::Pixelate, CensorMode::Blur, CensorMode::Black]
+                                {
+                                    let tip = match mode {
+                                        CensorMode::Pixelate => "Mosaic pixelation censor filter",
+                                        CensorMode::Blur => "Smooth Gaussian blur censor filter",
+                                        CensorMode::Black => "Solid opaque black redaction bar",
+                                    };
+                                    if sized_filter_pill(
+                                        ui,
+                                        mode.label(),
+                                        censor.mode == mode,
+                                        third_w,
+                                    )
+                                    .on_hover_text(tip)
+                                    .clicked()
+                                    {
+                                        censor.mode = mode;
+                                    }
+                                }
+                            });
+
+                            let uses_strength = censor.mode != CensorMode::Black;
+                            ui.add_enabled_ui(uses_strength, |ui| {
+                                let mut strength_f = censor.strength as f32;
+                                adjust_slider_row(
+                                    ui,
+                                    "Strength",
+                                    &mut strength_f,
+                                    SliderSpec {
+                                        min: 2.0,
+                                        max: 128.0,
+                                        default: 16.0,
+                                        step: 1.0,
+                                        decimals: 0,
+                                        suffix: " px",
+                                        logarithmic: true,
+                                        accent: ACCENT,
+                                        dot_color: None,
+                                        hue_track: false,
+                                    },
+                                );
+                                censor.strength = strength_f.round().clamp(2.0, 128.0) as u32;
+                            });
+                        });
+
+                        section_card(ui, "Selection", false, &mut unused_reset, |ui| {
+                            if let Some(rect) = censor.rect {
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        egui::RichText::new(format!(
+                                            "{} × {} px",
+                                            rect.width, rect.height
+                                        ))
+                                        .small()
+                                        .color(TEXT_PRIMARY),
+                                    );
+                                    ui.with_layout(
+                                        egui::Layout::right_to_left(egui::Align::Center),
+                                        |ui| {
+                                            ui.label(
+                                                egui::RichText::new(format!(
+                                                    "({}, {})",
+                                                    rect.x, rect.y
+                                                ))
+                                                .small()
+                                                .color(TEXT_MUTED),
+                                            );
+                                        },
+                                    );
+                                });
+                            } else {
+                                ui.label(
+                                    egui::RichText::new("No selection")
+                                        .small()
+                                        .color(TEXT_MUTED),
+                                );
+                            }
+
+                            if ui
+                                .add_enabled_ui(has_selection, |ui| {
+                                    ui.add_sized(
+                                        [ui.available_width(), 24.0],
+                                        egui::Button::new("Clear"),
+                                    )
+                                })
+                                .inner
+                                .on_hover_text("Clear selection box (Backspace / Delete)")
+                                .clicked()
+                            {
+                                censor.rect = None;
+                                censor.drag = None;
+                            }
+                        });
+                    });
+            });
+
+            // Pinned footer
+            ui.separator();
+            ui.add_space(6.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 6.0;
                 if ui
-                    .add_enabled(has_selection, egui::Button::new("Clear"))
-                    .on_hover_text("Clear selection box (Backspace / Delete)")
+                    .add_enabled(can_undo, egui::Button::new("Undo"))
+                    .on_hover_text("Undo last censor edit (Ctrl+Z)")
                     .clicked()
                 {
-                    censor.rect = None;
-                    censor.drag = None;
+                    actions.push(UiAction::EditUndo);
                 }
 
                 ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -345,17 +662,121 @@ pub(super) fn build_censor_bar(
                     {
                         actions.push(UiAction::CancelCensor);
                     }
-
-                    if ui
-                        .add_enabled(can_undo, egui::Button::new("Undo"))
-                        .on_hover_text("Undo last censor edit (Ctrl+Z)")
-                        .clicked()
-                    {
-                        actions.push(UiAction::EditUndo);
-                    }
                 });
             });
         });
+}
+
+fn sized_filter_pill(ui: &mut egui::Ui, label: &str, selected: bool, width: f32) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 24.0), Sense::click());
+    if ui.is_rect_visible(rect) {
+        let (bg, border, fg) = if selected {
+            (ACTIVE_PILL_BG, Stroke::new(1.0, ACCENT), Color32::WHITE)
+        } else if resp.hovered() {
+            (ELEVATED_BG, Stroke::new(1.0, BORDER_STRONG), TEXT_PRIMARY)
+        } else {
+            (CHROME_BG, Stroke::new(1.0, BORDER_SUBTLE), TEXT_SECONDARY)
+        };
+        ui.painter().rect(
+            rect,
+            CornerRadius::same(5),
+            bg,
+            border,
+            egui::StrokeKind::Inside,
+        );
+        let font = FontId::new(11.5, FontFamily::Proportional);
+        let galley = ui.painter().layout_no_wrap(label.to_owned(), font, fg);
+        ui.painter().galley(
+            Pos2::new(
+                rect.center().x - galley.size().x * 0.5,
+                rect.center().y - galley.size().y * 0.5,
+            ),
+            galley,
+            fg,
+        );
+    }
+    resp
+}
+
+fn framed_icon_action(ui: &mut egui::Ui, icon: Icon, size: Vec2, tooltip: &str) -> egui::Response {
+    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    if ui.is_rect_visible(rect) {
+        let (bg, border, fg) = if resp.is_pointer_button_down_on() {
+            (ACTIVE_PILL_BG, Stroke::new(1.0, ACCENT), Color32::WHITE)
+        } else if resp.hovered() {
+            (ELEVATED_BG, Stroke::new(1.0, BORDER_STRONG), TEXT_PRIMARY)
+        } else {
+            (CHROME_BG, Stroke::new(1.0, BORDER_SUBTLE), TEXT_SECONDARY)
+        };
+        ui.painter().rect(
+            rect,
+            CornerRadius::same(5),
+            bg,
+            border,
+            egui::StrokeKind::Inside,
+        );
+        let icon_rect = Rect::from_center_size(rect.center(), Vec2::splat(15.0));
+        draw_icon(ui, icon_rect, icon, fg);
+    }
+    resp.on_hover_text(tooltip)
+}
+
+fn swap_orientation_button(
+    ui: &mut egui::Ui,
+    width: f32,
+    selected: bool,
+    enabled: bool,
+) -> egui::Response {
+    let sense = if enabled {
+        Sense::click()
+    } else {
+        Sense::hover()
+    };
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 24.0), sense);
+    if ui.is_rect_visible(rect) {
+        let (bg, border, fg) = if !enabled {
+            (
+                CHROME_BG,
+                Stroke::new(1.0, BORDER_SUBTLE),
+                TEXT_MUTED.gamma_multiply(0.55),
+            )
+        } else if selected {
+            (ACTIVE_PILL_BG, Stroke::new(1.0, ACCENT), Color32::WHITE)
+        } else if resp.hovered() {
+            (ELEVATED_BG, Stroke::new(1.0, BORDER_STRONG), TEXT_PRIMARY)
+        } else {
+            (CHROME_BG, Stroke::new(1.0, BORDER_SUBTLE), TEXT_SECONDARY)
+        };
+        ui.painter().rect(
+            rect,
+            CornerRadius::same(5),
+            bg,
+            border,
+            egui::StrokeKind::Inside,
+        );
+        let font = FontId::new(11.5, FontFamily::Proportional);
+        let galley = ui
+            .painter()
+            .layout_no_wrap("Swap orientation".to_owned(), font, fg);
+        let icon_side = 13.0;
+        let gap = 5.0;
+        let total_w = icon_side + gap + galley.size().x;
+        let start_x = rect.center().x - total_w * 0.5;
+        let icon_rect = Rect::from_center_size(
+            Pos2::new(start_x + icon_side * 0.5, rect.center().y),
+            Vec2::splat(icon_side),
+        );
+        draw_icon(ui, icon_rect, Icon::Swap, fg);
+        ui.painter().galley(
+            Pos2::new(
+                start_x + icon_side + gap,
+                rect.center().y - galley.size().y * 0.5,
+            ),
+            galley,
+            fg,
+        );
+    }
+    resp
 }
 
 pub(super) fn compact_filter_pill(

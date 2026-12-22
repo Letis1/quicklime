@@ -360,7 +360,7 @@ impl QuicklimeApp {
             .ui_state
             .color_adjust
             .as_ref()
-            .is_some_and(|c| !c.params.is_identity())
+            .is_some_and(|c| !c.is_identity())
         {
             self.apply_color_adjust();
         }
@@ -480,8 +480,7 @@ impl QuicklimeApp {
         initial_format: SaveFormat,
         options: SaveOptions,
     ) {
-        self.ui_state.color_adjust = None;
-        self.clear_filter_panel();
+        self.clear_adjust_panel();
         if let Some(censor) = self.ui_state.censor.take() {
             self.edit.last_censor_mode = censor.mode;
             self.edit.last_censor_strength = censor.strength;

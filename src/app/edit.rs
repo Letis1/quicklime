@@ -20,8 +20,7 @@ use crate::ops::{
 use crate::platform;
 use crate::source::{MemorySource, normalized_path_id};
 use crate::ui::{
-    CensorUiState, ColorAdjustUiState, CropUiState, FilterUiState, ResizeModalState,
-    UnsavedModalState,
+    CensorUiState, ColorAdjustUiState, CropUiState, ResizeModalState, UnsavedModalState,
 };
 
 use super::save_preview::{SaveAnimSource, SavePreviewRuntime};
@@ -598,8 +597,8 @@ impl QuicklimeApp {
         true
     }
 
-    pub(super) fn clear_filter_panel(&mut self) {
-        self.ui_state.filter_panel = None;
+    pub(super) fn clear_adjust_panel(&mut self) {
+        self.ui_state.color_adjust = None;
         if let Some(gpu) = &mut self.gpu {
             gpu.frame_renderer.viewport_mut().clear_filtered_preview();
         }
@@ -617,12 +616,11 @@ impl QuicklimeApp {
             self.edit.last_censor_mode = censor.mode;
             self.edit.last_censor_strength = censor.strength;
         }
-        self.ui_state.color_adjust = None;
+        self.clear_adjust_panel();
         self.edit.anim_resume_after_crop = self.media.anim.playing;
         if self.ui_state.save_panel.is_some() {
             self.close_save_panel(true);
         }
-        self.clear_filter_panel();
         self.media.anim.playing = false;
         self.ui_state.anim_playing = false;
         self.ui_state.crop = Some(CropUiState::empty());
@@ -722,11 +720,10 @@ impl QuicklimeApp {
         }
         self.ui_state.crop = None;
         self.edit.anim_resume_after_crop = false;
-        self.ui_state.color_adjust = None;
+        self.clear_adjust_panel();
         if self.ui_state.save_panel.is_some() {
             self.close_save_panel(true);
         }
-        self.clear_filter_panel();
         self.media.anim.playing = false;
         self.ui_state.anim_playing = false;
         self.ui_state.censor = Some(CensorUiState::new(
@@ -777,7 +774,6 @@ impl QuicklimeApp {
         }
         self.ui_state.crop = None;
         self.edit.anim_resume_after_crop = false;
-        self.clear_filter_panel();
         if let Some(censor) = self.ui_state.censor.take() {
             self.edit.last_censor_mode = censor.mode;
             self.edit.last_censor_strength = censor.strength;
@@ -785,17 +781,14 @@ impl QuicklimeApp {
         if self.ui_state.save_panel.is_some() {
             self.close_save_panel(true);
         }
-        if self.ui_state.info_panel_open {
-            self.ui_state.info_panel_open = false;
-            self.sync_settings_from_runtime();
-        }
         self.ui_state.color_adjust = Some(ColorAdjustUiState::default());
+        self.cancel_and_clear_svg_zoom();
         self.sync_camera_transform();
         self.request_redraw();
     }
 
     pub(super) fn cancel_color_adjust_mode(&mut self) {
-        self.ui_state.color_adjust = None;
+        self.clear_adjust_panel();
         self.sync_camera_transform();
         self.request_redraw();
     }
@@ -804,14 +797,30 @@ impl QuicklimeApp {
         let Some(state) = self.ui_state.color_adjust.take() else {
             return;
         };
+        if let Some(gpu) = &mut self.gpu {
+            gpu.frame_renderer.viewport_mut().clear_filtered_preview();
+        }
         let params = state.params.clamped();
-        if params.is_identity() {
+        let filter = state
+            .spatial_filter
+            .map(|f| f.clamped())
+            .filter(|f| !f.is_identity());
+        if params.is_identity() && filter.is_none() {
             self.sync_camera_transform();
             self.request_redraw();
             return;
         }
         self.apply_pixel_transform(PixelEditKind::Lossy, |frame| {
-            apply_color_adjustments_rgba(frame, params)
+            let filtered = match filter {
+                Some(filter) => Some(apply_spatial_filter_rgba(frame, filter)?),
+                None => None,
+            };
+            let source = filtered.as_ref().unwrap_or(frame);
+            if !params.is_identity() {
+                apply_color_adjustments_rgba(source, params)
+            } else {
+                Ok(filtered.expect("non-identity check guarantees filter or params"))
+            }
         });
     }
 
@@ -843,61 +852,6 @@ impl QuicklimeApp {
         }
         self.sync_camera_transform();
         self.request_redraw();
-    }
-
-    pub(super) fn enter_filter_panel(&mut self) {
-        if self.ui_state.filter_panel.is_some() {
-            self.cancel_filter_panel();
-            return;
-        }
-        if self.ui_state.image_dimensions.is_none() {
-            return;
-        }
-        self.ui_state.crop = None;
-        self.edit.anim_resume_after_crop = false;
-        if let Some(censor) = self.ui_state.censor.take() {
-            self.edit.last_censor_mode = censor.mode;
-            self.edit.last_censor_strength = censor.strength;
-        }
-        self.ui_state.color_adjust = None;
-        if self.ui_state.save_panel.is_some() {
-            self.close_save_panel(true);
-        }
-        if self.ui_state.info_panel_open {
-            self.ui_state.info_panel_open = false;
-            self.sync_settings_from_runtime();
-        }
-        self.ui_state.filter_panel = Some(FilterUiState::default());
-        self.cancel_and_clear_svg_zoom();
-        self.sync_camera_transform();
-        self.request_redraw();
-    }
-
-    pub(super) fn cancel_filter_panel(&mut self) {
-        self.clear_filter_panel();
-        self.sync_camera_transform();
-        self.request_redraw();
-    }
-
-    pub(super) fn apply_spatial_filter(&mut self) {
-        let Some(state) = self.ui_state.filter_panel.take() else {
-            return;
-        };
-        if let Some(gpu) = &mut self.gpu {
-            gpu.frame_renderer.viewport_mut().clear_filtered_preview();
-        }
-        let Some(filter) = state
-            .active
-            .map(|f| f.clamped())
-            .filter(|f| !f.is_identity())
-        else {
-            self.sync_camera_transform();
-            self.request_redraw();
-            return;
-        };
-        self.apply_pixel_transform(PixelEditKind::Lossy, |frame| {
-            apply_spatial_filter_rgba(frame, filter)
-        });
     }
 
     pub(super) fn apply_quick_filter(&mut self, filter: QuickFilter) {
@@ -1061,11 +1015,10 @@ impl QuicklimeApp {
             self.edit.last_censor_mode = censor.mode;
             self.edit.last_censor_strength = censor.strength;
         }
-        self.ui_state.color_adjust = None;
+        self.clear_adjust_panel();
         if self.ui_state.save_panel.is_some() {
             self.close_save_panel(true);
         }
-        self.clear_filter_panel();
         self.ui_state.resize_modal = Some(ResizeModalState::new(w, h));
         self.request_redraw();
     }
@@ -1599,18 +1552,9 @@ impl QuicklimeApp {
             .ui_state
             .color_adjust
             .as_ref()
-            .is_some_and(|c| !c.params.is_identity())
+            .is_some_and(|c| !c.is_identity())
         {
             self.apply_color_adjust();
-        }
-        if self
-            .ui_state
-            .filter_panel
-            .as_ref()
-            .and_then(|f| f.active)
-            .is_some_and(|f| !f.is_identity())
-        {
-            self.apply_spatial_filter();
         }
         if force_save_as {
             self.open_save_as_panel();
@@ -1724,11 +1668,10 @@ impl QuicklimeApp {
         if !self.edit.has_unsaved_edits() {
             self.ui_state.crop = None;
             self.ui_state.censor = None;
-            self.ui_state.color_adjust = None;
+            self.clear_adjust_panel();
             if self.ui_state.save_panel.is_some() {
                 self.close_save_panel(true);
             }
-            self.clear_filter_panel();
             return true;
         }
 
@@ -1826,6 +1769,17 @@ impl QuicklimeApp {
                 .or_else(|| img.frames.first())?;
             (frame.width, frame.height, frame.rgba.clone())
         };
+        if let Some(filter) = self
+            .ui_state
+            .color_adjust
+            .as_ref()
+            .filter(|c| !c.compare_original)
+            .and_then(|c| c.spatial_filter)
+            .map(|f| f.clamped())
+            .filter(|f| !f.is_identity())
+        {
+            bake_spatial_filter_rgba_in_place(w, h, &mut rgba, filter);
+        }
         if self.edit.active_anim_monochrome() {
             bake_monochrome_rgba(&mut rgba);
         }
@@ -1836,16 +1790,6 @@ impl QuicklimeApp {
             .filter(|c| !c.compare_original && !c.params.is_identity())
         {
             bake_color_adjustments_rgba_in_place(&mut rgba, adj.params);
-        }
-        if let Some(filter) = self
-            .ui_state
-            .filter_panel
-            .as_ref()
-            .filter(|f| !f.compare_original)
-            .and_then(|f| f.active)
-            .filter(|f| !f.is_identity())
-        {
-            bake_spatial_filter_rgba_in_place(w, h, &mut rgba, filter);
         }
         if let Some(img) = &self.media.active_image {
             crate::codec::color::convert_rgba_to_srgb_in_place(&mut rgba, &img.color_target);

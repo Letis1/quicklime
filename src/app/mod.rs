@@ -688,8 +688,7 @@ impl ApplicationHandler<AppEvent> for QuicklimeApp {
         let allow_nav = self.ui_state.crop.is_none()
             && self.ui_state.censor.is_none()
             && self.ui_state.color_adjust.is_none()
-            && self.ui_state.save_panel.is_none()
-            && self.ui_state.filter_panel.is_none();
+            && self.ui_state.save_panel.is_none();
 
         if let WindowEvent::PinchGesture { delta, .. } = &event
             && should_route_wheel_to_viewport(

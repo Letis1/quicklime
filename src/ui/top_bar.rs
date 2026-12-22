@@ -33,6 +33,8 @@ pub(super) fn build_top_bar(
             let icon_btn = Vec2::splat(btn_h);
 
             let has_image_top = state.image_dimensions.is_some();
+            let edit_tool_active =
+                state.crop.is_some() || state.censor.is_some() || state.color_adjust.is_some();
 
             // Left zone: Files drawer + Open + Save (when dirty)
             let left_content_rect = ui
@@ -44,7 +46,7 @@ pub(super) fn build_top_bar(
                             Icon::SidebarLeft,
                             wide_labels.then_some("Files"),
                             btn_h,
-                            state.files_sidebar_open,
+                            state.files_sidebar_open && !edit_tool_active,
                             true,
                             "Files & archive tree (B)",
                         )
@@ -163,10 +165,6 @@ pub(super) fn build_top_bar(
 
                         let edit_popup_id = egui::Id::unique("top_bar_edit_popover");
                         let edit_open = egui::Popup::is_id_open(ui.ctx(), edit_popup_id);
-                        let edit_tool_active = state.crop.is_some()
-                            || state.censor.is_some()
-                            || state.color_adjust.is_some()
-                            || state.filter_panel.is_some();
                         let edit_resp = pill_dropdown_button(
                             ui,
                             Icon::Edit,

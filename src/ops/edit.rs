@@ -1364,7 +1364,7 @@ pub enum CensorMode {
 }
 
 impl CensorMode {
-    /// Human-readable short label shown in the Censor Bar and badge.
+    /// Human-readable short label shown in the Censor panel and badge.
     pub fn label(self) -> &'static str {
         match self {
             Self::Pixelate => "Pixelate",

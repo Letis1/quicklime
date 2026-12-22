@@ -29,9 +29,9 @@ fn build_edit_menu_section(
         MENU_WIDTH,
         Icon::Crop,
         if state.crop.is_some() {
-            "Exit Crop Mode"
+            "Exit Crop & Transform"
         } else {
-            "Crop..."
+            "Crop & Transform..."
         },
         "X",
         has_image,
@@ -65,9 +65,9 @@ fn build_edit_menu_section(
         MENU_WIDTH,
         Icon::Sliders,
         if state.color_adjust.is_some() {
-            "Exit Color & Levels"
+            "Exit Adjust"
         } else {
-            "Color & Levels..."
+            "Adjust..."
         },
         "A",
         has_image,
@@ -76,24 +76,6 @@ fn build_edit_menu_section(
     .clicked()
     {
         actions.push(UiAction::ToggleColorAdjustMode);
-        *close_flag = true;
-    }
-    if menu_tool_row(
-        ui,
-        MENU_WIDTH,
-        Icon::Filter,
-        if state.filter_panel.is_some() {
-            "Exit Filters"
-        } else {
-            "Filters..."
-        },
-        "Ctrl+Shift+F",
-        has_image,
-        state.filter_panel.is_some(),
-    )
-    .clicked()
-    {
-        actions.push(UiAction::ToggleFilterPanel);
         *close_flag = true;
     }
 

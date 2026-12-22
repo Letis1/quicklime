@@ -131,11 +131,7 @@ impl QuicklimeApp {
                     self.request_redraw();
                 }
                 UiAction::ToggleFullscreen => self.toggle_fullscreen(),
-                UiAction::ToggleFilesSidebar => {
-                    self.ui_state.files_sidebar_open = !self.ui_state.files_sidebar_open;
-                    self.sync_settings_from_runtime();
-                    self.request_redraw();
-                }
+                UiAction::ToggleFilesSidebar => self.toggle_files_sidebar(),
                 UiAction::ToggleInfoPanel => self.toggle_info_panel(),
                 UiAction::AnimTogglePlay => self.toggle_anim_play(),
                 UiAction::AnimStepPrev => self.step_anim_frame(-1),
@@ -185,9 +181,6 @@ impl QuicklimeApp {
                 UiAction::ToggleColorAdjustMode => self.enter_color_adjust_mode(),
                 UiAction::ApplyColorAdjust => self.apply_color_adjust(),
                 UiAction::CancelColorAdjust => self.cancel_color_adjust_mode(),
-                UiAction::ToggleFilterPanel => self.enter_filter_panel(),
-                UiAction::ApplySpatialFilter => self.apply_spatial_filter(),
-                UiAction::CancelFilterPanel => self.cancel_filter_panel(),
                 UiAction::RotateCw => {
                     self.apply_orientation_edit(CropTransform::RotateCw);
                 }
@@ -243,9 +236,8 @@ impl QuicklimeApp {
                     self.clear_anim_edit_state();
                     self.ui_state.crop = None;
                     self.ui_state.censor = None;
-                    self.ui_state.color_adjust = None;
+                    self.clear_adjust_panel();
                     self.close_save_panel(false);
-                    self.clear_filter_panel();
                     self.sync_edit_ui_state();
                     self.update_window_title();
                     if let Some(action) = self.edit.pending_unsaved_action.take() {
@@ -426,35 +418,6 @@ impl QuicklimeApp {
                 }
                 _ => {}
             }
-        } else if self.ui_state.filter_panel.is_some() {
-            match code {
-                KeyCode::Enter | KeyCode::NumpadEnter if !key_event.repeat => {
-                    self.apply_spatial_filter();
-                    return true;
-                }
-                KeyCode::Escape if !key_event.repeat => {
-                    if self.ui_state.context_menu_pos.is_some() {
-                        self.ui_state.context_menu_pos = None;
-                        self.request_redraw();
-                    } else {
-                        self.cancel_filter_panel();
-                    }
-                    return true;
-                }
-                KeyCode::ArrowLeft
-                | KeyCode::ArrowRight
-                | KeyCode::Space
-                | KeyCode::PageUp
-                | KeyCode::PageDown
-                | KeyCode::Home
-                | KeyCode::End
-                | KeyCode::Backspace
-                | KeyCode::Delete
-                | KeyCode::F2 => {
-                    return false;
-                }
-                _ => {}
-            }
         }
 
         // Physical navigation, function, numpad, and escape keys (independent of character layout).
@@ -627,7 +590,7 @@ impl QuicklimeApp {
                 true
             }
             'f' if !key_event.repeat && ctrl && shift && !alt => {
-                self.enter_filter_panel();
+                self.enter_color_adjust_mode();
                 true
             }
             'f' if !key_event.repeat && !ctrl && !alt => {
@@ -635,9 +598,7 @@ impl QuicklimeApp {
                 true
             }
             'b' if !key_event.repeat && !ctrl && !alt && !self.ui_state.fullscreen => {
-                self.ui_state.files_sidebar_open = !self.ui_state.files_sidebar_open;
-                self.sync_settings_from_runtime();
-                self.request_redraw();
+                self.toggle_files_sidebar();
                 true
             }
             'i' if !key_event.repeat && ctrl && !shift && !alt => {
@@ -682,16 +643,30 @@ impl QuicklimeApp {
         }
     }
 
-    fn toggle_info_panel(&mut self) {
-        if self.ui_state.info_panel_open {
-            self.ui_state.info_panel_open = false;
-        } else {
-            if self.ui_state.color_adjust.take().is_some() || self.ui_state.filter_panel.is_some() {
-                self.clear_filter_panel();
-                self.sync_camera_transform();
+    fn toggle_files_sidebar(&mut self) {
+        let had_edit_panel = self.ui_state.crop.is_some()
+            || self.ui_state.censor.is_some()
+            || self.ui_state.color_adjust.is_some();
+        if had_edit_panel {
+            if self.ui_state.crop.is_some() {
+                self.cancel_crop_mode();
             }
-            self.ui_state.info_panel_open = true;
+            if self.ui_state.censor.is_some() {
+                self.cancel_censor_mode();
+            }
+            if self.ui_state.color_adjust.is_some() {
+                self.cancel_color_adjust_mode();
+            }
+            self.ui_state.files_sidebar_open = true;
+        } else {
+            self.ui_state.files_sidebar_open = !self.ui_state.files_sidebar_open;
         }
+        self.sync_settings_from_runtime();
+        self.request_redraw();
+    }
+
+    fn toggle_info_panel(&mut self) {
+        self.ui_state.info_panel_open = !self.ui_state.info_panel_open;
         self.sync_settings_from_runtime();
         self.request_redraw();
     }

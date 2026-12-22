@@ -2434,8 +2434,10 @@ mod tests {
             format_name: Some("PNG"),
             zoom_mode: ZoomMode::ShrinkToFit,
             zoom_percent: 100.0,
+            info_panel_open: true,
             color_adjust: Some(ColorAdjustUiState {
                 params: adj,
+                spatial_filter: None,
                 compare_original: false,
             }),
             ..Default::default()
@@ -2453,8 +2455,8 @@ mod tests {
         maybe_dump_png("color_adjust_mode", width, height, &rgba_panel);
 
         assert!(
-            rect_panel.width < rect_baseline.width && rect_panel.width >= width - 320,
-            "expected right Color & Contrast panel to reserve space outside central_rect, got {rect_panel:?} vs {rect_baseline:?}"
+            rect_panel.x >= 260 && rect_panel.x + rect_panel.width < width,
+            "expected left Adjust panel and right Info panel to reserve space on both sides, got {rect_panel:?} vs {rect_baseline:?}"
         );
 
         // Center image pixel in viewport should reflect the live GPU color adjustment.
@@ -2734,9 +2736,9 @@ mod tests {
 
     #[test]
     fn headless_render_filter_panel_and_effects() {
-        use crate::ops::SpatialFilter;
+        use crate::ops::{ColorAdjustments, SpatialFilter};
         use crate::render::ZoomMode;
-        use crate::ui::FilterUiState;
+        use crate::ui::ColorAdjustUiState;
 
         let width = 1280u32;
         let height = 800u32;
@@ -2780,8 +2782,9 @@ mod tests {
             format_name: Some("PNG"),
             zoom_mode: ZoomMode::ShrinkToFit,
             zoom_percent: 100.0,
-            filter_panel: active.map(|f| FilterUiState {
-                active: Some(f),
+            color_adjust: active.map(|f| ColorAdjustUiState {
+                params: ColorAdjustments::IDENTITY,
+                spatial_filter: Some(f),
                 compare_original: false,
             }),
             ..Default::default()
@@ -2841,8 +2844,8 @@ mod tests {
             );
             maybe_dump_png(dump_name, width, height, &rgba);
             assert!(
-                rect.width < rect_base.width && rect.width >= width - 320,
-                "{dump_name}: expected right Filters panel to reserve space outside central_rect, got {rect:?} vs {rect_base:?}"
+                rect.x >= 260 && rect.width < rect_base.width && rect.width >= width - 320,
+                "{dump_name}: expected left Adjust panel to reserve space outside central_rect, got {rect:?} vs {rect_base:?}"
             );
             let cx_base = rect_base.x + rect_base.width / 2;
             let cy_base = rect_base.y + rect_base.height / 2;

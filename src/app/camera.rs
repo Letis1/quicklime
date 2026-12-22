@@ -67,10 +67,10 @@ impl QuicklimeApp {
             .map_or(ColorAdjustments::IDENTITY, |c| c.params.clamped());
         let spatial_filter = self
             .ui_state
-            .filter_panel
+            .color_adjust
             .as_ref()
-            .filter(|f| !f.compare_original)
-            .and_then(|f| f.active)
+            .filter(|c| !c.compare_original)
+            .and_then(|c| c.spatial_filter)
             .map(|f| f.clamped())
             .filter(|f| !f.is_identity());
         let Some(img) = &self.media.active_image else {

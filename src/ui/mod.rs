@@ -2,7 +2,6 @@ mod bottom_bar;
 mod color_adjust;
 mod crop_censor;
 mod files_sidebar;
-mod filters;
 pub mod icons;
 mod info_panel;
 mod menus;
@@ -18,9 +17,9 @@ pub use info_panel::format_file_size;
 #[allow(unused_imports)]
 pub use state::{
     CensorUiState, ColorAdjustUiState, CropDragState, CropUiState, DeleteConfirmState,
-    FileTreeNode, FilterUiState, PasswordPromptState, PermanentDeleteReason, PrintModalState,
-    RenameState, ResizeModalState, SavePanelState, Toast, UiAction, UiFrameOutput, UiState,
-    UnsavedModalState, WallpaperModalState, WindowsIntegrationState, build_wallpaper_preview_image,
+    FileTreeNode, PasswordPromptState, PermanentDeleteReason, PrintModalState, RenameState,
+    ResizeModalState, SavePanelState, Toast, UiAction, UiFrameOutput, UiState, UnsavedModalState,
+    WallpaperModalState, WindowsIntegrationState, build_wallpaper_preview_image,
 };
 #[allow(unused_imports)]
 pub use theme::{
@@ -47,13 +46,14 @@ pub fn build_ui(ui: &mut egui::Ui, state: &mut UiState) -> UiFrameOutput {
     if !state.fullscreen {
         top_bar::build_top_bar(ui, state, &mut actions, has_modal);
         bottom_bar::build_bottom_bar(ui, state, &mut actions, has_modal);
-        if state.crop.is_some() {
-            crop_censor::build_crop_bar(ui, state, &mut actions, has_modal);
-        } else if state.censor.is_some() {
-            crop_censor::build_censor_bar(ui, state, &mut actions, has_modal);
-        }
 
-        if state.files_sidebar_open {
+        if state.crop.is_some() {
+            crop_censor::build_crop_panel(ui, state, &mut actions, has_modal);
+        } else if state.censor.is_some() {
+            crop_censor::build_censor_panel(ui, state, &mut actions, has_modal);
+        } else if state.color_adjust.is_some() {
+            color_adjust::build_color_adjust_panel(ui, state, &mut actions, has_modal);
+        } else if state.files_sidebar_open {
             let sidebar_frame = Frame::NONE
                 .fill(CHROME_BG)
                 .stroke(Stroke::new(1.0, BORDER_SUBTLE))
@@ -81,11 +81,7 @@ pub fn build_ui(ui: &mut egui::Ui, state: &mut UiState) -> UiFrameOutput {
             }
         }
 
-        if state.color_adjust.is_some() {
-            color_adjust::build_color_adjust_panel(ui, state, &mut actions, has_modal);
-        } else if state.filter_panel.is_some() {
-            filters::build_filter_panel(ui, state, &mut actions, has_modal);
-        } else if state.info_panel_open {
+        if state.info_panel_open {
             let info_frame = Frame::NONE
                 .fill(CHROME_BG)
                 .stroke(Stroke::new(1.0, BORDER_SUBTLE))
@@ -112,13 +108,11 @@ pub fn build_ui(ui: &mut egui::Ui, state: &mut UiState) -> UiFrameOutput {
             }
         }
     } else if state.crop.is_some() {
-        crop_censor::build_crop_bar(ui, state, &mut actions, has_modal);
+        crop_censor::build_crop_panel(ui, state, &mut actions, has_modal);
     } else if state.censor.is_some() {
-        crop_censor::build_censor_bar(ui, state, &mut actions, has_modal);
+        crop_censor::build_censor_panel(ui, state, &mut actions, has_modal);
     } else if state.color_adjust.is_some() {
         color_adjust::build_color_adjust_panel(ui, state, &mut actions, has_modal);
-    } else if state.filter_panel.is_some() {
-        filters::build_filter_panel(ui, state, &mut actions, has_modal);
     }
 
     let mut canvas_double_clicked = false;

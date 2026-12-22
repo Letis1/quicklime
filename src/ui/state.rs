@@ -83,9 +83,6 @@ pub enum UiAction {
     ToggleColorAdjustMode,
     ApplyColorAdjust,
     CancelColorAdjust,
-    ToggleFilterPanel,
-    ApplySpatialFilter,
-    CancelFilterPanel,
     RotateCw,
     RotateCcw,
     Rotate180,
@@ -222,11 +219,19 @@ impl CensorUiState {
     }
 }
 
-/// Interactive non-occluding Color & Contrast Adjustment Mode state.
+/// Interactive non-occluding Adjust panel state combining Color, Levels, and spatial effects.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct ColorAdjustUiState {
     pub params: ColorAdjustments,
+    pub spatial_filter: Option<SpatialFilter>,
     pub compare_original: bool,
+}
+
+impl ColorAdjustUiState {
+    /// Returns true when neither color adjustments nor a spatial effect alter the image.
+    pub fn is_identity(&self) -> bool {
+        self.params.is_identity() && self.spatial_filter.is_none_or(SpatialFilter::is_identity)
+    }
 }
 
 /// Non-occluding Save As / Export options panel state with live estimated byte size.
@@ -274,13 +279,6 @@ impl SavePanelState {
     pub fn output_filename(&self) -> String {
         format!("{}.{}", self.default_stem, self.format.extension())
     }
-}
-
-/// Interactive non-occluding Filters panel state for live GPU blur, sharpen, edge, and emboss.
-#[derive(Debug, Clone, Copy, Default)]
-pub struct FilterUiState {
-    pub active: Option<SpatialFilter>,
-    pub compare_original: bool,
 }
 
 /// Modal prompt state for resizing the active image.
@@ -488,7 +486,6 @@ pub struct UiState {
     pub censor: Option<CensorUiState>,
     pub color_adjust: Option<ColorAdjustUiState>,
     pub save_panel: Option<SavePanelState>,
-    pub filter_panel: Option<FilterUiState>,
     pub opening_label: Option<String>,
     pub loading: bool,
     pub error_title: Option<String>,
@@ -563,7 +560,6 @@ impl Default for UiState {
             censor: None,
             color_adjust: None,
             save_panel: None,
-            filter_panel: None,
             opening_label: None,
             loading: false,
             error_title: None,
