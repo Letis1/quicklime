@@ -192,7 +192,11 @@ impl QuicklimeApp {
         let clamped_max_mb = next.video_auto_play_max_mb.min(VIDEO_AUTO_PLAY_MAX_MB_CAP);
         self.settings.current.video_auto_play_max_mb = clamped_max_mb;
         if let Some(gate) = &mut self.ui_state.video_gate {
-            gate.threshold_mb = clamped_max_mb;
+            if super::playback::exceeds_autoplay_limit(gate.byte_size, clamped_max_mb) {
+                gate.threshold_mb = clamped_max_mb;
+            } else {
+                self.play_gated_video();
+            }
         }
 
         self.settings.current.keybindings = next.keybindings.clone();
@@ -206,8 +210,16 @@ impl QuicklimeApp {
         let Some(path) = self.settings.path.clone() else {
             return;
         };
-        if !path.exists() && self.settings.load_error.is_none() {
-            let _ = settings::save_to_path(&self.settings.current, &path);
+        if !path.exists()
+            && self.settings.load_error.is_none()
+            && let Err(err) = settings::save_to_path(&self.settings.current, &path)
+        {
+            self.ui_state.show_toast(
+                format!("Could not create settings file: {err}"),
+                Duration::from_secs(4),
+            );
+            self.request_redraw();
+            return;
         }
         if let Err(err) = platform::reveal_in_explorer(&path) {
             self.ui_state.show_toast(err, Duration::from_secs(3));

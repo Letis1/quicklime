@@ -1719,13 +1719,16 @@ impl QuicklimeApp {
     }
 
     pub(super) fn guard_unsaved(&mut self, action: PendingUnsavedAction) -> bool {
+        if self.ui_state.settings_modal.is_some() {
+            self.close_settings_modal();
+        }
+        if self.ui_state.save_panel.is_some() {
+            self.close_save_panel(true);
+        }
         if !self.edit.has_unsaved_edits() {
             self.ui_state.crop = None;
             self.ui_state.censor = None;
             self.clear_adjust_panel();
-            if self.ui_state.save_panel.is_some() {
-                self.close_save_panel(true);
-            }
             return true;
         }
 

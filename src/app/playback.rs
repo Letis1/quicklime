@@ -13,6 +13,10 @@ use crate::video::{VideoErrorKind, VideoInput, VideoLoadState, VideoOpenOptions,
 use super::edit::JpegLosslessPlan;
 use super::{AppEvent, QuicklimeApp, archive_password_key};
 
+pub(super) fn exceeds_autoplay_limit(byte_size: u64, limit_mb: u64) -> bool {
+    limit_mb != 0 && byte_size > limit_mb.saturating_mul(1024 * 1024)
+}
+
 #[derive(Debug, Clone, Copy, Default)]
 pub(super) struct AnimPlayback {
     pub(super) frame_index: usize,
@@ -314,10 +318,8 @@ impl QuicklimeApp {
         self.close_qr_reader();
         let meta = source.entry_meta(index);
         let max_mb = self.settings.current.video_auto_play_max_mb;
-        let max_bytes = max_mb.saturating_mul(1024 * 1024);
-        if max_mb > 0
-            && let Some(byte_size) = meta.as_ref().and_then(|m| m.byte_size)
-            && byte_size > max_bytes
+        if let Some(byte_size) = meta.as_ref().and_then(|m| m.byte_size)
+            && exceeds_autoplay_limit(byte_size, max_mb)
         {
             self.retire_active_video();
             self.media.active_video_key =
@@ -1060,8 +1062,16 @@ mod tests {
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
-    use super::AnimPlayback;
+    use super::{AnimPlayback, exceeds_autoplay_limit};
     use crate::codec::{DecodedFrame, LoopCount};
+
+    #[test]
+    fn autoplay_allows_files_at_the_limit_and_unlimited_playback() {
+        let size = 500 * 1024 * 1024;
+        assert!(exceeds_autoplay_limit(size + 1, 500));
+        assert!(!exceeds_autoplay_limit(size, 500));
+        assert!(!exceeds_autoplay_limit(size, 0));
+    }
 
     #[test]
     fn animation_tick_waits_between_frames_and_restarts_after_finite_completion() {

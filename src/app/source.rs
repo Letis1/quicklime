@@ -455,6 +455,9 @@ impl QuicklimeApp {
         error_message: Option<String>,
         resume_entry_index: Option<usize>,
     ) {
+        if self.ui_state.settings_modal.is_some() {
+            self.close_settings_modal();
+        }
         let archive_name = archive_path
             .file_name()
             .and_then(|n| n.to_str())
