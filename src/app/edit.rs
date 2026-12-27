@@ -379,9 +379,13 @@ impl QuicklimeApp {
 
     pub(super) fn sync_edit_ui_state(&mut self) {
         let dirty = self.edit.has_unsaved_edits();
+        if !dirty && self.ui_state.edit_dirty && self.source.active_file_unavailable() {
+            self.schedule_folder_rescan(self.source.source_id);
+        }
         let can_undo = self.edit.can_undo();
         let can_redo = self.edit.can_redo();
-        let can_save_in_place = if self.source.active_folder.is_some()
+        let can_save_in_place = if !self.source.active_file_unavailable()
+            && self.source.active_folder.is_some()
             && let Some(path) = self.ui_state.active_path.as_deref()
         {
             if let Some(session) = &self.edit.session {
@@ -399,6 +403,9 @@ impl QuicklimeApp {
         self.ui_state.can_edit_undo = can_undo;
         self.ui_state.can_edit_redo = can_redo;
         self.ui_state.can_save_in_place = can_save_in_place;
+        if let Some(prompt) = &mut self.ui_state.unsaved_modal {
+            prompt.can_save_in_place = can_save_in_place;
+        }
     }
 
     pub(super) fn apply_crop_op_to_ui(
@@ -1118,6 +1125,9 @@ impl QuicklimeApp {
             && let Some(bytes) = &plan.source_bytes
         {
             return Some(Arc::clone(bytes));
+        }
+        if self.source.active_file_unavailable() {
+            return None;
         }
         let raw = self
             .source

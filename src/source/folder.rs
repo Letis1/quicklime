@@ -64,7 +64,7 @@ impl FolderSource {
 
     /// Re-scans the backing directory from disk using the current sort order.
     pub fn rescan(&self) -> Result<Self, String> {
-        let (rescanned, _) = Self::open_with_sort(&self.dir, self.sort_order)?;
+        let (rescanned, _) = Self::scan(&self.dir, self.sort_order, Some(self))?;
         Ok(rescanned)
     }
 
@@ -264,6 +264,14 @@ impl FolderSource {
         path: &Path,
         sort_order: FolderSortOrder,
     ) -> Result<(Self, usize), String> {
+        Self::scan(path, sort_order, None)
+    }
+
+    fn scan(
+        path: &Path,
+        sort_order: FolderSortOrder,
+        previous: Option<&Self>,
+    ) -> Result<(Self, usize), String> {
         let abs_path = if path.is_absolute() {
             path.to_path_buf()
         } else {
@@ -313,7 +321,15 @@ impl FolderSource {
                 .as_deref()
                 .is_some_and(|t| names_match(&file_name, t));
 
-            if !supported && !is_target {
+            // Explicitly opened entries remain visible even with an unrecognized extension.
+            if !supported
+                && !is_target
+                && !previous.is_some_and(|folder| {
+                    folder
+                        .id_to_index
+                        .contains_key(&normalized_path_id(&dir_entry.path()))
+                })
+            {
                 continue;
             }
 
@@ -920,6 +936,13 @@ mod tests {
             names(&restored),
             vec!["large.png", "medium.png", "small.png"]
         );
+
+        let explicit = temp_dir.join("explicit.other");
+        std::fs::write(&explicit, b"explicit").unwrap();
+        std::fs::write(temp_dir.join("ignored.other"), b"ignored").unwrap();
+        let (opened, _) = FolderSource::open(&explicit).unwrap();
+        assert_eq!(opened.len(), 4);
+        assert!(opened.content_matches(&opened.rescan().unwrap()));
 
         let _ = std::fs::remove_dir_all(&temp_dir);
     }

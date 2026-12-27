@@ -46,11 +46,27 @@ pub(super) struct SourceState {
     pub(super) folder_rescan_at: Option<Instant>,
     pub(super) folder_rescan_in_flight: bool,
     pub(super) folder_rescan_pending: bool,
+    unavailable_entry: Option<EntryId>,
     pub(super) pending_reload_notice_key: Option<CacheKey>,
     pub(super) pending_write_retry_key: Option<CacheKey>,
 }
 
 impl SourceState {
+    pub(super) fn active_file_unavailable(&self) -> bool {
+        self.unavailable_entry.is_some() && self.unavailable_entry == self.active_entry_id
+    }
+
+    /// Keeps the active index tied to its original file until a missing file's edits are resolved.
+    fn defer_rescan_for_edits(&mut self, dirty: bool, scan: Option<&FolderSource>) -> bool {
+        if dirty
+            && let Some(id) = &self.active_entry_id
+            && scan.and_then(|folder| folder.index_of(id)).is_none()
+        {
+            self.unavailable_entry = Some(id.clone());
+        }
+        dirty && self.active_file_unavailable()
+    }
+
     pub(super) fn new() -> Self {
         Self {
             source: None,
@@ -66,6 +82,7 @@ impl SourceState {
             folder_rescan_at: None,
             folder_rescan_in_flight: false,
             folder_rescan_pending: false,
+            unavailable_entry: None,
             pending_reload_notice_key: None,
             pending_write_retry_key: None,
         }
@@ -289,6 +306,7 @@ impl QuicklimeApp {
         self.source.pending_write_retry_key = None;
         self.source.folder_rescan_at = None;
         self.source.folder_rescan_pending = false;
+        self.source.unavailable_entry = None;
         let same_folder = self
             .source
             .active_folder
@@ -405,6 +423,7 @@ impl QuicklimeApp {
         self.source.folder_watcher = None;
         self.source.folder_rescan_at = None;
         self.source.folder_rescan_pending = false;
+        self.source.unavailable_entry = None;
         self.source.pending_reload_notice_key = None;
         self.source.pending_write_retry_key = None;
         self.os_ops.active_file_op_id = None;
@@ -885,16 +904,19 @@ impl QuicklimeApp {
     }
 
     pub(super) fn start_folder_rescan_if_ready(&mut self) {
+        self.source.folder_rescan_at = None;
+        if self.source.active_file_unavailable() && self.edit.has_unsaved_edits() {
+            self.source.folder_rescan_pending = false;
+            return;
+        }
         if self.has_file_op_in_flight() || self.source.folder_rescan_in_flight {
             self.source.folder_rescan_pending = true;
             return;
         }
         let Some(folder) = self.source.active_folder.clone() else {
-            self.source.folder_rescan_at = None;
             self.source.folder_rescan_pending = false;
             return;
         };
-        self.source.folder_rescan_at = None;
         self.source.folder_rescan_pending = false;
         self.source.folder_rescan_in_flight = true;
 
@@ -929,6 +951,19 @@ impl QuicklimeApp {
     }
 
     fn apply_folder_rescan_result(&mut self, res: Result<FolderSource, String>) {
+        if self
+            .source
+            .defer_rescan_for_edits(self.edit.has_unsaved_edits(), res.as_ref().ok())
+        {
+            self.ui_state.delete_confirm = None;
+            self.ui_state.rename_prompt = None;
+            self.sync_edit_ui_state();
+            self.ui_state.show_toast(
+                "Original file unavailable. Unsaved edits are still open.",
+                Duration::from_secs(5),
+            );
+            return;
+        }
         let rescanned = match res {
             Ok(rescanned) => rescanned,
             Err(err) => {
@@ -956,6 +991,15 @@ impl QuicklimeApp {
         };
         let Some(prev_folder) = self.source.active_folder.clone() else {
             return;
+        };
+        if self.source.unavailable_entry.take().is_some() {
+            self.sync_edit_ui_state();
+        }
+        // A user sort can change while the worker is scanning the folder.
+        let rescanned = if rescanned.sort_order() != prev_folder.sort_order() {
+            rescanned.resorted(prev_folder.sort_order())
+        } else {
+            rescanned
         };
         if prev_folder.content_matches(&rescanned) {
             return;
@@ -1086,4 +1130,34 @@ pub(super) fn entry_is_video(source: &dyn ImageSource, index: usize) -> bool {
         .and_then(|meta| meta.extension)
         .as_deref()
         .is_some_and(is_supported_video_extension)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn rescan_preserves_a_missing_edited_entry_even_when_its_index_is_reused() {
+        let dir =
+            std::env::temp_dir().join(format!("quicklime_edited_rescan_{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("a.png");
+        std::fs::write(&path, b"a").unwrap();
+        std::fs::write(dir.join("b.png"), b"b").unwrap();
+        let (folder, index) = FolderSource::open(&path).unwrap();
+        let mut state = SourceState::new();
+        state.active_entry_id = folder.entry_id(index);
+        assert!(!state.defer_rescan_for_edits(true, Some(&folder)));
+
+        std::fs::remove_file(&path).unwrap();
+        let scan = folder.rescan().unwrap();
+        assert_ne!(scan.entry_id(index), state.active_entry_id);
+        assert!(!state.defer_rescan_for_edits(false, Some(&scan)));
+        assert!(state.defer_rescan_for_edits(true, Some(&scan)));
+        assert!(!state.defer_rescan_for_edits(false, Some(&scan)));
+        assert!(state.active_file_unavailable());
+        state.active_entry_id = scan.entry_id(index);
+        assert!(!state.active_file_unavailable());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 }

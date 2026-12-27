@@ -848,6 +848,12 @@ impl QuicklimeApp {
     }
 
     pub(super) fn request_delete_active(&mut self, permanent: bool) {
+        if self.source.active_file_unavailable() {
+            self.ui_state
+                .show_toast("Original file unavailable", Duration::from_secs(3));
+            self.request_redraw();
+            return;
+        }
         if self.has_file_op_in_flight()
             || self.ui_state.has_modal()
             || self.ui_state.opening_label.is_some()
@@ -1042,6 +1048,12 @@ impl QuicklimeApp {
     }
 
     pub(super) fn request_open_rename_modal(&mut self) {
+        if self.source.active_file_unavailable() {
+            self.ui_state
+                .show_toast("Original file unavailable", Duration::from_secs(3));
+            self.request_redraw();
+            return;
+        }
         if self.has_file_op_in_flight()
             || self.ui_state.has_modal()
             || self.ui_state.opening_label.is_some()
