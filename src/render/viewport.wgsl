@@ -90,21 +90,11 @@ fn sample_bilinear_texel_premul(texel_pos: vec2<f32>) -> vec4<f32> {
     return mix(mix(c00, c10, f.x), mix(c01, c11, f.x), f.y);
 }
 
-fn sample_catmull_rom_texel(texel_pos: vec2<f32>, effective_zoom: f32) -> vec4<f32> {
-    let max_mip = max(i32(textureNumLevels(image_texture)) - 1, 0);
-    let mip = select(
-        0,
-        clamp(i32(floor(log2(1.0 / effective_zoom))) - 1, 0, max_mip),
-        effective_zoom < 0.5,
-    );
-    let tex_dims = vec2<i32>(textureDimensions(image_texture, mip));
-    let mip_scale = f32(1u << u32(mip));
-    let coord = texel_pos / mip_scale - 0.5;
+fn eval_catmull_rom(coord: vec2<f32>, max_coord: vec2<i32>, mip: i32) -> vec4<f32> {
     let base = floor(coord);
     let f = coord - base;
     let wx = cubic_weight(f.x);
     let wy = cubic_weight(f.y);
-    let max_coord = tex_dims - vec2<i32>(1, 1);
 
     var accum = vec4<f32>(0.0);
     for (var j: i32 = -1; j <= 2; j = j + 1) {
@@ -121,6 +111,19 @@ fn sample_catmull_rom_texel(texel_pos: vec2<f32>, effective_zoom: f32) -> vec4<f
     return vec4<f32>(rgb, a);
 }
 
+fn sample_catmull_rom_texel(texel_pos: vec2<f32>, effective_zoom: f32) -> vec4<f32> {
+    let max_mip = max(i32(textureNumLevels(image_texture)) - 1, 0);
+    let mip = select(
+        0,
+        clamp(i32(floor(log2(1.0 / effective_zoom))) - 1, 0, max_mip),
+        effective_zoom < 0.5,
+    );
+    let tex_dims = vec2<i32>(textureDimensions(image_texture, mip));
+    let mip_scale = f32(1u << u32(mip));
+    let coord = texel_pos / mip_scale - 0.5;
+    return eval_catmull_rom(coord, tex_dims - vec2<i32>(1, 1), mip);
+}
+
 fn sample_catmull_rom(uv: vec2<f32>) -> vec4<f32> {
     let base_dims = vec2<f32>(textureDimensions(image_texture, 0));
     let tex_zoom = uniforms.zoom * max(
@@ -134,27 +137,8 @@ fn sample_catmull_rom(uv: vec2<f32>) -> vec4<f32> {
         tex_zoom < 0.5,
     );
     let tex_dims = vec2<i32>(textureDimensions(image_texture, mip));
-    let tex_size = vec2<f32>(tex_dims);
-    let coord = uv * tex_size - 0.5;
-    let base = floor(coord);
-    let f = coord - base;
-    let wx = cubic_weight(f.x);
-    let wy = cubic_weight(f.y);
-    let max_coord = tex_dims - vec2<i32>(1, 1);
-
-    var accum = vec4<f32>(0.0);
-    for (var j: i32 = -1; j <= 2; j = j + 1) {
-        let wy_j = wy[j + 1];
-        let sy = i32(base.y) + j;
-        for (var i: i32 = -1; i <= 2; i = i + 1) {
-            let sx = i32(base.x) + i;
-            let texel = load_premul(vec2<i32>(sx, sy), max_coord, mip);
-            accum = accum + texel * (wx[i + 1] * wy_j);
-        }
-    }
-    let a = clamp(accum.a, 0.0, 1.0);
-    let rgb = clamp(accum.rgb, vec3<f32>(0.0), vec3<f32>(a));
-    return vec4<f32>(rgb, a);
+    let coord = uv * vec2<f32>(tex_dims) - 0.5;
+    return eval_catmull_rom(coord, tex_dims - vec2<i32>(1, 1), mip);
 }
 
 fn linear_to_srgb_ch(v: f32) -> f32 {

@@ -506,6 +506,9 @@ impl QuicklimeApp {
         self.ui_state.image_dimensions = Some(dims);
         self.apply_crop_op_to_ui(prev_dims, crop_op);
         self.media.active_displayed_frame = Some(frame);
+        if self.gpu.is_none() {
+            self.sync_startup_overlay_preview();
+        }
         self.sync_edit_ui_state();
         self.sync_camera_transform();
         self.update_window_title();

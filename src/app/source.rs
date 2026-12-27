@@ -1207,6 +1207,7 @@ mod tests {
             Default::default(),
             None,
             None,
+            None,
         );
         let dir =
             std::env::temp_dir().join(format!("quicklime_edit_session_{}", std::process::id()));

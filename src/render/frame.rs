@@ -15,14 +15,31 @@ pub struct FrameRenderer {
 
 impl FrameRenderer {
     /// Creates both the image viewport pipeline and the `egui` renderer for `format`.
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, format: wgpu::TextureFormat) -> Self {
+        Self::new_with_cache(device, queue, format, None)
+    }
+
+    /// Creates both renderers in parallel, sharing `pipeline_cache` when supported by the backend.
+    pub fn new_with_cache(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        format: wgpu::TextureFormat,
+        pipeline_cache: Option<wgpu::PipelineCache>,
+    ) -> Self {
+        let (viewport, egui_renderer) = std::thread::scope(|scope| {
+            let egui_handle = scope.spawn(|| {
+                egui_wgpu::Renderer::new(device, format, egui_wgpu::RendererOptions::default())
+            });
+            let viewport = ViewportRenderer::new(device, queue, format, pipeline_cache);
+            let egui_renderer = egui_handle
+                .join()
+                .expect("egui renderer builder thread panicked");
+            (viewport, egui_renderer)
+        });
         Self {
-            viewport: ViewportRenderer::new(device, queue, format),
-            egui_renderer: egui_wgpu::Renderer::new(
-                device,
-                format,
-                egui_wgpu::RendererOptions::default(),
-            ),
+            viewport,
+            egui_renderer,
         }
     }
 

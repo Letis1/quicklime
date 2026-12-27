@@ -32,6 +32,8 @@ use crate::settings::{MonitorRect, Settings, clamp_window_rect_to_monitors};
 use crate::source::FolderSource;
 use crate::ui::{self, UiAction, UiState};
 
+pub(crate) use self::gpu::GpuBootstrap;
+
 use self::camera::{CameraState, accumulate_wheel_steps, should_route_wheel_to_viewport};
 use self::edit::{EditState, PendingUnsavedAction};
 use self::gesture::{ScrollAxis, TouchContext, classify_mouse_wheel};
@@ -51,6 +53,7 @@ const ZOOM_STEP_FACTOR: f32 = 1.18;
 
 /// Custom user events routed through the `winit` event loop.
 pub(crate) enum AppEvent {
+    GpuReady,
     DecodeReady,
     AnimFrameReady,
     SvgRasterReady,
@@ -115,6 +118,7 @@ impl QuicklimeApp {
         loaded_settings: Settings,
         settings_load_error: Option<String>,
         single_instance_server: Option<SingleInstanceServer>,
+        gpu_bootstrap: Option<GpuBootstrap>,
     ) -> Self {
         let egui_ctx = egui::Context::default();
         ui::apply_theme_fast(&egui_ctx);
@@ -185,7 +189,7 @@ impl QuicklimeApp {
             cache,
             active_monitor_device,
             color_target,
-            startup: StartupState::new(pending_fallback_fonts),
+            startup: StartupState::new(pending_fallback_fonts, gpu_bootstrap),
             source: SourceState::new(),
             media,
             edit: EditState::new(save_notifier),
@@ -206,9 +210,18 @@ impl QuicklimeApp {
     }
 
     pub(super) fn request_redraw(&self) {
-        if let Some(window) = &self.window {
+        if self.gpu.is_some()
+            && let Some(window) = &self.window
+        {
             window.request_redraw();
         }
+    }
+
+    fn schedule_repaint_at(&mut self, deadline: Instant) {
+        self.next_repaint_at = Some(match self.next_repaint_at {
+            Some(existing) => existing.min(deadline),
+            None => deadline,
+        });
     }
 
     pub(super) fn update_window_title(&self) {
@@ -258,6 +271,12 @@ impl QuicklimeApp {
             window.set_fullscreen(Some(Fullscreen::Borderless(None)));
         } else {
             window.set_fullscreen(None);
+        }
+        if self.startup.paint_overlay.is_some() {
+            let layout = self.startup_chrome_layout();
+            if let Some(overlay) = &self.startup.paint_overlay {
+                overlay.set_layout(layout);
+            }
         }
         self.request_redraw();
     }
@@ -336,17 +355,17 @@ impl QuicklimeApp {
         }
     }
 
-    pub(super) fn render_frame(&mut self) {
+    pub(super) fn render_frame(&mut self) -> bool {
         let now = Instant::now();
         let toast_remaining = self.ui_state.prune_toast(now);
         let anim_tick = self.advance_animation_if_due(now);
 
         let Some(gpu_ref) = &self.gpu else {
-            return;
+            return false;
         };
         let surf_size = [gpu_ref.config.width, gpu_ref.config.height];
         if surf_size[0] == 0 || surf_size[1] == 0 {
-            return;
+            return false;
         }
         self.sync_camera_transform();
         self.ui_state.viewport_surface_size = surf_size;
@@ -355,7 +374,7 @@ impl QuicklimeApp {
         let (Some(window), Some(gpu), Some(egui_state)) =
             (&self.window, &mut self.gpu, &mut self.egui_state)
         else {
-            return;
+            return false;
         };
 
         let raw_input = egui_state.take_egui_input(window);
@@ -391,9 +410,9 @@ impl QuicklimeApp {
             actions.push(UiAction::ToggleFullscreen);
         }
 
-        let (Some(window), Some(gpu)) = (&self.window, &mut self.gpu) else {
+        let Some(gpu) = &mut self.gpu else {
             self.handle_ui_actions(actions);
-            return;
+            return false;
         };
 
         let textures_to_free = gpu.frame_renderer.apply_texture_updates(
@@ -410,18 +429,27 @@ impl QuicklimeApp {
                 gpu.surface.configure(&gpu.device, &gpu.config);
                 self.handle_ui_actions(actions);
                 self.request_redraw();
-                return;
+                return false;
             }
-            wgpu::CurrentSurfaceTexture::Timeout | wgpu::CurrentSurfaceTexture::Occluded => {
+            wgpu::CurrentSurfaceTexture::Timeout => {
                 gpu.frame_renderer.free_textures(&textures_to_free);
                 self.handle_ui_actions(actions);
-                return;
+                self.schedule_repaint_at(Instant::now() + Duration::from_millis(16));
+                return false;
+            }
+            wgpu::CurrentSurfaceTexture::Occluded => {
+                gpu.frame_renderer.free_textures(&textures_to_free);
+                self.handle_ui_actions(actions);
+                if !self.startup.first_gpu_frame_presented {
+                    self.schedule_repaint_at(Instant::now() + Duration::from_millis(250));
+                }
+                return false;
             }
             wgpu::CurrentSurfaceTexture::Validation => {
                 gpu.frame_renderer.free_textures(&textures_to_free);
                 eprintln!("surface validation error");
                 self.handle_ui_actions(actions);
-                return;
+                return false;
             }
         };
 
@@ -447,13 +475,26 @@ impl QuicklimeApp {
         gpu.queue.present(surface_texture);
         gpu.frame_renderer.free_textures(&textures_to_free);
 
+        let present_now = Instant::now();
+        let mut first_present_redraw = false;
+        let mut first_present_anim_deadline = None;
+        if !self.startup.first_gpu_frame_presented {
+            self.startup.first_gpu_frame_presented = true;
+            if let Some(frame) = &self.media.active_displayed_frame {
+                first_present_anim_deadline = self.media.anim.start_clock(present_now, frame.delay);
+            }
+            if self.apply_pending_fallback_fonts() {
+                first_present_redraw = true;
+            }
+        }
+
         let egui_delay = full_output
             .viewport_output
             .get(&egui::ViewportId::ROOT)
             .map(|o| o.repaint_delay)
             .unwrap_or(Duration::MAX);
 
-        let mut soonest_delay = if needs_more_tiles {
+        let mut soonest_delay = if needs_more_tiles || first_present_redraw {
             Duration::ZERO
         } else {
             egui_delay
@@ -461,26 +502,121 @@ impl QuicklimeApp {
         if let Some(d) = toast_remaining {
             soonest_delay = soonest_delay.min(d);
         }
-        if let Some(deadline) = anim_tick.next_deadline {
-            soonest_delay = soonest_delay.min(deadline.saturating_duration_since(now));
+        if let Some(deadline) = anim_tick.next_deadline.or(first_present_anim_deadline) {
+            soonest_delay = soonest_delay.min(deadline.saturating_duration_since(present_now));
         }
 
         self.next_repaint_at = if soonest_delay.is_zero() {
-            window.request_redraw();
+            self.request_redraw();
             None
         } else if soonest_delay < Duration::from_secs(60 * 60) {
-            now.checked_add(soonest_delay)
+            present_now.checked_add(soonest_delay)
         } else {
             None
         };
 
         self.handle_ui_actions(actions);
         self.sync_settings_from_runtime();
+        true
+    }
+    fn try_complete_gpu_bootstrap(&mut self, event_loop: &ActiveEventLoop) {
+        if self.gpu.is_some() {
+            return;
+        }
+        if let Some(bootstrap) = &self.startup.gpu_bootstrap
+            && let Some(outcome) = bootstrap.take_ready()
+        {
+            self.startup.pending_gpu = Some(outcome);
+            self.startup.gpu_bootstrap = None;
+        }
+
+        let Some(window) = self.window.as_ref().map(Arc::clone) else {
+            return;
+        };
+        let Some(gpu_res) = self.startup.pending_gpu.take() else {
+            return;
+        };
+
+        let gpu = match gpu_res {
+            Ok(prewarmed) => GpuState::attach_window(prewarmed, Arc::clone(&window)),
+            Err(prewarm_err) => GpuState::new_for_window(Arc::clone(&window))
+                .map_err(|window_err| format!("{prewarm_err}\nfallback failed: {window_err}")),
+        };
+        let gpu = match gpu {
+            Ok(gpu) => gpu,
+            Err(err) => {
+                self.startup.paint_overlay = None;
+                self.startup.last_overlay_frame = None;
+                platform::show_fatal_error_dialog(
+                    "Quicklime — Graphics Error",
+                    &format!("Failed to initialize graphics device:\n\n{err}"),
+                );
+                event_loop.exit();
+                return;
+            }
+        };
+
+        let max_texture_side = gpu.device.limits().max_texture_dimension_2d as usize;
+        if let Some(egui_state) = &mut self.egui_state {
+            egui_state.set_max_texture_side(max_texture_side);
+        } else {
+            self.egui_state = Some(egui_winit::State::new(
+                self.egui_ctx.clone(),
+                egui::ViewportId::ROOT,
+                &*window,
+                Some(window.scale_factor() as f32),
+                window.theme(),
+                Some(max_texture_side),
+            ));
+        }
+
+        let scale = window.scale_factor() as f32;
+        self.camera.last_viewport_rect = if self.ui_state.fullscreen {
+            crate::render::ViewportRect {
+                x: 0,
+                y: 0,
+                width: gpu.config.width,
+                height: gpu.config.height,
+            }
+        } else {
+            let top_h = (40.0 * scale).round() as u32;
+            let bot_h = (32.0 * scale).round() as u32;
+            let left_w = if self.ui_state.files_sidebar_open {
+                (self.ui_state.files_sidebar_width * scale).round() as u32
+            } else {
+                0
+            };
+            let right_w = if self.ui_state.info_panel_open {
+                (self.ui_state.info_panel_width * scale).round() as u32
+            } else {
+                0
+            };
+            crate::render::ViewportRect {
+                x: left_w.min(gpu.config.width),
+                y: top_h.min(gpu.config.height),
+                width: gpu.config.width.saturating_sub(left_w + right_w),
+                height: gpu.config.height.saturating_sub(top_h + bot_h),
+            }
+        };
+
+        self.gpu = Some(gpu);
+
+        self.sync_active_media_to_gpu();
+        if self.initial_ui_needs_fallback_fonts() {
+            self.apply_pending_fallback_fonts();
+        }
+        // Remove the GDI startup paint subclass immediately before presenting frame 1 so
+        // any redraws requested during render_frame() flow straight to winit.
+        self.startup.paint_overlay = None;
+        self.startup.last_overlay_frame = None;
+        let _ = self.render_frame();
     }
 }
 
 impl Drop for QuicklimeApp {
     fn drop(&mut self) {
+        self.startup.paint_overlay = None;
+        self.startup.last_overlay_frame = None;
         self.single_instance_server = None;
         self.touchpad_pinch_hook = None;
         self.cancel_and_clear_svg_zoom();
@@ -568,40 +704,17 @@ impl ApplicationHandler<AppEvent> for QuicklimeApp {
                 return;
             }
         };
-        // Show the window cloaked so maximizing and the first frames happen off-screen,
-        // avoiding a flash of the unpainted, unmaximized client area.
-        let startup_cloaked =
-            gpu::window_hwnd(&window).filter(|&hwnd| platform::set_window_cloaked(hwnd, true));
-        window.set_visible(true);
-        if self.settings.current.window_maximized {
-            window.set_maximized(true);
-        }
+        let hwnd = gpu::window_hwnd(&window);
+        let paint_overlay = hwnd.and_then(|raw_hwnd| {
+            platform::apply_dark_window_chrome(raw_hwnd);
+            let layout = self.startup_chrome_layout_for_scale(window.scale_factor() as f32);
+            platform::install_startup_paint_overlay(raw_hwnd, layout)
+        });
 
-        let gpu = match GpuState::new(Arc::clone(&window)) {
-            Ok(gpu) => gpu,
-            Err(err) => {
-                platform::show_fatal_error_dialog(
-                    "Quicklime — Graphics Error",
-                    &format!("Failed to initialize graphics device:\n\n{err}"),
-                );
-                event_loop.exit();
-                return;
-            }
-        };
-        let max_texture_side = gpu.device.limits().max_texture_dimension_2d as usize;
-        let egui_state = egui_winit::State::new(
-            self.egui_ctx.clone(),
-            egui::ViewportId::ROOT,
-            &*window,
-            Some(window.scale_factor() as f32),
-            window.theme(),
-            Some(max_texture_side),
-        );
-
-        self.touchpad_pinch_hook = gpu::window_hwnd(&window).and_then(|hwnd| {
+        self.touchpad_pinch_hook = hwnd.and_then(|raw_hwnd| {
             let pinch_proxy = self.proxy.clone();
             platform::install_touchpad_pinch_hook(
-                hwnd,
+                raw_hwnd,
                 Arc::clone(&self.camera.ctrl_key_pressed),
                 move |delta_lines, cursor_pos| {
                     let _ = pinch_proxy.send_event(AppEvent::TouchpadPinch {
@@ -612,14 +725,21 @@ impl ApplicationHandler<AppEvent> for QuicklimeApp {
             )
         });
 
-        self.window = Some(window);
-        self.gpu = Some(gpu);
-        self.egui_state = Some(egui_state);
+        self.window = Some(Arc::clone(&window));
+        self.egui_state = Some(egui_winit::State::new(
+            self.egui_ctx.clone(),
+            egui::ViewportId::ROOT,
+            &*window,
+            Some(window.scale_factor() as f32),
+            window.theme(),
+            None,
+        ));
+        self.startup.paint_overlay = paint_overlay;
 
-        self.refresh_monitor_color_profile(true);
-        self.apply_pending_fallback_fonts();
+        self.refresh_monitor_color_profile(false);
         self.handle_source_opened();
-        self.wait_and_apply_startup_fast_decode(Duration::from_millis(80));
+        self.apply_startup_fast_decode_if_ready();
+        self.sync_startup_overlay_preview();
         self.update_window_title();
 
         if let Some(msg) = &self.settings.load_error {
@@ -629,22 +749,41 @@ impl ApplicationHandler<AppEvent> for QuicklimeApp {
             );
         }
 
-        if let Some(hwnd) = startup_cloaked {
-            self.render_frame();
-            platform::set_window_cloaked(hwnd, false);
+        // Cloak only across show/maximize and the synchronous GDI darkroom paint so the window
+        // appears immediately with zero white flash or maximize jump while GPU boots in parallel.
+        if let Some(raw_hwnd) = hwnd {
+            let brief_cloak = platform::set_window_cloaked(raw_hwnd, true);
+            window.set_visible(true);
+            if self.settings.current.window_maximized {
+                window.set_maximized(true);
+            }
+            self.startup.window_revealed = true;
+            if let Some(overlay) = &self.startup.paint_overlay {
+                overlay.force_paint_now();
+            }
+            if brief_cloak {
+                platform::set_window_cloaked(raw_hwnd, false);
+            }
         } else {
-            self.request_redraw();
+            window.set_visible(true);
+            if self.settings.current.window_maximized {
+                window.set_maximized(true);
+            }
+            self.startup.window_revealed = true;
         }
+
+        self.try_complete_gpu_bootstrap(event_loop);
     }
 
-    fn user_event(&mut self, _event_loop: &ActiveEventLoop, event: AppEvent) {
+    fn user_event(&mut self, event_loop: &ActiveEventLoop, event: AppEvent) {
         match event {
+            AppEvent::GpuReady => self.try_complete_gpu_bootstrap(event_loop),
             AppEvent::DecodeReady => self.handle_decode_ready(),
             AppEvent::AnimFrameReady => self.handle_anim_frame_ready(),
             AppEvent::SvgRasterReady => self.handle_svg_raster_ready(),
             AppEvent::VideoUpdated(session_id) => self.handle_video_updated(session_id),
             AppEvent::FontsLoaded => {
-                if self.apply_pending_fallback_fonts() {
+                if self.startup.first_gpu_frame_presented && self.apply_pending_fallback_fonts() {
                     self.request_redraw();
                 }
             }
@@ -882,12 +1021,23 @@ impl ApplicationHandler<AppEvent> for QuicklimeApp {
             WindowEvent::Resized(new_size) => {
                 if let Some(gpu) = &mut self.gpu {
                     gpu.resize(new_size.width, new_size.height);
+                } else if self.startup.paint_overlay.is_some() {
+                    let layout = self.startup_chrome_layout();
+                    if let Some(overlay) = &self.startup.paint_overlay {
+                        overlay.set_layout(layout);
+                    }
                 }
                 self.refresh_monitor_color_profile(false);
                 self.sync_settings_from_runtime();
                 needs_redraw = true;
             }
             WindowEvent::ScaleFactorChanged { .. } => {
+                if self.gpu.is_none() && self.startup.paint_overlay.is_some() {
+                    let layout = self.startup_chrome_layout();
+                    if let Some(overlay) = &self.startup.paint_overlay {
+                        overlay.set_layout(layout);
+                    }
+                }
                 self.refresh_monitor_color_profile(false);
                 needs_redraw = true;
             }
@@ -916,7 +1066,7 @@ impl ApplicationHandler<AppEvent> for QuicklimeApp {
                 }
             }
             WindowEvent::RedrawRequested => {
-                self.render_frame();
+                let _ = self.render_frame();
                 return;
             }
             _ => {}

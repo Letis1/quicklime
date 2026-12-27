@@ -473,6 +473,82 @@ pub fn set_window_cloaked(raw_hwnd: isize, cloaked: bool) -> bool {
     }
 }
 
+/// Applies native dark titlebar chrome before the window is revealed.
+pub fn apply_dark_window_chrome(raw_hwnd: isize) {
+    #[cfg(windows)]
+    windows::apply_dark_window_chrome(raw_hwnd);
+    #[cfg(not(windows))]
+    let _ = raw_hwnd;
+}
+
+/// Layout parameters mirrored by the pre-GPU GDI startup surface so the handoff is seamless.
+#[derive(Debug, Clone, Copy)]
+pub struct StartupChromeLayout {
+    pub scale_factor: f32,
+    pub fullscreen: bool,
+    pub files_sidebar_open: bool,
+    pub files_sidebar_width: f32,
+    pub info_panel_open: bool,
+    pub info_panel_width: f32,
+    pub zoom_mode: crate::render::ZoomMode,
+    pub smooth_scaling: bool,
+}
+
+/// RAII handle for the pre-GPU native startup paint overlay (removed once `wgpu` presents frame 1).
+pub struct StartupPaintOverlay {
+    #[cfg(windows)]
+    inner: windows::StartupPaintOverlay,
+}
+
+impl StartupPaintOverlay {
+    /// Updates panel/zoom layout used to paint the pre-GPU darkroom surface.
+    pub fn set_layout(&self, layout: StartupChromeLayout) {
+        #[cfg(windows)]
+        self.inner.set_layout(layout);
+        #[cfg(not(windows))]
+        let _ = layout;
+    }
+
+    /// Displays a decoded RGBA8 image immediately via native GDI before `wgpu` finishes booting.
+    pub fn set_preview_frame(&self, width: u32, height: u32, rgba: &[u8], repaint_now: bool) {
+        #[cfg(windows)]
+        self.inner
+            .set_preview_frame(width, height, rgba, repaint_now);
+        #[cfg(not(windows))]
+        let _ = (width, height, rgba, repaint_now);
+    }
+
+    /// Clears any displayed pre-GPU image preview.
+    pub fn clear_preview_frame(&self) {
+        #[cfg(windows)]
+        self.inner.clear_preview_frame();
+    }
+
+    /// Triggers an immediate synchronous paint before revealing the window.
+    pub fn force_paint_now(&self) {
+        #[cfg(windows)]
+        self.inner.force_paint_now();
+    }
+}
+
+/// Installs a pre-GPU darkroom paint overlay on `raw_hwnd` so the window can show immediately
+/// without flashing white while `wgpu` initializes asynchronously.
+pub fn install_startup_paint_overlay(
+    raw_hwnd: isize,
+    layout: StartupChromeLayout,
+) -> Option<StartupPaintOverlay> {
+    #[cfg(windows)]
+    {
+        windows::install_startup_paint_overlay(raw_hwnd, layout)
+            .map(|inner| StartupPaintOverlay { inner })
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (raw_hwnd, layout);
+        None
+    }
+}
+
 /// RAII handle for the single-instance IPC listener.
 pub struct SingleInstanceServer {
     #[cfg(windows)]

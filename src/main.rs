@@ -56,6 +56,8 @@ fn main() {
         None
     };
 
+    let gpu_bootstrap = app::GpuBootstrap::start();
+
     let event_loop = match EventLoop::<AppEvent>::with_user_event().build() {
         Ok(el) => el,
         Err(err) => {
@@ -69,6 +71,7 @@ fn main() {
     event_loop.set_control_flow(ControlFlow::Wait);
 
     let proxy = event_loop.create_proxy();
+    gpu_bootstrap.attach_proxy(proxy.clone());
     {
         let mut guard = ipc_bridge.lock().unwrap_or_else(|e| e.into_inner());
         guard.proxy = Some(proxy.clone());
@@ -84,6 +87,7 @@ fn main() {
         loaded_settings,
         settings_load_error,
         single_instance_server,
+        Some(gpu_bootstrap),
     );
     if let Err(err) = event_loop.run_app(&mut app) {
         platform::show_fatal_error_dialog(

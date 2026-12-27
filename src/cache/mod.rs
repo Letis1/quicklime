@@ -102,6 +102,8 @@ pub struct ImageCache {
     latest_key: Option<CacheKey>,
     color_target: OutputColorProfile,
     shared: Arc<SharedState>,
+    notify: Arc<dyn Fn() + Send + Sync>,
+    target_workers: usize,
     workers: Vec<JoinHandle<()>>,
 }
 
@@ -133,16 +135,6 @@ impl ImageCache {
         });
 
         let notify: Arc<dyn Fn() + Send + Sync> = Arc::new(on_ready);
-        let mut workers = Vec::with_capacity(worker_count);
-        for worker_idx in 0..worker_count {
-            let shared_ref = Arc::clone(&shared);
-            let notify_ref = Arc::clone(&notify);
-            let handle = std::thread::Builder::new()
-                .name(format!("quicklime-decode-{worker_idx}"))
-                .spawn(move || worker_loop(shared_ref, notify_ref))
-                .expect("failed to spawn image decode worker");
-            workers.push(handle);
-        }
 
         Self {
             entries: HashMap::new(),
@@ -153,7 +145,25 @@ impl ImageCache {
             latest_key: None,
             color_target: OutputColorProfile::srgb(),
             shared,
-            workers,
+            notify,
+            target_workers: worker_count,
+            workers: Vec::new(),
+        }
+    }
+
+    fn ensure_workers_started(&mut self) {
+        if !self.workers.is_empty() || self.target_workers == 0 {
+            return;
+        }
+        self.workers.reserve(self.target_workers);
+        for worker_idx in 0..self.target_workers {
+            let shared_ref = Arc::clone(&self.shared);
+            let notify_ref = Arc::clone(&self.notify);
+            let handle = std::thread::Builder::new()
+                .name(format!("quicklime-decode-{worker_idx}"))
+                .spawn(move || worker_loop(shared_ref, notify_ref))
+                .expect("failed to spawn image decode worker");
+            self.workers.push(handle);
         }
     }
 
@@ -298,7 +308,9 @@ impl ImageCache {
             }
         }
 
+        drop(queue);
         if added {
+            self.ensure_workers_started();
             self.shared.cv.notify_all();
         }
     }

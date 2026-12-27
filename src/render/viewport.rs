@@ -700,17 +700,22 @@ fn compute_tile_upload_spec(
     }
 }
 
+struct FilterPipelines {
+    bind_group_layout: wgpu::BindGroupLayout,
+    pipeline_f16: wgpu::RenderPipeline,
+    pipeline_srgb: wgpu::RenderPipeline,
+    uniform_h: wgpu::Buffer,
+    uniform_v: wgpu::Buffer,
+}
+
 /// Renders the active image inside the unobstructed central viewport rectangle.
 pub struct ViewportRenderer {
     pipeline: wgpu::RenderPipeline,
     bind_group_layout: wgpu::BindGroupLayout,
     mipmap_pipeline: wgpu::RenderPipeline,
     mipmap_bind_group_layout: wgpu::BindGroupLayout,
-    filter_pipeline_f16: wgpu::RenderPipeline,
-    filter_pipeline_srgb: wgpu::RenderPipeline,
-    filter_bind_group_layout: wgpu::BindGroupLayout,
-    filter_uniform_h: wgpu::Buffer,
-    filter_uniform_v: wgpu::Buffer,
+    filter_pipelines: Option<FilterPipelines>,
+    pipeline_cache: Option<wgpu::PipelineCache>,
     uniform_buffer: wgpu::Buffer,
     linear_sampler: wgpu::Sampler,
     nearest_sampler: wgpu::Sampler,
@@ -733,222 +738,159 @@ pub struct ViewportRenderer {
 }
 
 impl ViewportRenderer {
-    /// Creates the viewport render pipeline with an initial empty placeholder texture.
-    pub fn new(device: &wgpu::Device, queue: &wgpu::Queue, format: wgpu::TextureFormat) -> Self {
-        let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("viewport_shader"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("viewport.wgsl").into()),
-        });
+    /// Creates the viewport render pipeline with an initial empty placeholder texture,
+    /// using an optional `pipeline_cache` and lazy spatial-filter pipelines.
+    pub fn new(
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        format: wgpu::TextureFormat,
+        pipeline_cache: Option<wgpu::PipelineCache>,
+    ) -> Self {
+        let cache_ref = pipeline_cache.as_ref();
+        let ((bind_group_layout, pipeline), (mipmap_bind_group_layout, mipmap_pipeline)) =
+            std::thread::scope(|scope| {
+                let mipmap_handle = scope.spawn(|| {
+                    let mipmap_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                        label: Some("mipmap_shader"),
+                        source: wgpu::ShaderSource::Wgsl(include_str!("mipmap.wgsl").into()),
+                    });
+                    let mipmap_bind_group_layout =
+                        device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                            label: Some("mipmap_bind_group_layout"),
+                            entries: &[wgpu::BindGroupLayoutEntry {
+                                binding: 0,
+                                visibility: wgpu::ShaderStages::FRAGMENT,
+                                ty: wgpu::BindingType::Texture {
+                                    sample_type: wgpu::TextureSampleType::Float {
+                                        filterable: false,
+                                    },
+                                    view_dimension: wgpu::TextureViewDimension::D2,
+                                    multisampled: false,
+                                },
+                                count: None,
+                            }],
+                        });
+                    let mipmap_pipeline_layout =
+                        device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                            label: Some("mipmap_pipeline_layout"),
+                            bind_group_layouts: &[Some(&mipmap_bind_group_layout)],
+                            immediate_size: 0,
+                        });
+                    let mipmap_pipeline =
+                        device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                            label: Some("mipmap_pipeline"),
+                            layout: Some(&mipmap_pipeline_layout),
+                            vertex: wgpu::VertexState {
+                                module: &mipmap_shader,
+                                entry_point: Some("vs_mipmap"),
+                                buffers: &[],
+                                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                            },
+                            fragment: Some(wgpu::FragmentState {
+                                module: &mipmap_shader,
+                                entry_point: Some("fs_mipmap"),
+                                targets: &[Some(wgpu::ColorTargetState {
+                                    format: wgpu::TextureFormat::Rgba8UnormSrgb,
+                                    blend: Some(wgpu::BlendState::REPLACE),
+                                    write_mask: wgpu::ColorWrites::ALL,
+                                })],
+                                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                            }),
+                            primitive: wgpu::PrimitiveState::default(),
+                            depth_stencil: None,
+                            multisample: wgpu::MultisampleState::default(),
+                            multiview_mask: None,
+                            cache: cache_ref,
+                        });
+                    (mipmap_bind_group_layout, mipmap_pipeline)
+                });
 
-        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-            label: Some("viewport_bind_group_layout"),
-            entries: &[
-                wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Uniform,
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
+                let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                    label: Some("viewport_shader"),
+                    source: wgpu::ShaderSource::Wgsl(include_str!("viewport.wgsl").into()),
+                });
+
+                let bind_group_layout =
+                    device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                        label: Some("viewport_bind_group_layout"),
+                        entries: &[
+                            wgpu::BindGroupLayoutEntry {
+                                binding: 0,
+                                visibility: wgpu::ShaderStages::FRAGMENT,
+                                ty: wgpu::BindingType::Buffer {
+                                    ty: wgpu::BufferBindingType::Uniform,
+                                    has_dynamic_offset: false,
+                                    min_binding_size: None,
+                                },
+                                count: None,
+                            },
+                            wgpu::BindGroupLayoutEntry {
+                                binding: 1,
+                                visibility: wgpu::ShaderStages::FRAGMENT,
+                                ty: wgpu::BindingType::Texture {
+                                    sample_type: wgpu::TextureSampleType::Float {
+                                        filterable: true,
+                                    },
+                                    view_dimension: wgpu::TextureViewDimension::D2,
+                                    multisampled: false,
+                                },
+                                count: None,
+                            },
+                            wgpu::BindGroupLayoutEntry {
+                                binding: 2,
+                                visibility: wgpu::ShaderStages::FRAGMENT,
+                                ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                                count: None,
+                            },
+                            wgpu::BindGroupLayoutEntry {
+                                binding: 3,
+                                visibility: wgpu::ShaderStages::FRAGMENT,
+                                ty: wgpu::BindingType::Sampler(
+                                    wgpu::SamplerBindingType::NonFiltering,
+                                ),
+                                count: None,
+                            },
+                        ],
+                    });
+
+                let pipeline_layout =
+                    device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                        label: Some("viewport_pipeline_layout"),
+                        bind_group_layouts: &[Some(&bind_group_layout)],
+                        immediate_size: 0,
+                    });
+
+                let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                    label: Some("viewport_pipeline"),
+                    layout: Some(&pipeline_layout),
+                    vertex: wgpu::VertexState {
+                        module: &shader,
+                        entry_point: Some("vs_main"),
+                        buffers: &[],
+                        compilation_options: wgpu::PipelineCompilationOptions::default(),
                     },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 2,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
-                    count: None,
-                },
-                wgpu::BindGroupLayoutEntry {
-                    binding: 3,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::NonFiltering),
-                    count: None,
-                },
-            ],
-        });
+                    fragment: Some(wgpu::FragmentState {
+                        module: &shader,
+                        entry_point: Some("fs_main"),
+                        targets: &[Some(wgpu::ColorTargetState {
+                            format,
+                            blend: Some(wgpu::BlendState::REPLACE),
+                            write_mask: wgpu::ColorWrites::ALL,
+                        })],
+                        compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    }),
+                    primitive: wgpu::PrimitiveState::default(),
+                    depth_stencil: None,
+                    multisample: wgpu::MultisampleState::default(),
+                    multiview_mask: None,
+                    cache: cache_ref,
+                });
 
-        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-            label: Some("viewport_pipeline_layout"),
-            bind_group_layouts: &[Some(&bind_group_layout)],
-            immediate_size: 0,
-        });
-
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("viewport_pipeline"),
-            layout: Some(&pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                buffers: &[],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_main"),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format,
-                    blend: Some(wgpu::BlendState::REPLACE),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            }),
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
-
-        let mipmap_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("mipmap_shader"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("mipmap.wgsl").into()),
-        });
-        let mipmap_bind_group_layout =
-            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("mipmap_bind_group_layout"),
-                entries: &[wgpu::BindGroupLayoutEntry {
-                    binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
-                    ty: wgpu::BindingType::Texture {
-                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                        view_dimension: wgpu::TextureViewDimension::D2,
-                        multisampled: false,
-                    },
-                    count: None,
-                }],
+                let mipmap_res = mipmap_handle
+                    .join()
+                    .expect("mipmap pipeline builder thread panicked");
+                ((bind_group_layout, pipeline), mipmap_res)
             });
-        let mipmap_pipeline_layout =
-            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("mipmap_pipeline_layout"),
-                bind_group_layouts: &[Some(&mipmap_bind_group_layout)],
-                immediate_size: 0,
-            });
-        let mipmap_pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("mipmap_pipeline"),
-            layout: Some(&mipmap_pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &mipmap_shader,
-                entry_point: Some("vs_mipmap"),
-                buffers: &[],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            },
-            fragment: Some(wgpu::FragmentState {
-                module: &mipmap_shader,
-                entry_point: Some("fs_mipmap"),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: wgpu::TextureFormat::Rgba8UnormSrgb,
-                    blend: Some(wgpu::BlendState::REPLACE),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-            }),
-            primitive: wgpu::PrimitiveState::default(),
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            multiview_mask: None,
-            cache: None,
-        });
-
-        let filter_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("filter_shader"),
-            source: wgpu::ShaderSource::Wgsl(include_str!("filter.wgsl").into()),
-        });
-        let filter_bind_group_layout =
-            device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
-                label: Some("filter_bind_group_layout"),
-                entries: &[
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 0,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Buffer {
-                            ty: wgpu::BufferBindingType::Uniform,
-                            has_dynamic_offset: false,
-                            min_binding_size: None,
-                        },
-                        count: None,
-                    },
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 1,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Texture {
-                            sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                            view_dimension: wgpu::TextureViewDimension::D2,
-                            multisampled: false,
-                        },
-                        count: None,
-                    },
-                    wgpu::BindGroupLayoutEntry {
-                        binding: 2,
-                        visibility: wgpu::ShaderStages::FRAGMENT,
-                        ty: wgpu::BindingType::Texture {
-                            sample_type: wgpu::TextureSampleType::Float { filterable: false },
-                            view_dimension: wgpu::TextureViewDimension::D2,
-                            multisampled: false,
-                        },
-                        count: None,
-                    },
-                ],
-            });
-        let filter_pipeline_layout =
-            device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
-                label: Some("filter_pipeline_layout"),
-                bind_group_layouts: &[Some(&filter_bind_group_layout)],
-                immediate_size: 0,
-            });
-        let create_filter_pipeline = |label: &str, target_fmt: wgpu::TextureFormat| {
-            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some(label),
-                layout: Some(&filter_pipeline_layout),
-                vertex: wgpu::VertexState {
-                    module: &filter_shader,
-                    entry_point: Some("vs_filter"),
-                    buffers: &[],
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                },
-                fragment: Some(wgpu::FragmentState {
-                    module: &filter_shader,
-                    entry_point: Some("fs_filter"),
-                    targets: &[Some(wgpu::ColorTargetState {
-                        format: target_fmt,
-                        blend: Some(wgpu::BlendState::REPLACE),
-                        write_mask: wgpu::ColorWrites::ALL,
-                    })],
-                    compilation_options: wgpu::PipelineCompilationOptions::default(),
-                }),
-                primitive: wgpu::PrimitiveState::default(),
-                depth_stencil: None,
-                multisample: wgpu::MultisampleState::default(),
-                multiview_mask: None,
-                cache: None,
-            })
-        };
-        let filter_pipeline_f16 =
-            create_filter_pipeline("filter_pipeline_f16", wgpu::TextureFormat::Rgba16Float);
-        let filter_pipeline_srgb =
-            create_filter_pipeline("filter_pipeline_srgb", wgpu::TextureFormat::Rgba8UnormSrgb);
-        let filter_uniform_h = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("filter_uniforms_h"),
-            size: std::mem::size_of::<FilterUniforms>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
-        let filter_uniform_v = device.create_buffer(&wgpu::BufferDescriptor {
-            label: Some("filter_uniforms_v"),
-            size: std::mem::size_of::<FilterUniforms>() as u64,
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-            mapped_at_creation: false,
-        });
 
         let uniform_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("viewport_uniforms"),
@@ -992,11 +934,8 @@ impl ViewportRenderer {
             bind_group_layout,
             mipmap_pipeline,
             mipmap_bind_group_layout,
-            filter_pipeline_f16,
-            filter_pipeline_srgb,
-            filter_bind_group_layout,
-            filter_uniform_h,
-            filter_uniform_v,
+            filter_pipelines: None,
+            pipeline_cache,
             uniform_buffer,
             linear_sampler,
             nearest_sampler,
@@ -1016,6 +955,106 @@ impl ViewportRenderer {
             max_texture_dim_override: None,
             #[cfg(test)]
             tile_vram_budget_override: None,
+        }
+    }
+
+    fn create_filter_pipelines(
+        device: &wgpu::Device,
+        pipeline_cache: Option<&wgpu::PipelineCache>,
+    ) -> FilterPipelines {
+        let filter_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("filter_shader"),
+            source: wgpu::ShaderSource::Wgsl(include_str!("filter.wgsl").into()),
+        });
+        let bind_group_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("filter_bind_group_layout"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer {
+                        ty: wgpu::BufferBindingType::Uniform,
+                        has_dynamic_offset: false,
+                        min_binding_size: None,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 2,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("filter_pipeline_layout"),
+            bind_group_layouts: &[Some(&bind_group_layout)],
+            immediate_size: 0,
+        });
+        let create_filter_pipeline = |label: &str, target_fmt: wgpu::TextureFormat| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some(label),
+                layout: Some(&pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &filter_shader,
+                    entry_point: Some("vs_filter"),
+                    buffers: &[],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &filter_shader,
+                    entry_point: Some("fs_filter"),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: target_fmt,
+                        blend: Some(wgpu::BlendState::REPLACE),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                }),
+                primitive: wgpu::PrimitiveState::default(),
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                multiview_mask: None,
+                cache: pipeline_cache,
+            })
+        };
+        let pipeline_f16 =
+            create_filter_pipeline("filter_pipeline_f16", wgpu::TextureFormat::Rgba16Float);
+        let pipeline_srgb =
+            create_filter_pipeline("filter_pipeline_srgb", wgpu::TextureFormat::Rgba8UnormSrgb);
+        let uniform_h = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("filter_uniforms_h"),
+            size: std::mem::size_of::<FilterUniforms>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let uniform_v = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("filter_uniforms_v"),
+            size: std::mem::size_of::<FilterUniforms>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        FilterPipelines {
+            bind_group_layout,
+            pipeline_f16,
+            pipeline_srgb,
+            uniform_h,
+            uniform_v,
         }
     }
 
@@ -1810,6 +1849,10 @@ impl ViewportRenderer {
             pass.draw(0..3, 0..1);
         };
 
+        let filters = self.filter_pipelines.get_or_insert_with(|| {
+            Self::create_filter_pipelines(device, self.pipeline_cache.as_ref())
+        });
+
         match filter {
             SpatialFilter::GaussianBlur { radius } => {
                 let (half, raw_weights) = gaussian_kernel_weights(radius);
@@ -1830,16 +1873,16 @@ impl ViewportRenderer {
                     params: [0.0; 4],
                     weights,
                 };
-                queue.write_buffer(&self.filter_uniform_h, 0, bytemuck::bytes_of(&u_h));
-                queue.write_buffer(&self.filter_uniform_v, 0, bytemuck::bytes_of(&u_v));
+                queue.write_buffer(&filters.uniform_h, 0, bytemuck::bytes_of(&u_h));
+                queue.write_buffer(&filters.uniform_v, 0, bytemuck::bytes_of(&u_v));
 
                 let bg_h = device.create_bind_group(&wgpu::BindGroupDescriptor {
                     label: Some("filter_bg_h"),
-                    layout: &self.filter_bind_group_layout,
+                    layout: &filters.bind_group_layout,
                     entries: &[
                         wgpu::BindGroupEntry {
                             binding: 0,
-                            resource: self.filter_uniform_h.as_entire_binding(),
+                            resource: filters.uniform_h.as_entire_binding(),
                         },
                         wgpu::BindGroupEntry {
                             binding: 1,
@@ -1853,11 +1896,11 @@ impl ViewportRenderer {
                 });
                 let bg_v = device.create_bind_group(&wgpu::BindGroupDescriptor {
                     label: Some("filter_bg_v"),
-                    layout: &self.filter_bind_group_layout,
+                    layout: &filters.bind_group_layout,
                     entries: &[
                         wgpu::BindGroupEntry {
                             binding: 0,
-                            resource: self.filter_uniform_v.as_entire_binding(),
+                            resource: filters.uniform_v.as_entire_binding(),
                         },
                         wgpu::BindGroupEntry {
                             binding: 1,
@@ -1871,14 +1914,14 @@ impl ViewportRenderer {
                 });
                 run_pass(
                     encoder,
-                    &self.filter_pipeline_f16,
+                    &filters.pipeline_f16,
                     &temp_view,
                     &bg_h,
                     "filter_blur_h_pass",
                 );
                 run_pass(
                     encoder,
-                    &self.filter_pipeline_srgb,
+                    &filters.pipeline_srgb,
                     &out_mip0,
                     &bg_v,
                     "filter_blur_v_pass",
@@ -1907,16 +1950,16 @@ impl ViewportRenderer {
                     params: [amount / 100.0, f32::from(threshold) / 255.0, 0.0, 0.0],
                     weights,
                 };
-                queue.write_buffer(&self.filter_uniform_h, 0, bytemuck::bytes_of(&u_h));
-                queue.write_buffer(&self.filter_uniform_v, 0, bytemuck::bytes_of(&u_v));
+                queue.write_buffer(&filters.uniform_h, 0, bytemuck::bytes_of(&u_h));
+                queue.write_buffer(&filters.uniform_v, 0, bytemuck::bytes_of(&u_v));
 
                 let bg_h = device.create_bind_group(&wgpu::BindGroupDescriptor {
                     label: Some("filter_usm_bg_h"),
-                    layout: &self.filter_bind_group_layout,
+                    layout: &filters.bind_group_layout,
                     entries: &[
                         wgpu::BindGroupEntry {
                             binding: 0,
-                            resource: self.filter_uniform_h.as_entire_binding(),
+                            resource: filters.uniform_h.as_entire_binding(),
                         },
                         wgpu::BindGroupEntry {
                             binding: 1,
@@ -1930,11 +1973,11 @@ impl ViewportRenderer {
                 });
                 let bg_v = device.create_bind_group(&wgpu::BindGroupDescriptor {
                     label: Some("filter_usm_bg_v"),
-                    layout: &self.filter_bind_group_layout,
+                    layout: &filters.bind_group_layout,
                     entries: &[
                         wgpu::BindGroupEntry {
                             binding: 0,
-                            resource: self.filter_uniform_v.as_entire_binding(),
+                            resource: filters.uniform_v.as_entire_binding(),
                         },
                         wgpu::BindGroupEntry {
                             binding: 1,
@@ -1948,14 +1991,14 @@ impl ViewportRenderer {
                 });
                 run_pass(
                     encoder,
-                    &self.filter_pipeline_f16,
+                    &filters.pipeline_f16,
                     &temp_view,
                     &bg_h,
                     "filter_usm_h_pass",
                 );
                 run_pass(
                     encoder,
-                    &self.filter_pipeline_srgb,
+                    &filters.pipeline_srgb,
                     &out_mip0,
                     &bg_v,
                     "filter_usm_v_pass",
@@ -1974,14 +2017,14 @@ impl ViewportRenderer {
                     params: [strength, blend / 100.0, 0.0, 0.0],
                     weights: [[0.0; 4]; 8],
                 };
-                queue.write_buffer(&self.filter_uniform_v, 0, bytemuck::bytes_of(&u));
+                queue.write_buffer(&filters.uniform_v, 0, bytemuck::bytes_of(&u));
                 let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
                     label: Some("filter_edge_bg"),
-                    layout: &self.filter_bind_group_layout,
+                    layout: &filters.bind_group_layout,
                     entries: &[
                         wgpu::BindGroupEntry {
                             binding: 0,
-                            resource: self.filter_uniform_v.as_entire_binding(),
+                            resource: filters.uniform_v.as_entire_binding(),
                         },
                         wgpu::BindGroupEntry {
                             binding: 1,
@@ -1995,7 +2038,7 @@ impl ViewportRenderer {
                 });
                 run_pass(
                     encoder,
-                    &self.filter_pipeline_srgb,
+                    &filters.pipeline_srgb,
                     &out_mip0,
                     &bg,
                     "filter_edge_pass",
@@ -2015,14 +2058,14 @@ impl ViewportRenderer {
                     params: [strength, rad.cos(), rad.sin(), blend / 100.0],
                     weights: [[0.0; 4]; 8],
                 };
-                queue.write_buffer(&self.filter_uniform_v, 0, bytemuck::bytes_of(&u));
+                queue.write_buffer(&filters.uniform_v, 0, bytemuck::bytes_of(&u));
                 let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
                     label: Some("filter_emboss_bg"),
-                    layout: &self.filter_bind_group_layout,
+                    layout: &filters.bind_group_layout,
                     entries: &[
                         wgpu::BindGroupEntry {
                             binding: 0,
-                            resource: self.filter_uniform_v.as_entire_binding(),
+                            resource: filters.uniform_v.as_entire_binding(),
                         },
                         wgpu::BindGroupEntry {
                             binding: 1,
@@ -2036,7 +2079,7 @@ impl ViewportRenderer {
                 });
                 run_pass(
                     encoder,
-                    &self.filter_pipeline_srgb,
+                    &filters.pipeline_srgb,
                     &out_mip0,
                     &bg,
                     "filter_emboss_pass",

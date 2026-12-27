@@ -34,6 +34,12 @@ fn main() {
 
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
         embed_windows_resources(&version);
+        if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+            for dll in ["mfplat.dll", "winspool.drv", "mscms.dll"] {
+                println!("cargo:rustc-link-arg=/DELAYLOAD:{dll}");
+            }
+            println!("cargo:rustc-link-lib=delayimp");
+        }
     }
 }
 

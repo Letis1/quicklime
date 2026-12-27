@@ -1230,6 +1230,535 @@ pub fn set_window_cloaked(raw_hwnd: isize, cloaked: bool) -> bool {
     .is_ok()
 }
 
+/// Applies dark titlebar styling matching Quicklime's chrome before the window becomes visible.
+pub fn apply_dark_window_chrome(raw_hwnd: isize) {
+    use windows::Win32::Graphics::Dwm::{
+        DWMWA_CAPTION_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute,
+    };
+
+    let hwnd = HWND(raw_hwnd as *mut std::ffi::c_void);
+    let dark = BOOL::from(true);
+    let _ = unsafe {
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            std::ptr::from_ref(&dark).cast(),
+            std::mem::size_of::<BOOL>() as u32,
+        )
+    };
+    // Match `CHROME_BG` (#1A1C21) as Win32 COLORREF (0x00BBGGRR).
+    let caption_color: u32 = 0x0021_1C1A;
+    let _ = unsafe {
+        DwmSetWindowAttribute(
+            hwnd,
+            DWMWA_CAPTION_COLOR,
+            std::ptr::from_ref(&caption_color).cast(),
+            std::mem::size_of::<u32>() as u32,
+        )
+    };
+}
+
+const STARTUP_PAINT_SUBCLASS_ID: usize = 0x514C_5350;
+const STARTUP_PREVIEW_MAX_DIM: u32 = 2048;
+
+struct StartupPreviewBitmap {
+    orig_width: u32,
+    orig_height: u32,
+    bmp_width: u32,
+    bmp_height: u32,
+    bgra: Vec<u8>,
+}
+
+struct StartupPaintData {
+    layout: super::StartupChromeLayout,
+    preview: Option<StartupPreviewBitmap>,
+}
+
+struct StartupPaintState {
+    removed: std::sync::atomic::AtomicBool,
+    data: Mutex<StartupPaintData>,
+}
+
+pub struct StartupPaintOverlay {
+    hwnd: HWND,
+    state: Arc<StartupPaintState>,
+}
+
+impl StartupPaintOverlay {
+    pub fn set_layout(&self, layout: super::StartupChromeLayout) {
+        if self
+            .state
+            .removed
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return;
+        }
+        if let Ok(mut guard) = self.state.data.lock() {
+            guard.layout = layout;
+        }
+        self.invalidate();
+    }
+
+    pub fn set_preview_frame(&self, width: u32, height: u32, rgba: &[u8], repaint_now: bool) {
+        if self
+            .state
+            .removed
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return;
+        }
+        let Some(bmp) = build_startup_preview_bitmap(width, height, rgba) else {
+            return;
+        };
+        if let Ok(mut guard) = self.state.data.lock() {
+            guard.preview = Some(bmp);
+        }
+        if repaint_now {
+            self.force_paint_now();
+        }
+    }
+
+    pub fn clear_preview_frame(&self) {
+        if self
+            .state
+            .removed
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            return;
+        }
+        if let Ok(mut guard) = self.state.data.lock() {
+            guard.preview = None;
+        }
+        self.invalidate();
+    }
+
+    pub fn invalidate(&self) {
+        use windows::Win32::Graphics::Gdi::InvalidateRect;
+        if !self
+            .state
+            .removed
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            let _ = unsafe { InvalidateRect(Some(self.hwnd), None, false) };
+        }
+    }
+
+    pub fn force_paint_now(&self) {
+        use windows::Win32::Graphics::Gdi::{InvalidateRect, UpdateWindow};
+        if !self
+            .state
+            .removed
+            .load(std::sync::atomic::Ordering::Acquire)
+        {
+            let _ = unsafe { InvalidateRect(Some(self.hwnd), None, false) };
+            let _ = unsafe { UpdateWindow(self.hwnd) };
+        }
+    }
+}
+
+impl Drop for StartupPaintOverlay {
+    fn drop(&mut self) {
+        use std::sync::atomic::Ordering;
+        use windows::Win32::UI::Shell::RemoveWindowSubclass;
+
+        if !self.state.removed.swap(true, Ordering::AcqRel) {
+            let raw_ptr = Arc::as_ptr(&self.state);
+            let _ = unsafe {
+                RemoveWindowSubclass(
+                    self.hwnd,
+                    Some(startup_paint_subclass_proc),
+                    STARTUP_PAINT_SUBCLASS_ID,
+                )
+            };
+            unsafe { drop(Arc::from_raw(raw_ptr)) };
+        }
+    }
+}
+
+pub fn install_startup_paint_overlay(
+    raw_hwnd: isize,
+    layout: super::StartupChromeLayout,
+) -> Option<StartupPaintOverlay> {
+    use std::sync::atomic::AtomicBool;
+    use windows::Win32::UI::Shell::SetWindowSubclass;
+
+    let hwnd = HWND(raw_hwnd as *mut std::ffi::c_void);
+    let state = Arc::new(StartupPaintState {
+        removed: AtomicBool::new(false),
+        data: Mutex::new(StartupPaintData {
+            layout,
+            preview: None,
+        }),
+    });
+    let raw_ptr = Arc::into_raw(Arc::clone(&state)) as usize;
+    let ok = unsafe {
+        SetWindowSubclass(
+            hwnd,
+            Some(startup_paint_subclass_proc),
+            STARTUP_PAINT_SUBCLASS_ID,
+            raw_ptr,
+        )
+    }
+    .as_bool();
+    if ok {
+        Some(StartupPaintOverlay { hwnd, state })
+    } else {
+        unsafe { drop(Arc::from_raw(raw_ptr as *const StartupPaintState)) };
+        None
+    }
+}
+
+fn build_startup_preview_bitmap(
+    width: u32,
+    height: u32,
+    rgba: &[u8],
+) -> Option<StartupPreviewBitmap> {
+    let expected = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|px| px.checked_mul(4))?;
+    if width == 0 || height == 0 || rgba.len() != expected {
+        return None;
+    }
+
+    let (bmp_w, bmp_h) =
+        crate::render::viewport::fit_texture_dimensions(width, height, STARTUP_PREVIEW_MAX_DIM);
+    let owned_scaled;
+    let src_rgba: &[u8] = if (bmp_w, bmp_h) == (width, height) {
+        rgba
+    } else {
+        owned_scaled = crate::render::viewport::downscale_rgba_premultiplied(
+            width, height, rgba, bmp_w, bmp_h,
+        );
+        &owned_scaled
+    };
+
+    let w = bmp_w as usize;
+    let h = bmp_h as usize;
+    let mut bgra = vec![0u8; w * h * 4];
+    for y in 0..h {
+        let row_off = y * w * 4;
+        let src_row = &src_rgba[row_off..row_off + w * 4];
+        let dst_row = &mut bgra[row_off..row_off + w * 4];
+        let tile_y = y / 10;
+        for (x, (src_px, dst_px)) in src_row
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(dst_row.as_chunks_mut::<4>().0.iter_mut())
+            .enumerate()
+        {
+            let a = src_px[3];
+            if a == 255 {
+                *dst_px = [src_px[2], src_px[1], src_px[0], 255];
+            } else {
+                let even = ((x / 10) + tile_y) & 1 == 0;
+                let (bg_r, bg_g, bg_b) = if even {
+                    (30u16, 32, 37)
+                } else {
+                    (38u16, 40, 46)
+                };
+                let a16 = u16::from(a);
+                let inv = 255 - a16;
+                let r = ((u16::from(src_px[0]) * a16 + bg_r * inv + 127) / 255) as u8;
+                let g = ((u16::from(src_px[1]) * a16 + bg_g * inv + 127) / 255) as u8;
+                let b = ((u16::from(src_px[2]) * a16 + bg_b * inv + 127) / 255) as u8;
+                *dst_px = [b, g, r, 255];
+            }
+        }
+    }
+
+    Some(StartupPreviewBitmap {
+        orig_width: width,
+        orig_height: height,
+        bmp_width: bmp_w,
+        bmp_height: bmp_h,
+        bgra,
+    })
+}
+
+fn paint_startup_surface(hwnd: HWND, state: &StartupPaintState) {
+    use windows::Win32::Foundation::{COLORREF, RECT};
+    use windows::Win32::Graphics::Gdi::{
+        BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BeginPaint, BitBlt, COLORONCOLOR,
+        CreateCompatibleBitmap, CreateCompatibleDC, CreateSolidBrush, DIB_RGB_COLORS, DeleteDC,
+        DeleteObject, EndPaint, FillRect, HALFTONE, HBRUSH, IntersectClipRect, PAINTSTRUCT,
+        SRCCOPY, SelectObject, SetBrushOrgEx, SetStretchBltMode, StretchDIBits,
+    };
+    use windows::Win32::UI::WindowsAndMessaging::GetClientRect;
+
+    let mut ps = PAINTSTRUCT::default();
+    let hdc = unsafe { BeginPaint(hwnd, &mut ps) };
+    if hdc.is_invalid() {
+        return;
+    }
+
+    let mut client = RECT::default();
+    if unsafe { GetClientRect(hwnd, &mut client) }.is_err() {
+        let _ = unsafe { EndPaint(hwnd, &ps) };
+        return;
+    }
+    let width = client.right - client.left;
+    let height = client.bottom - client.top;
+    if width <= 0 || height <= 0 {
+        let _ = unsafe { EndPaint(hwnd, &ps) };
+        return;
+    }
+
+    let mem_dc = unsafe { CreateCompatibleDC(Some(hdc)) };
+    let mem_bmp = if !mem_dc.is_invalid() {
+        unsafe { CreateCompatibleBitmap(hdc, width, height) }
+    } else {
+        Default::default()
+    };
+    let use_double_buffer = !mem_dc.is_invalid() && !mem_bmp.is_invalid();
+    let old_bmp = if use_double_buffer {
+        unsafe { SelectObject(mem_dc, mem_bmp.into()) }
+    } else {
+        Default::default()
+    };
+    let draw_dc = if use_double_buffer { mem_dc } else { hdc };
+
+    let fill_solid = |dc, rect: RECT, colorref: u32| {
+        if rect.right <= rect.left || rect.bottom <= rect.top {
+            return;
+        }
+        let brush: HBRUSH = unsafe { CreateSolidBrush(COLORREF(colorref)) };
+        if !brush.is_invalid() {
+            let _ = unsafe { FillRect(dc, &rect, brush) };
+            let _ = unsafe { DeleteObject(brush.into()) };
+        }
+    };
+
+    // Match Quicklime's darkroom palette (`VIEWPORT_BG` #16171A, `CHROME_BG` #1A1C21, `BORDER_SUBTLE` #2A2E38).
+    const VIEWPORT_BG: u32 = 0x001A_1716;
+    const CHROME_BG: u32 = 0x0021_1C1A;
+    const BORDER_SUBTLE: u32 = 0x0038_2E2A;
+
+    fill_solid(draw_dc, client, VIEWPORT_BG);
+
+    if let Ok(guard) = state.data.lock() {
+        let layout = guard.layout;
+        let scale = layout.scale_factor.clamp(0.5, 4.0);
+        let border_px = (1.0 * scale).round().max(1.0) as i32;
+
+        let (top_h, bot_top, mut vp_left, mut vp_right) = if layout.fullscreen {
+            (0i32, height, 0i32, width)
+        } else {
+            let top_h = (40.0 * scale).round().min(height as f32) as i32;
+            let bot_h = (32.0 * scale).round().min((height - top_h).max(0) as f32) as i32;
+            let bot_top = (height - bot_h).max(top_h);
+
+            // Top toolbar & bottom status bar placeholders.
+            fill_solid(
+                draw_dc,
+                RECT {
+                    left: 0,
+                    top: 0,
+                    right: width,
+                    bottom: top_h,
+                },
+                CHROME_BG,
+            );
+            fill_solid(
+                draw_dc,
+                RECT {
+                    left: 0,
+                    top: (top_h - border_px).max(0),
+                    right: width,
+                    bottom: top_h,
+                },
+                BORDER_SUBTLE,
+            );
+
+            fill_solid(
+                draw_dc,
+                RECT {
+                    left: 0,
+                    top: bot_top,
+                    right: width,
+                    bottom: height,
+                },
+                CHROME_BG,
+            );
+            fill_solid(
+                draw_dc,
+                RECT {
+                    left: 0,
+                    top: bot_top,
+                    right: width,
+                    bottom: (bot_top + border_px).min(height),
+                },
+                BORDER_SUBTLE,
+            );
+
+            (top_h, bot_top, 0i32, width)
+        };
+        if !layout.fullscreen && layout.files_sidebar_open {
+            let left_w = (layout.files_sidebar_width * scale)
+                .round()
+                .min((width / 2) as f32) as i32;
+            fill_solid(
+                draw_dc,
+                RECT {
+                    left: 0,
+                    top: top_h,
+                    right: left_w,
+                    bottom: bot_top,
+                },
+                CHROME_BG,
+            );
+            fill_solid(
+                draw_dc,
+                RECT {
+                    left: (left_w - border_px).max(0),
+                    top: top_h,
+                    right: left_w,
+                    bottom: bot_top,
+                },
+                BORDER_SUBTLE,
+            );
+            vp_left = left_w;
+        }
+        if !layout.fullscreen && layout.info_panel_open {
+            let right_w = (layout.info_panel_width * scale)
+                .round()
+                .min(((width - vp_left) / 2).max(0) as f32) as i32;
+            let right_x = (width - right_w).max(vp_left);
+            fill_solid(
+                draw_dc,
+                RECT {
+                    left: right_x,
+                    top: top_h,
+                    right: width,
+                    bottom: bot_top,
+                },
+                CHROME_BG,
+            );
+            fill_solid(
+                draw_dc,
+                RECT {
+                    left: right_x,
+                    top: top_h,
+                    right: (right_x + border_px).min(width),
+                    bottom: bot_top,
+                },
+                BORDER_SUBTLE,
+            );
+            vp_right = right_x;
+        }
+
+        let vp_w = (vp_right - vp_left).max(0) as u32;
+        let vp_h = (bot_top - top_h).max(0) as u32;
+        if let Some(bmp) = &guard.preview
+            && vp_w > 0
+            && vp_h > 0
+        {
+            let zoom = crate::render::compute_effective_zoom_padded(
+                layout.zoom_mode,
+                [bmp.orig_width, bmp.orig_height],
+                [vp_w, vp_h],
+                0.0,
+            );
+            let scaled_w = (bmp.orig_width as f32 * zoom).max(1.0);
+            let scaled_h = (bmp.orig_height as f32 * zoom).max(1.0);
+            let raw_left = vp_left as f32 + (vp_w as f32 - scaled_w) * 0.5;
+            let raw_top = top_h as f32 + (vp_h as f32 - scaled_h) * 0.5;
+            let dst_x = (raw_left + 0.5).floor() as i32;
+            let dst_y = (raw_top + 0.5).floor() as i32;
+            let dst_w = scaled_w.round().max(1.0) as i32;
+            let dst_h = scaled_h.round().max(1.0) as i32;
+
+            let bmi = BITMAPINFO {
+                bmiHeader: BITMAPINFOHEADER {
+                    biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+                    biWidth: bmp.bmp_width as i32,
+                    biHeight: -(bmp.bmp_height as i32),
+                    biPlanes: 1,
+                    biBitCount: 32,
+                    biCompression: BI_RGB.0,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+
+            unsafe {
+                let _ = IntersectClipRect(draw_dc, vp_left, top_h, vp_right, bot_top);
+                let mode = if layout.smooth_scaling {
+                    HALFTONE
+                } else {
+                    COLORONCOLOR
+                };
+                let _ = SetStretchBltMode(draw_dc, mode);
+                let _ = SetBrushOrgEx(draw_dc, 0, 0, None);
+                let _ = StretchDIBits(
+                    draw_dc,
+                    dst_x,
+                    dst_y,
+                    dst_w,
+                    dst_h,
+                    0,
+                    0,
+                    bmp.bmp_width as i32,
+                    bmp.bmp_height as i32,
+                    Some(bmp.bgra.as_ptr().cast()),
+                    &bmi,
+                    DIB_RGB_COLORS,
+                    SRCCOPY,
+                );
+            }
+        }
+    }
+
+    if use_double_buffer {
+        let _ = unsafe { BitBlt(hdc, 0, 0, width, height, Some(mem_dc), 0, 0, SRCCOPY) };
+        let _ = unsafe { SelectObject(mem_dc, old_bmp) };
+    }
+    if !mem_bmp.is_invalid() {
+        let _ = unsafe { DeleteObject(mem_bmp.into()) };
+    }
+    if !mem_dc.is_invalid() {
+        let _ = unsafe { DeleteDC(mem_dc) };
+    }
+    let _ = unsafe { EndPaint(hwnd, &ps) };
+}
+
+unsafe extern "system" fn startup_paint_subclass_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+    uid: usize,
+    dwrefdata: usize,
+) -> LRESULT {
+    use std::sync::atomic::Ordering;
+    use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass};
+    use windows::Win32::UI::WindowsAndMessaging::{WM_ERASEBKGND, WM_PAINT};
+
+    if dwrefdata != 0 {
+        let state_ptr = dwrefdata as *const StartupPaintState;
+        if msg == WM_NCDESTROY {
+            let state = unsafe { &*state_ptr };
+            if !state.removed.swap(true, Ordering::AcqRel) {
+                let _ =
+                    unsafe { RemoveWindowSubclass(hwnd, Some(startup_paint_subclass_proc), uid) };
+                unsafe { drop(Arc::from_raw(state_ptr)) };
+            }
+            return unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) };
+        }
+        let state = unsafe { &*state_ptr };
+        if !state.removed.load(Ordering::Acquire) {
+            if msg == WM_ERASEBKGND {
+                return LRESULT(1);
+            }
+            if msg == WM_PAINT {
+                paint_startup_surface(hwnd, state);
+                return LRESULT(0);
+            }
+        }
+    }
+    unsafe { DefSubclassProc(hwnd, msg, wparam, lparam) }
+}
+
 const TOUCHPAD_PINCH_SUBCLASS_ID: usize = 0x514C_5054;
 
 struct TouchpadPinchState {
@@ -3002,5 +3531,20 @@ mod tests {
 
         drop(primary);
         assert!(super::single_instance_window(&unique_name).is_none());
+    }
+
+    #[test]
+    fn startup_preview_bitmap_converts_rgba_to_bgra_and_rejects_bad_lengths() {
+        assert!(super::build_startup_preview_bitmap(0, 1, &[]).is_none());
+        assert!(super::build_startup_preview_bitmap(2, 2, &[0u8; 4]).is_none());
+
+        // Pixel 0: opaque red (200, 40, 10, 255) -> BGRA [10, 40, 200, 255]
+        // Pixel 1: fully transparent (255, 0, 0, 0) -> composited onto dark checkerboard cell (30, 32, 37)
+        let rgba = [200, 40, 10, 255, 255, 0, 0, 0];
+        let bmp = super::build_startup_preview_bitmap(2, 1, &rgba).expect("valid preview bitmap");
+        assert_eq!((bmp.orig_width, bmp.orig_height), (2, 1));
+        assert_eq!((bmp.bmp_width, bmp.bmp_height), (2, 1));
+        assert_eq!(&bmp.bgra[0..4], &[10, 40, 200, 255]);
+        assert_eq!(&bmp.bgra[4..8], &[37, 32, 30, 255]);
     }
 }

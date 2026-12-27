@@ -53,6 +53,30 @@ impl AnimPlayback {
         }
     }
 
+    pub(super) fn reset_for_image_deferred(frame_count: usize, is_multi_page: bool) -> Self {
+        if frame_count > 1 && !is_multi_page {
+            Self {
+                frame_index: 0,
+                playing: true,
+                loops_done: 0,
+                completed: false,
+                next_frame_at: None,
+            }
+        } else {
+            Self::default()
+        }
+    }
+
+    pub(super) fn start_clock(&mut self, now: Instant, delay: Duration) -> Option<Instant> {
+        if self.playing {
+            let deadline = now + delay;
+            self.next_frame_at = Some(deadline);
+            Some(deadline)
+        } else {
+            None
+        }
+    }
+
     pub(super) fn tick(
         &mut self,
         now: Instant,
@@ -263,6 +287,7 @@ impl QuicklimeApp {
         self.ui_state.expanded_metadata_keys.clear();
         self.sync_edit_ui_state();
         self.sync_anim_seeking_ui();
+        self.sync_startup_overlay_preview();
     }
 
     pub(super) fn take_video_players_for_path(&mut self, target_path: &Path) -> Vec<VideoPlayer> {
@@ -458,6 +483,9 @@ impl QuicklimeApp {
             }
             self.ui_state.image_dimensions = Some((frame.width, frame.height));
             self.media.active_displayed_frame = Some(frame);
+            if self.gpu.is_none() {
+                self.sync_startup_overlay_preview();
+            }
             self.sync_camera_transform();
             if let Some((tw, th)) = downscaled_notice
                 && self.ui_state.loading
@@ -497,6 +525,8 @@ impl QuicklimeApp {
                 self.ui_state.image_dimensions = None;
                 if let Some(gpu) = &mut self.gpu {
                     gpu.frame_renderer.viewport_mut().clear_image();
+                } else {
+                    self.sync_startup_overlay_preview();
                 }
                 match snap.error_kind {
                     Some(VideoErrorKind::PasswordRequired) => {
@@ -736,9 +766,16 @@ impl QuicklimeApp {
         }
 
         let total_frames = img.frame_count();
-        let now = Instant::now();
-        self.media.anim =
-            AnimPlayback::reset_for_image(total_frames, frame.delay, img.is_multi_page, now);
+        self.media.anim = if self.startup.first_gpu_frame_presented {
+            AnimPlayback::reset_for_image(
+                total_frames,
+                frame.delay,
+                img.is_multi_page,
+                Instant::now(),
+            )
+        } else {
+            AnimPlayback::reset_for_image_deferred(total_frames, img.is_multi_page)
+        };
         self.media.active_displayed_frame = Some(Arc::clone(&frame));
 
         if let Some(spec) = img.stream.clone() {
@@ -791,6 +828,59 @@ impl QuicklimeApp {
 
         self.media.active_image = Some(img);
         self.sync_edit_ui_state();
+        self.sync_camera_transform();
+        if self.gpu.is_none() {
+            self.sync_startup_overlay_preview();
+        }
+    }
+
+    pub(super) fn sync_active_media_to_gpu(&mut self) {
+        let Some(frame) = self.media.active_displayed_frame.clone() else {
+            return;
+        };
+        let is_video = self.media.video_player.is_some();
+        let overview = if is_video {
+            None
+        } else {
+            reusable_overview_for_frame(
+                self.media.active_image.as_deref(),
+                &frame,
+                self.edit.has_unsaved_edits(),
+            )
+        };
+        let Some(gpu) = &mut self.gpu else {
+            return;
+        };
+        let upload_res = if is_video {
+            gpu.frame_renderer.viewport_mut().update_video_frame(
+                &gpu.device,
+                &gpu.queue,
+                frame.width,
+                frame.height,
+                &frame.rgba,
+            )
+        } else {
+            gpu.frame_renderer.viewport_mut().set_image_frame(
+                &gpu.device,
+                &gpu.queue,
+                frame,
+                overview,
+            )
+        };
+        match upload_res {
+            Ok(Some((tw, th))) => {
+                self.ui_state.show_toast(
+                    format!("Scaled to {tw}×{th} to fit GPU texture limit"),
+                    Duration::from_secs(3),
+                );
+            }
+            Ok(None) => {}
+            Err(err) => {
+                self.ui_state.loading = false;
+                self.ui_state.error_title = Some("Unable to display image".to_owned());
+                self.ui_state.error_message = Some(err);
+            }
+        }
         self.sync_camera_transform();
     }
 
@@ -903,6 +993,9 @@ impl QuicklimeApp {
         self.ui_state.image_dimensions = Some(dims);
         self.ui_state.anim_frame_index = frame_index;
         self.media.active_displayed_frame = Some(frame);
+        if self.gpu.is_none() {
+            self.sync_startup_overlay_preview();
+        }
         self.sync_camera_transform();
     }
 
@@ -927,7 +1020,8 @@ impl QuicklimeApp {
     }
 
     pub(super) fn advance_animation_if_due(&mut self, now: Instant) -> AnimTick {
-        if !self.media.anim.playing {
+        if !self.media.anim.playing || self.gpu.is_none() || !self.startup.first_gpu_frame_presented
+        {
             return AnimTick {
                 frame_changed: false,
                 playback_changed: false,
@@ -1070,13 +1164,30 @@ impl QuicklimeApp {
     }
 }
 
+fn reusable_overview_for_frame(
+    active_image: Option<&DecodedImage>,
+    displayed_frame: &Arc<DecodedFrame>,
+    has_unsaved_edits: bool,
+) -> Option<Arc<DecodedFrame>> {
+    if has_unsaved_edits {
+        return None;
+    }
+    let img = active_image?;
+    let first = img.frames.first()?;
+    if Arc::ptr_eq(first, displayed_frame) {
+        img.overview.clone()
+    } else {
+        None
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
     use std::time::{Duration, Instant};
 
-    use super::{AnimPlayback, exceeds_autoplay_limit};
-    use crate::codec::{DecodedFrame, LoopCount};
+    use super::{AnimPlayback, exceeds_autoplay_limit, reusable_overview_for_frame};
+    use crate::codec::{DecodedFrame, DecodedImage, ImageMetadata, LoopCount, OutputColorProfile};
 
     #[test]
     fn autoplay_allows_files_at_the_limit_and_unlimited_playback() {
@@ -1084,6 +1195,95 @@ mod tests {
         assert!(exceeds_autoplay_limit(size + 1, 500));
         assert!(!exceeds_autoplay_limit(size, 500));
         assert!(!exceeds_autoplay_limit(size, 0));
+    }
+
+    #[test]
+    fn deferred_animation_waits_for_clock_start() {
+        let t0 = Instant::now();
+        let frames = [
+            Arc::new(DecodedFrame {
+                width: 1,
+                height: 1,
+                rgba: vec![0; 4],
+                delay: Duration::from_millis(50),
+            }),
+            Arc::new(DecodedFrame {
+                width: 1,
+                height: 1,
+                rgba: vec![0; 4],
+                delay: Duration::from_millis(50),
+            }),
+        ];
+        let mut anim = AnimPlayback::reset_for_image_deferred(frames.len(), false);
+        assert!(anim.playing);
+
+        let before_present = anim.tick(t0 + Duration::from_secs(5), &frames, LoopCount::Finite(1));
+        assert!(!before_present.frame_changed);
+        assert!(!before_present.playback_changed);
+        assert_eq!(before_present.next_deadline, None);
+        assert_eq!(anim.frame_index, 0);
+        assert!(!anim.completed);
+
+        let present_at = t0 + Duration::from_secs(5);
+        assert_eq!(
+            anim.start_clock(present_at, frames[0].delay),
+            Some(present_at + frames[0].delay)
+        );
+        let too_soon = anim.tick(
+            present_at + Duration::from_millis(25),
+            &frames,
+            LoopCount::Finite(1),
+        );
+        assert!(!too_soon.frame_changed);
+        assert_eq!(anim.frame_index, 0);
+
+        let after_delay = anim.tick(
+            present_at + Duration::from_millis(50),
+            &frames,
+            LoopCount::Finite(1),
+        );
+        assert!(after_delay.frame_changed);
+        assert_eq!(anim.frame_index, 1);
+    }
+
+    #[test]
+    fn reusable_overview_requires_unedited_original_frame_zero() {
+        let frame0 = Arc::new(DecodedFrame {
+            width: 4,
+            height: 4,
+            rgba: vec![0; 64],
+            delay: Duration::ZERO,
+        });
+        let edited = Arc::new(DecodedFrame {
+            width: 4,
+            height: 4,
+            rgba: vec![255; 64],
+            delay: Duration::ZERO,
+        });
+        let overview = Arc::new(DecodedFrame {
+            width: 2,
+            height: 2,
+            rgba: vec![1; 16],
+            delay: Duration::ZERO,
+        });
+        let img = DecodedImage {
+            frames: vec![Arc::clone(&frame0)],
+            overview: Some(Arc::clone(&overview)),
+            stream: None,
+            loop_count: LoopCount::Infinite,
+            is_multi_page: false,
+            truncated_frames: false,
+            format_name: "PNG",
+            metadata: ImageMetadata::default(),
+            color_target: OutputColorProfile::srgb(),
+            svg: None,
+        };
+
+        let reused = reusable_overview_for_frame(Some(&img), &frame0, false);
+        assert!(reused.is_some_and(|ov| Arc::ptr_eq(&ov, &overview)));
+        assert!(reusable_overview_for_frame(Some(&img), &frame0, true).is_none());
+        assert!(reusable_overview_for_frame(Some(&img), &edited, false).is_none());
+        assert!(reusable_overview_for_frame(Some(&img), &edited, true).is_none());
     }
 
     #[test]

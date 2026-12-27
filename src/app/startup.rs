@@ -1,16 +1,16 @@
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Condvar, Mutex};
-use std::time::{Duration, Instant};
+use std::sync::{Arc, Condvar, Mutex, Weak};
 
 use crate::cache::cache_key_for;
-use crate::codec::DecodedImage;
+use crate::codec::{DecodedFrame, DecodedImage};
 use crate::platform;
 use crate::source::{
     EntryRevision, ImageSource, is_archive_path, is_video_path, normalized_path_id,
 };
 use crate::ui;
 
+use super::gpu::{GpuBootstrap, PrewarmedGpu};
 use super::{AppEvent, QuicklimeApp, absolutize_path};
 
 pub(super) struct StartupFastDecode {
@@ -20,7 +20,20 @@ pub(super) struct StartupFastDecode {
     result: Result<Arc<DecodedImage>, String>,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum OverlayPreviewAction {
+    Skip,
+    Set,
+    Clear,
+}
+
 pub(super) struct StartupState {
+    pub(super) gpu_bootstrap: Option<GpuBootstrap>,
+    pub(super) pending_gpu: Option<Result<PrewarmedGpu, String>>,
+    pub(super) paint_overlay: Option<platform::StartupPaintOverlay>,
+    pub(super) last_overlay_frame: Option<Weak<DecodedFrame>>,
+    pub(super) window_revealed: bool,
+    pub(super) first_gpu_frame_presented: bool,
     pub(super) pending_fallback_fonts: Arc<Mutex<Option<ui::LoadedFallbackFonts>>>,
     pub(super) fast_decode: Arc<(Mutex<Option<StartupFastDecode>>, Condvar)>,
     pub(super) fast_in_flight: Arc<AtomicBool>,
@@ -29,13 +42,49 @@ pub(super) struct StartupState {
 }
 
 impl StartupState {
-    pub(super) fn new(pending_fallback_fonts: Arc<Mutex<Option<ui::LoadedFallbackFonts>>>) -> Self {
+    pub(super) fn new(
+        pending_fallback_fonts: Arc<Mutex<Option<ui::LoadedFallbackFonts>>>,
+        gpu_bootstrap: Option<GpuBootstrap>,
+    ) -> Self {
         Self {
+            gpu_bootstrap,
+            pending_gpu: None,
+            paint_overlay: None,
+            last_overlay_frame: None,
+            window_revealed: false,
+            first_gpu_frame_presented: false,
             pending_fallback_fonts,
             fast_decode: Arc::new((Mutex::new(None), Condvar::new())),
             fast_in_flight: Arc::new(AtomicBool::new(false)),
             fast_target: None,
             fast_opened_image: None,
+        }
+    }
+
+    pub(super) fn plan_overlay_preview_update(
+        &mut self,
+        frame: Option<&Arc<DecodedFrame>>,
+    ) -> OverlayPreviewAction {
+        match frame {
+            Some(frame) => {
+                if self
+                    .last_overlay_frame
+                    .as_ref()
+                    .and_then(Weak::upgrade)
+                    .is_some_and(|prev| Arc::ptr_eq(&prev, frame))
+                {
+                    return OverlayPreviewAction::Skip;
+                }
+                self.last_overlay_frame = Some(Arc::downgrade(frame));
+                OverlayPreviewAction::Set
+            }
+            None => {
+                if self.last_overlay_frame.take().is_some() {
+                    OverlayPreviewAction::Clear
+                } else {
+                    OverlayPreviewAction::Skip
+                }
+            }
         }
     }
 
@@ -166,7 +215,9 @@ impl QuicklimeApp {
         self.ui_state.active_path = Some(abs_path.clone());
         self.ui_state.display_name = file_name;
         self.ui_state.file_size = Some(byte_size);
-        self.ui_state.fs_metadata = platform::query_filesystem_metadata(&abs_path);
+        if self.ui_state.info_panel_open {
+            self.ui_state.fs_metadata = platform::query_filesystem_metadata(&abs_path);
+        }
 
         let generation = self.source.open_generation;
         let ext = abs_path
@@ -326,36 +377,73 @@ impl QuicklimeApp {
         }
     }
 
-    pub(super) fn wait_and_apply_startup_fast_decode(&mut self, timeout: Duration) {
-        if self.media.active_image.is_some() || self.media.video_player.is_some() {
+    pub(super) fn startup_chrome_layout_for_scale(
+        &self,
+        scale_factor: f32,
+    ) -> platform::StartupChromeLayout {
+        platform::StartupChromeLayout {
+            scale_factor,
+            fullscreen: self.ui_state.fullscreen,
+            files_sidebar_open: self.ui_state.files_sidebar_open,
+            files_sidebar_width: self.ui_state.files_sidebar_width,
+            info_panel_open: self.ui_state.info_panel_open,
+            info_panel_width: self.ui_state.info_panel_width,
+            zoom_mode: self.camera.zoom_mode,
+            smooth_scaling: self.camera.smooth_scaling,
+        }
+    }
+
+    pub(super) fn startup_chrome_layout(&self) -> platform::StartupChromeLayout {
+        self.startup_chrome_layout_for_scale(self.window_scale_factor())
+    }
+
+    pub(super) fn sync_startup_overlay_preview(&mut self) {
+        if self.startup.paint_overlay.is_none() {
+            self.startup.last_overlay_frame = None;
             return;
         }
-        if self.startup.fast_in_flight.load(Ordering::Acquire) {
-            let deadline = Instant::now() + timeout;
-            let mut guard = self
-                .startup
-                .fast_decode
-                .0
-                .lock()
-                .unwrap_or_else(|e| e.into_inner());
-            while guard.is_none() && self.startup.fast_in_flight.load(Ordering::Acquire) {
-                let rem = deadline.saturating_duration_since(Instant::now());
-                if rem.is_zero() {
-                    break;
-                }
-                let (next_guard, wait_res) = self
-                    .startup
-                    .fast_decode
-                    .1
-                    .wait_timeout(guard, rem)
-                    .unwrap_or_else(|e| e.into_inner());
-                guard = next_guard;
-                if wait_res.timed_out() {
-                    break;
+        let action = self
+            .startup
+            .plan_overlay_preview_update(self.media.active_displayed_frame.as_ref());
+        let Some(overlay) = &self.startup.paint_overlay else {
+            return;
+        };
+        match action {
+            OverlayPreviewAction::Skip => {}
+            OverlayPreviewAction::Set => {
+                if let Some(frame) = &self.media.active_displayed_frame {
+                    overlay.set_preview_frame(
+                        frame.width,
+                        frame.height,
+                        &frame.rgba,
+                        self.startup.window_revealed,
+                    );
                 }
             }
+            OverlayPreviewAction::Clear => {
+                overlay.clear_preview_frame();
+            }
         }
-        self.apply_startup_fast_decode_if_ready();
+    }
+
+    pub(super) fn initial_ui_needs_fallback_fonts(&self) -> bool {
+        let has_non_ascii = |s: &str| !s.is_ascii();
+        self.ui_state
+            .display_name
+            .as_deref()
+            .is_some_and(has_non_ascii)
+            || self
+                .ui_state
+                .source_label
+                .as_deref()
+                .is_some_and(has_non_ascii)
+            || self
+                .ui_state
+                .active_path
+                .as_deref()
+                .and_then(|p| p.file_name())
+                .and_then(|n| n.to_str())
+                .is_some_and(has_non_ascii)
     }
 }
 
@@ -363,7 +451,7 @@ impl QuicklimeApp {
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
-    use std::time::UNIX_EPOCH;
+    use std::time::{Duration, UNIX_EPOCH};
 
     #[test]
     fn startup_fast_decode_panic_clears_in_flight_and_notifies_waiter() {
@@ -421,7 +509,7 @@ mod tests {
             modified: Some(UNIX_EPOCH + Duration::from_secs(200)),
         };
 
-        let mut startup = StartupState::new(Arc::new(Mutex::new(None)));
+        let mut startup = StartupState::new(Arc::new(Mutex::new(None)), None);
         let path = PathBuf::from("same_size.png");
         startup.fast_target = Some((3, path.clone(), rev_a));
         startup.fast_in_flight.store(true, Ordering::Release);
@@ -429,5 +517,47 @@ mod tests {
         assert!(startup.matches(3, &path, rev_a));
         assert!(!startup.matches(3, &path, rev_b));
         assert!(!startup.matches(4, &path, rev_a));
+    }
+
+    #[test]
+    fn overlay_preview_plan_deduplicates_same_frame_and_clears_once() {
+        let mut startup = StartupState::new(Arc::new(Mutex::new(None)), None);
+        let frame_a = Arc::new(DecodedFrame {
+            width: 2,
+            height: 2,
+            rgba: vec![0; 16],
+            delay: Duration::ZERO,
+        });
+        let frame_b = Arc::new(DecodedFrame {
+            width: 2,
+            height: 2,
+            rgba: vec![255; 16],
+            delay: Duration::ZERO,
+        });
+
+        assert_eq!(
+            startup.plan_overlay_preview_update(None),
+            OverlayPreviewAction::Skip
+        );
+        assert_eq!(
+            startup.plan_overlay_preview_update(Some(&frame_a)),
+            OverlayPreviewAction::Set
+        );
+        assert_eq!(
+            startup.plan_overlay_preview_update(Some(&frame_a)),
+            OverlayPreviewAction::Skip
+        );
+        assert_eq!(
+            startup.plan_overlay_preview_update(Some(&frame_b)),
+            OverlayPreviewAction::Set
+        );
+        assert_eq!(
+            startup.plan_overlay_preview_update(None),
+            OverlayPreviewAction::Clear
+        );
+        assert_eq!(
+            startup.plan_overlay_preview_update(None),
+            OverlayPreviewAction::Skip
+        );
     }
 }
