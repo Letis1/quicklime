@@ -235,6 +235,7 @@ impl ImageCache {
         let old_jobs = std::mem::take(&mut queue.jobs);
         for mut job in old_jobs {
             if include_active && job.key == active_key && promoted.is_none() {
+                job.source = Arc::clone(source);
                 job.index = active_index;
                 job.is_prefetch = false;
                 job.generation = generation;
@@ -702,6 +703,27 @@ mod tests {
         cache.insert(key_v1.clone(), dummy_image(64));
         assert!(cache.get(&key_v1).is_some());
         assert!(cache.get(&key_v2).is_none());
+    }
+
+    #[test]
+    fn promoted_prefetch_reads_the_selected_file_after_a_reorder() {
+        use crate::source::FolderSource;
+
+        let dir = std::env::temp_dir().join(format!("quicklime_promote_{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        std::fs::write(dir.join("b.png"), b"b").unwrap();
+        std::fs::write(dir.join("c.png"), b"c").unwrap();
+        let (folder, _) = FolderSource::open(&dir).unwrap();
+        std::fs::write(dir.join("a.png"), b"a").unwrap();
+        let updated: Arc<dyn ImageSource> = Arc::new(folder.rescan().unwrap());
+        let original: Arc<dyn ImageSource> = Arc::new(folder);
+        let mut cache = ImageCache::with_workers(1024, 0, || {});
+        cache.request_and_prefetch(&original, SourceId(1), 0);
+        cache.request_and_prefetch(&updated, SourceId(1), 2);
+        let queue = cache.shared.queue.lock().unwrap();
+        let job = queue.jobs.front().unwrap();
+        assert_eq!(job.source.read_bytes(job.index).unwrap(), b"c");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
