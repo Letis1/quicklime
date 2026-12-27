@@ -10,6 +10,7 @@ use super::theme::{
     ACCENT, BORDER_STRONG, BORDER_SUBTLE, CHROME_BG, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY,
     WELL_BG,
 };
+use crate::settings::ShortcutAction;
 
 const VIDEO_BAR_HEIGHT: f32 = 36.0;
 const SCRUB_SEEK_THROTTLE: Duration = Duration::from_millis(60);
@@ -54,6 +55,12 @@ pub(super) fn build_video_bar(
                 ui.disable();
             }
 
+            let play_key = state.shortcut_label(ShortcutAction::PlayPause);
+            let prev_frame_tip =
+                state.shortcut_tip("Previous frame", ShortcutAction::StepFramePrev);
+            let next_frame_tip = state.shortcut_tip("Next frame", ShortcutAction::StepFrameNext);
+            let mute_tip_on = state.shortcut_tip("Mute audio", ShortcutAction::VideoMute);
+            let mute_tip_off = state.shortcut_tip("Unmute audio", ShortcutAction::VideoMute);
             let Some(video) = state.video.as_mut() else {
                 return;
             };
@@ -94,11 +101,21 @@ pub(super) fn build_video_bar(
                     ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
                         let (play_icon, play_tip) = if video.playing {
-                            (Icon::Pause, "Pause video (Space / P)")
+                            let label = if play_key.is_empty() {
+                                "Pause video (Space)".to_owned()
+                            } else {
+                                format!("Pause video (Space / {play_key})")
+                            };
+                            (Icon::Pause, label)
                         } else {
-                            (Icon::Play, "Play video (Space / P)")
+                            let label = if play_key.is_empty() {
+                                "Play video (Space)".to_owned()
+                            } else {
+                                format!("Play video (Space / {play_key})")
+                            };
+                            (Icon::Play, label)
                         };
-                        if icon_button(ui, play_icon, Vec2::splat(24.0), false, true, play_tip)
+                        if icon_button(ui, play_icon, Vec2::splat(24.0), false, true, &play_tip)
                             .clicked()
                         {
                             actions.push(UiAction::VideoTogglePlay);
@@ -109,7 +126,7 @@ pub(super) fn build_video_bar(
                             Vec2::splat(22.0),
                             false,
                             true,
-                            "Previous frame (,)",
+                            &prev_frame_tip,
                         )
                         .clicked()
                         {
@@ -121,7 +138,7 @@ pub(super) fn build_video_bar(
                             Vec2::splat(22.0),
                             false,
                             true,
-                            "Next frame (.)",
+                            &next_frame_tip,
                         )
                         .clicked()
                         {
@@ -168,9 +185,9 @@ pub(super) fn build_video_bar(
 
                         let is_muted = video.muted || video.volume <= 0.001;
                         let (mute_icon, mute_tip) = if is_muted {
-                            (Icon::VolumeMuted, "Unmute audio (M)")
+                            (Icon::VolumeMuted, mute_tip_off.as_str())
                         } else {
-                            (Icon::Volume, "Mute audio (M)")
+                            (Icon::Volume, mute_tip_on.as_str())
                         };
                         if icon_button(ui, mute_icon, Vec2::splat(24.0), is_muted, true, mute_tip)
                             .clicked()

@@ -12,7 +12,10 @@ use crate::ops::{
 };
 use crate::platform::{FileSystemMeta, PrinterInfo, WallpaperStyle, WindowsIntegrationStatus};
 use crate::render::ZoomMode;
-use crate::settings::{FILES_SIDEBAR_DEFAULT_WIDTH, INFO_PANEL_DEFAULT_WIDTH};
+use crate::settings::{
+    FILES_SIDEBAR_DEFAULT_WIDTH, INFO_PANEL_DEFAULT_WIDTH, KeyBinding, KeyMap, Settings,
+    ShortcutAction, ShortcutCategory,
+};
 use crate::source::{
     EntryId, EntryRevision, EntrySummary, FolderSortOrder, SortDirection, SortKey,
 };
@@ -53,6 +56,10 @@ pub enum UiAction {
     SetArchiveContextMenu(bool),
     SetFolderContextMenu(bool),
     OpenWindowsDefaultApps,
+    OpenSettings,
+    CloseSettings,
+    ApplySettings(Box<Settings>),
+    RevealSettingsFile,
     DeleteImage,
     RestoreLastDeleted,
     ConfirmPermanentDelete,
@@ -186,6 +193,77 @@ pub struct WindowsIntegrationState {
     pub status: WindowsIntegrationStatus,
     pub status_message: Option<String>,
     pub error_message: Option<String>,
+}
+
+/// Active tab inside the Preferences & Keybindings dialog.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsTab {
+    General,
+    Video,
+    Shortcuts,
+}
+
+impl SettingsTab {
+    pub const ALL: [Self; 3] = [Self::General, Self::Video, Self::Shortcuts];
+
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::General => "General",
+            Self::Video => "Video",
+            Self::Shortcuts => "Shortcuts",
+        }
+    }
+}
+
+/// Identifies which shortcut action and binding slot is currently recording a keystroke.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShortcutCaptureTarget {
+    pub action: ShortcutAction,
+    pub slot_index: Option<usize>,
+}
+
+/// Inline conflict prompt shown when a recorded keystroke is already bound to another action.
+#[derive(Debug, Clone)]
+pub struct ShortcutConflictPrompt {
+    pub target: ShortcutCaptureTarget,
+    pub binding: KeyBinding,
+    pub conflicts: Vec<ShortcutAction>,
+}
+
+/// Modal state for the graphical Preferences & Keybinding Editor dialog.
+#[derive(Debug, Clone)]
+pub struct SettingsModalState {
+    pub tab: SettingsTab,
+    pub draft: Settings,
+    pub settings_path: Option<PathBuf>,
+    pub is_portable: bool,
+    pub load_error: Option<String>,
+    pub shortcut_filter: String,
+    pub shortcut_category: Option<ShortcutCategory>,
+    pub capturing: Option<ShortcutCaptureTarget>,
+    pub conflict_prompt: Option<ShortcutConflictPrompt>,
+}
+
+impl SettingsModalState {
+    /// Creates a new Preferences modal prefilled from the active [`Settings`].
+    pub fn new(
+        current: Settings,
+        settings_path: Option<PathBuf>,
+        is_portable: bool,
+        load_error: Option<String>,
+    ) -> Self {
+        Self {
+            tab: SettingsTab::General,
+            draft: current,
+            settings_path,
+            is_portable,
+            load_error,
+            shortcut_filter: String::new(),
+            shortcut_category: None,
+            capturing: None,
+            conflict_prompt: None,
+        }
+    }
 }
 
 /// Active pointer-drag gesture inside the interactive Crop overlay.
@@ -597,6 +675,8 @@ pub struct UiState {
     pub wallpaper_modal: Option<WallpaperModalState>,
     pub print_modal: Option<PrintModalState>,
     pub windows_integration: Option<WindowsIntegrationState>,
+    pub settings_modal: Option<SettingsModalState>,
+    pub keybindings: KeyMap,
 }
 
 impl Default for UiState {
@@ -674,6 +754,8 @@ impl Default for UiState {
             wallpaper_modal: None,
             print_modal: None,
             windows_integration: None,
+            settings_modal: None,
+            keybindings: KeyMap::default(),
         }
     }
 }
@@ -695,6 +777,29 @@ impl UiState {
             || self.wallpaper_modal.is_some()
             || self.print_modal.is_some()
             || self.windows_integration.is_some()
+            || self.settings_modal.is_some()
+    }
+
+    /// Returns true while the Preferences shortcut recorder is actively waiting for a keystroke.
+    pub fn is_capturing_shortcut(&self) -> bool {
+        self.settings_modal
+            .as_ref()
+            .is_some_and(|m| m.capturing.is_some())
+    }
+
+    /// Returns the primary display shortcut string for `action` (empty if unbound).
+    pub fn shortcut_label(&self, action: ShortcutAction) -> String {
+        self.keybindings.primary_label(action)
+    }
+
+    /// Formats a tooltip `base` with the active primary shortcut in parentheses when bound.
+    pub fn shortcut_tip(&self, base: &str, action: ShortcutAction) -> String {
+        let key = self.shortcut_label(action);
+        if key.is_empty() {
+            base.to_owned()
+        } else {
+            format!("{base} ({key})")
+        }
     }
 
     /// Replaces the entry list and invalidates the lazy `Files` drawer tree cache.

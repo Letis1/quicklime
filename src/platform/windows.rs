@@ -9,7 +9,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use windows::Win32::Foundation::{
     CloseHandle, DRAGDROP_S_CANCEL, DRAGDROP_S_DROP, DRAGDROP_S_USEDEFAULTCURSORS, E_ABORT,
     ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND, FILETIME, GlobalFree, HANDLE, HGLOBAL, HWND,
-    INVALID_HANDLE_VALUE, RPC_E_CHANGED_MODE, S_FALSE, S_OK, SYSTEMTIME, WAIT_OBJECT_0,
+    INVALID_HANDLE_VALUE, LPARAM, LRESULT, RPC_E_CHANGED_MODE, S_FALSE, S_OK, SYSTEMTIME,
+    WAIT_ABANDONED, WAIT_OBJECT_0, WPARAM,
 };
 use windows::Win32::Storage::FileSystem::{
     CreateFileW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OVERLAPPED, FILE_LIST_DIRECTORY,
@@ -23,8 +24,8 @@ use windows::Win32::System::Com::{
     CoTaskMemFree, CoUninitialize, IDataObject, IServiceProvider,
 };
 use windows::Win32::System::DataExchange::{
-    CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable, OpenClipboard,
-    RegisterClipboardFormatW, SetClipboardData,
+    COPYDATASTRUCT, CloseClipboard, EmptyClipboard, GetClipboardData, IsClipboardFormatAvailable,
+    OpenClipboard, RegisterClipboardFormatW, SetClipboardData,
 };
 use windows::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 use windows::Win32::System::Memory::{
@@ -41,7 +42,8 @@ use windows::Win32::System::Registry::{
 };
 use windows::Win32::System::SystemServices::{MK_LBUTTON, MK_RBUTTON, MODIFIERKEYS_FLAGS};
 use windows::Win32::System::Threading::{
-    CreateEventW, INFINITE, ResetEvent, SetEvent, WaitForMultipleObjects,
+    CreateEventW, CreateMutexW, INFINITE, ReleaseMutex, ResetEvent, SetEvent,
+    WaitForMultipleObjects, WaitForSingleObject,
 };
 use windows::Win32::System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime};
 use windows::Win32::System::Variant::VARIANT;
@@ -59,9 +61,14 @@ use windows::Win32::UI::Shell::{
     ShellWindows,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreatePopupMenu, DestroyMenu, GA_ROOT, GetAncestor, GetForegroundWindow, HMENU, MB_ICONERROR,
-    MB_OK, MessageBoxW, SPI_SETDESKWALLPAPER, SPIF_SENDCHANGE, SPIF_UPDATEINIFILE, SW_SHOWNORMAL,
-    SystemParametersInfoW,
+    AllowSetForegroundWindow, CREATESTRUCTW, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
+    DestroyMenu, DestroyWindow, DispatchMessageW, FindWindowExW, GA_ROOT, GWLP_USERDATA,
+    GetAncestor, GetForegroundWindow, GetMessageW, GetWindowLongPtrW, GetWindowThreadProcessId,
+    HMENU, HWND_MESSAGE, IsIconic, MB_ICONERROR, MB_OK, MSG, MessageBoxW, PostMessageW,
+    PostQuitMessage, RegisterClassW, SMTO_ABORTIFHUNG, SMTO_BLOCK, SPI_SETDESKWALLPAPER,
+    SPIF_SENDCHANGE, SPIF_UPDATEINIFILE, SW_RESTORE, SW_SHOWNORMAL, SendMessageTimeoutW,
+    SetForegroundWindow, SetWindowLongPtrW, ShowWindow, SystemParametersInfoW, WINDOW_EX_STYLE,
+    WINDOW_STYLE, WM_CLOSE, WM_COPYDATA, WM_NCCREATE, WM_NCDESTROY, WNDCLASSW,
 };
 use windows::core::{
     BOOL, GUID, HRESULT, HSTRING, Interface, PCSTR, PCWSTR, PWSTR, Ref, implement, s, w,
@@ -2198,6 +2205,340 @@ fn watcher_loop(
     }
 }
 
+const SINGLE_INSTANCE_CLASS: PCWSTR = w!("QuicklimeSingleInstanceClass");
+const SINGLE_INSTANCE_WINDOW: &str = "QuicklimeSingleInstanceWindow";
+const SINGLE_INSTANCE_MUTEX: PCWSTR = w!("Local\\Quicklime_SingleInstance_Gate_v1");
+const SINGLE_INSTANCE_IPC_MAGIC: usize = 0x514C_4950;
+const SINGLE_INSTANCE_ACK: usize = 1;
+const MAX_SINGLE_INSTANCE_PAYLOAD_BYTES: usize = 65_536;
+
+type SingleInstanceCallback = Box<dyn Fn(Option<PathBuf>) + Send + Sync>;
+
+pub enum SingleInstanceAcquire {
+    ForwardedToExisting,
+    Primary(Option<SingleInstanceServer>),
+}
+
+pub struct SingleInstanceServer {
+    hwnd_raw: isize,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl Drop for SingleInstanceServer {
+    fn drop(&mut self) {
+        if self.hwnd_raw != 0 {
+            let hwnd = HWND(self.hwnd_raw as *mut c_void);
+            let _ = unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) };
+        }
+        if let Some(handle) = self.thread.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+struct StartupGateMutex {
+    handle: HANDLE,
+    locked: bool,
+}
+
+impl StartupGateMutex {
+    fn acquire(name: PCWSTR) -> Option<Self> {
+        let handle = unsafe { CreateMutexW(None, false, name) }.ok()?;
+        let wait = unsafe { WaitForSingleObject(handle, 2000) };
+        let locked = wait == WAIT_OBJECT_0 || wait == WAIT_ABANDONED;
+        if !locked {
+            let _ = unsafe { CloseHandle(handle) };
+            return None;
+        }
+        Some(Self { handle, locked })
+    }
+}
+
+impl Drop for StartupGateMutex {
+    fn drop(&mut self) {
+        if self.locked {
+            let _ = unsafe { ReleaseMutex(self.handle) };
+        }
+        let _ = unsafe { CloseHandle(self.handle) };
+    }
+}
+
+fn ensure_single_instance_class_registered() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(single_instance_wnd_proc),
+            lpszClassName: SINGLE_INSTANCE_CLASS,
+            ..Default::default()
+        };
+        unsafe {
+            let _ = RegisterClassW(&wc);
+        }
+    });
+}
+
+unsafe extern "system" fn single_instance_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_NCCREATE => {
+            let cs = lparam.0 as *const CREATESTRUCTW;
+            if !cs.is_null() {
+                let param = unsafe { (*cs).lpCreateParams };
+                unsafe {
+                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, param as isize);
+                }
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
+        WM_COPYDATA => {
+            let cds_ptr = lparam.0 as *const COPYDATASTRUCT;
+            if cds_ptr.is_null() {
+                return LRESULT(0);
+            }
+            let cds = unsafe { &*cds_ptr };
+            if cds.dwData != SINGLE_INSTANCE_IPC_MAGIC {
+                return LRESULT(0);
+            }
+            let cb = cds.cbData as usize;
+            if cb > MAX_SINGLE_INSTANCE_PAYLOAD_BYTES || !cb.is_multiple_of(2) {
+                return LRESULT(0);
+            }
+            let path = if cb == 0 {
+                None
+            } else if cds.lpData.is_null() {
+                return LRESULT(0);
+            } else {
+                let bytes = unsafe { std::slice::from_raw_parts(cds.lpData as *const u8, cb) };
+                let wide: Vec<u16> = bytes
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .map(|pair| u16::from_ne_bytes(*pair))
+                    .collect();
+                if wide.is_empty() {
+                    None
+                } else {
+                    Some(PathBuf::from(OsString::from_wide(&wide)))
+                }
+            };
+
+            let cb_ptr =
+                unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const SingleInstanceCallback;
+            if !cb_ptr.is_null() {
+                let callback = unsafe { &*cb_ptr };
+                callback(path);
+            }
+            LRESULT(SINGLE_INSTANCE_ACK as isize)
+        }
+        WM_CLOSE => {
+            let _ = unsafe { DestroyWindow(hwnd) };
+            LRESULT(0)
+        }
+        WM_NCDESTROY => {
+            let cb_ptr =
+                unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) } as *mut SingleInstanceCallback;
+            if !cb_ptr.is_null() {
+                unsafe {
+                    drop(Box::from_raw(cb_ptr));
+                }
+            }
+            unsafe { PostQuitMessage(0) };
+            LRESULT(0)
+        }
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+fn try_send_to_window(window_name: &str, open_path: Option<&Path>) -> bool {
+    let title_wide: Vec<u16> = window_name.encode_utf16().chain(Some(0)).collect();
+    let Ok(target_hwnd) = (unsafe {
+        FindWindowExW(
+            Some(HWND_MESSAGE),
+            None,
+            SINGLE_INSTANCE_CLASS,
+            PCWSTR(title_wide.as_ptr()),
+        )
+    }) else {
+        return false;
+    };
+    if target_hwnd.0.is_null() {
+        return false;
+    }
+
+    let mut target_pid = 0u32;
+    unsafe {
+        GetWindowThreadProcessId(target_hwnd, Some(&mut target_pid));
+        if target_pid != 0 {
+            let _ = AllowSetForegroundWindow(target_pid);
+        }
+    }
+
+    let wide_payload: Vec<u16> = match open_path {
+        Some(p) => {
+            let abs = if p.is_absolute() {
+                p.to_path_buf()
+            } else {
+                std::env::current_dir()
+                    .map(|cwd| cwd.join(p))
+                    .unwrap_or_else(|_| p.to_path_buf())
+            };
+            abs.as_os_str().encode_wide().collect()
+        }
+        None => Vec::new(),
+    };
+
+    let cb_data = wide_payload.len().saturating_mul(2);
+    if cb_data > MAX_SINGLE_INSTANCE_PAYLOAD_BYTES {
+        return false;
+    }
+
+    let cds = COPYDATASTRUCT {
+        dwData: SINGLE_INSTANCE_IPC_MAGIC,
+        cbData: cb_data as u32,
+        lpData: if wide_payload.is_empty() {
+            std::ptr::null_mut()
+        } else {
+            wide_payload.as_ptr() as *mut c_void
+        },
+    };
+
+    let mut result = 0usize;
+    let send_res = unsafe {
+        SendMessageTimeoutW(
+            target_hwnd,
+            WM_COPYDATA,
+            WPARAM(0),
+            LPARAM(&cds as *const COPYDATASTRUCT as isize),
+            SMTO_ABORTIFHUNG | SMTO_BLOCK,
+            3000,
+            Some(&mut result),
+        )
+    };
+    send_res.0 != 0 && result == SINGLE_INSTANCE_ACK
+}
+
+fn spawn_single_instance_listener(
+    window_name: &str,
+    on_request: impl Fn(Option<PathBuf>) + Send + Sync + 'static,
+) -> Option<SingleInstanceServer> {
+    ensure_single_instance_class_registered();
+    let title_wide: Vec<u16> = window_name.encode_utf16().chain(Some(0)).collect();
+    let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Option<isize>>(1);
+    let callback: SingleInstanceCallback = Box::new(on_request);
+
+    let thread = thread::Builder::new()
+        .name("quicklime-single-instance".to_owned())
+        .spawn(move || {
+            let boxed_ptr = Box::into_raw(Box::new(callback));
+            let hwnd = unsafe {
+                CreateWindowExW(
+                    WINDOW_EX_STYLE(0),
+                    SINGLE_INSTANCE_CLASS,
+                    PCWSTR(title_wide.as_ptr()),
+                    WINDOW_STYLE(0),
+                    0,
+                    0,
+                    0,
+                    0,
+                    Some(HWND_MESSAGE),
+                    None,
+                    None,
+                    Some(boxed_ptr.cast::<c_void>()),
+                )
+            };
+            let Ok(hwnd) = hwnd else {
+                unsafe {
+                    drop(Box::from_raw(boxed_ptr));
+                }
+                let _ = ready_tx.send(None);
+                return;
+            };
+            let _ = ready_tx.send(Some(hwnd.0 as isize));
+
+            let mut msg = MSG::default();
+            loop {
+                let res = unsafe { GetMessageW(&mut msg, None, 0, 0) };
+                if res.0 <= 0 {
+                    break;
+                }
+                unsafe {
+                    DispatchMessageW(&msg);
+                }
+            }
+        })
+        .ok()?;
+
+    match ready_rx.recv_timeout(Duration::from_secs(2)) {
+        Ok(Some(hwnd_raw)) if hwnd_raw != 0 => Some(SingleInstanceServer {
+            hwnd_raw,
+            thread: Some(thread),
+        }),
+        _ => {
+            let _ = thread.join();
+            None
+        }
+    }
+}
+
+pub fn acquire_single_instance(
+    open_path: Option<&Path>,
+    on_request: impl Fn(Option<PathBuf>) + Send + Sync + 'static,
+) -> SingleInstanceAcquire {
+    acquire_single_instance_named(SINGLE_INSTANCE_WINDOW, open_path, on_request)
+}
+
+fn acquire_single_instance_named(
+    window_name: &str,
+    open_path: Option<&Path>,
+    on_request: impl Fn(Option<PathBuf>) + Send + Sync + 'static,
+) -> SingleInstanceAcquire {
+    let _gate = StartupGateMutex::acquire(SINGLE_INSTANCE_MUTEX);
+    if try_send_to_window(window_name, open_path) {
+        return SingleInstanceAcquire::ForwardedToExisting;
+    }
+    let server = spawn_single_instance_listener(window_name, on_request);
+    SingleInstanceAcquire::Primary(server)
+}
+
+pub fn start_single_instance_listener(
+    on_request: impl Fn(Option<PathBuf>) + Send + Sync + 'static,
+) -> Option<SingleInstanceServer> {
+    let _gate = StartupGateMutex::acquire(SINGLE_INSTANCE_MUTEX);
+    let title_wide: Vec<u16> = SINGLE_INSTANCE_WINDOW
+        .encode_utf16()
+        .chain(Some(0))
+        .collect();
+    let existing = unsafe {
+        FindWindowExW(
+            Some(HWND_MESSAGE),
+            None,
+            SINGLE_INSTANCE_CLASS,
+            PCWSTR(title_wide.as_ptr()),
+        )
+    };
+    if existing.is_ok_and(|h| !h.0.is_null()) {
+        return None;
+    }
+    spawn_single_instance_listener(SINGLE_INSTANCE_WINDOW, on_request)
+}
+
+pub fn bring_window_to_foreground(raw_hwnd: isize) {
+    if raw_hwnd == 0 {
+        return;
+    }
+    let hwnd = HWND(raw_hwnd as *mut c_void);
+    unsafe {
+        if IsIconic(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+        }
+        let _ = SetForegroundWindow(hwnd);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::ffi::OsString;
@@ -2634,5 +2975,50 @@ mod tests {
         rw.set_readonly(false);
         let _ = std::fs::set_permissions(&file, rw);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn single_instance_ipc_forwards_paths_and_focus_requests() {
+        use std::sync::mpsc;
+        use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+        let unique_name = format!(
+            "QuicklimeSingleInstanceTest_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        );
+        let (tx, rx) = mpsc::channel();
+        let primary = match super::acquire_single_instance_named(&unique_name, None, move |req| {
+            let _ = tx.send(req);
+        }) {
+            super::SingleInstanceAcquire::Primary(Some(server)) => server,
+            _ => panic!("expected primary server for unique test window name"),
+        };
+
+        let sample_path = PathBuf::from(r"C:\Photos\日本語_shot.png");
+        let forwarded =
+            super::acquire_single_instance_named(&unique_name, Some(&sample_path), |_| {});
+        assert!(matches!(
+            forwarded,
+            super::SingleInstanceAcquire::ForwardedToExisting
+        ));
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(2))
+                .expect("primary should receive forwarded path"),
+            Some(sample_path)
+        );
+
+        assert!(super::try_send_to_window(&unique_name, None));
+        assert_eq!(
+            rx.recv_timeout(Duration::from_secs(2))
+                .expect("primary should receive focus-only request"),
+            None
+        );
+
+        drop(primary);
+        assert!(!super::try_send_to_window(&unique_name, None));
     }
 }

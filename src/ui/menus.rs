@@ -13,6 +13,7 @@ use super::theme::{
     MENU_WIDTH, POPUP_BG, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, WELL_BG,
 };
 use crate::ops::QuickFilter;
+use crate::settings::ShortcutAction;
 use crate::source::{SortDirection, SortKey};
 
 fn build_edit_menu_section(
@@ -33,7 +34,7 @@ fn build_edit_menu_section(
         } else {
             "Crop & Transform..."
         },
-        "X",
+        &state.shortcut_label(ShortcutAction::CropMode),
         has_image,
         state.crop.is_some(),
     )
@@ -51,7 +52,7 @@ fn build_edit_menu_section(
         } else {
             "Censor (Blur / Pixelate)..."
         },
-        "C",
+        &state.shortcut_label(ShortcutAction::CensorMode),
         has_image,
         state.censor.is_some(),
     )
@@ -69,7 +70,7 @@ fn build_edit_menu_section(
         } else {
             "Adjust..."
         },
-        "A",
+        &state.shortcut_label(ShortcutAction::AdjustMode),
         has_image,
         state.color_adjust.is_some(),
     )
@@ -94,7 +95,7 @@ fn build_edit_menu_section(
             btn,
             false,
             has_image,
-            "Rotate 90° Left (L)",
+            &state.shortcut_tip("Rotate 90° Left", ShortcutAction::RotateCcw),
         )
         .clicked()
         {
@@ -106,7 +107,7 @@ fn build_edit_menu_section(
             btn,
             false,
             has_image,
-            "Rotate 90° Right (R)",
+            &state.shortcut_tip("Rotate 90° Right", ShortcutAction::RotateCw),
         )
         .clicked()
         {
@@ -118,7 +119,7 @@ fn build_edit_menu_section(
             btn,
             false,
             has_image,
-            "Flip Horizontal (H)",
+            &state.shortcut_tip("Flip Horizontal", ShortcutAction::FlipHorizontal),
         )
         .clicked()
         {
@@ -130,7 +131,7 @@ fn build_edit_menu_section(
             btn,
             false,
             has_image,
-            "Flip Vertical (V)",
+            &state.shortcut_tip("Flip Vertical", ShortcutAction::FlipVertical),
         )
         .clicked()
         {
@@ -142,7 +143,7 @@ fn build_edit_menu_section(
             btn,
             false,
             has_image,
-            "Resize Image... (Ctrl+R)",
+            &state.shortcut_tip("Resize Image...", ShortcutAction::Resize),
         )
         .clicked()
         {
@@ -155,7 +156,16 @@ fn build_edit_menu_section(
     if menu_action_row(ui, MENU_WIDTH, "Rotate 180°", "", has_image, false).clicked() {
         actions.push(UiAction::Rotate180);
     }
-    if menu_action_row(ui, MENU_WIDTH, "Resize...", "Ctrl+R", has_image, false).clicked() {
+    if menu_action_row(
+        ui,
+        MENU_WIDTH,
+        "Resize...",
+        &state.shortcut_label(ShortcutAction::Resize),
+        has_image,
+        false,
+    )
+    .clicked()
+    {
         actions.push(UiAction::OpenResizeDialog);
         *close_flag = true;
     }
@@ -185,7 +195,7 @@ fn build_edit_menu_section(
             ui,
             half_chip,
             "Auto Contrast",
-            "Auto Contrast (Ctrl+Shift+A)",
+            &state.shortcut_tip("Auto Contrast", ShortcutAction::QuickAutoContrast),
             has_image,
         )
         .clicked()
@@ -196,7 +206,7 @@ fn build_edit_menu_section(
             ui,
             half_chip,
             "Auto Levels",
-            "Auto Levels (Ctrl+Shift+L)",
+            &state.shortcut_tip("Auto Levels", ShortcutAction::QuickAutoLevels),
             has_image,
         )
         .clicked()
@@ -208,13 +218,29 @@ fn build_edit_menu_section(
     ui.horizontal(|ui| {
         ui.add_space(8.0);
         ui.spacing_mut().item_spacing.x = 4.0;
-        if menu_chip(ui, third_chip, "Negative", "Negative (Ctrl+I)", has_image).clicked() {
+        if menu_chip(
+            ui,
+            third_chip,
+            "Negative",
+            &state.shortcut_tip("Negative", ShortcutAction::QuickNegative),
+            has_image,
+        )
+        .clicked()
+        {
             actions.push(UiAction::ApplyQuickFilter(QuickFilter::Negative));
         }
         if menu_chip(ui, third_chip, "Sepia", "Sepia", has_image).clicked() {
             actions.push(UiAction::ApplyQuickFilter(QuickFilter::Sepia));
         }
-        if menu_chip(ui, third_chip, "Mono", "Monochrome (G)", has_image).clicked() {
+        if menu_chip(
+            ui,
+            third_chip,
+            "Mono",
+            &state.shortcut_tip("Monochrome", ShortcutAction::Monochrome),
+            has_image,
+        )
+        .clicked()
+        {
             actions.push(UiAction::ApplyMonochrome);
         }
     });
@@ -224,12 +250,28 @@ fn build_edit_menu_section(
         ui.separator();
     }
     if state.can_edit_undo
-        && menu_action_row(ui, MENU_WIDTH, "Undo Edit", "Ctrl+Z", true, false).clicked()
+        && menu_action_row(
+            ui,
+            MENU_WIDTH,
+            "Undo Edit",
+            &state.shortcut_label(ShortcutAction::Undo),
+            true,
+            false,
+        )
+        .clicked()
     {
         actions.push(UiAction::EditUndo);
     }
     if state.can_edit_redo
-        && menu_action_row(ui, MENU_WIDTH, "Redo Edit", "Ctrl+Y", true, false).clicked()
+        && menu_action_row(
+            ui,
+            MENU_WIDTH,
+            "Redo Edit",
+            &state.shortcut_label(ShortcutAction::Redo),
+            true,
+            false,
+        )
+        .clicked()
     {
         actions.push(UiAction::EditRedo);
     }
@@ -243,7 +285,16 @@ fn build_save_menu_rows(
 ) {
     let has_image = state.image_dimensions.is_some() && !state.is_video();
     let can_save = has_image && state.can_save_in_place;
-    if menu_action_row(ui, MENU_WIDTH, "Save", "Ctrl+S", can_save, false).clicked() {
+    if menu_action_row(
+        ui,
+        MENU_WIDTH,
+        "Save",
+        &state.shortcut_label(ShortcutAction::Save),
+        can_save,
+        false,
+    )
+    .clicked()
+    {
         actions.push(UiAction::SaveImage);
         *close_flag = true;
     }
@@ -251,7 +302,7 @@ fn build_save_menu_rows(
         ui,
         MENU_WIDTH,
         "Save As...",
-        "Ctrl+Shift+S",
+        &state.shortcut_label(ShortcutAction::SaveAs),
         has_image,
         state.save_panel.is_some(),
     )
@@ -284,7 +335,16 @@ pub(super) fn build_more_popover(ui: &mut egui::Ui, state: &UiState, actions: &m
         || (state.archive_format.is_some() && state.source_label.is_some());
     let mut close_now = false;
 
-    if menu_action_row(ui, MENU_WIDTH, "Open File...", "Ctrl+O", true, false).clicked() {
+    if menu_action_row(
+        ui,
+        MENU_WIDTH,
+        "Open File...",
+        &state.shortcut_label(ShortcutAction::OpenFile),
+        true,
+        false,
+    )
+    .clicked()
+    {
         actions.push(UiAction::OpenFileDialog);
         close_now = true;
     }
@@ -292,7 +352,7 @@ pub(super) fn build_more_popover(ui: &mut egui::Ui, state: &UiState, actions: &m
         ui,
         MENU_WIDTH,
         "Paste from Clipboard",
-        "Ctrl+V",
+        &state.shortcut_label(ShortcutAction::PasteImage),
         true,
         false,
     )
@@ -305,7 +365,16 @@ pub(super) fn build_more_popover(ui: &mut egui::Ui, state: &UiState, actions: &m
 
     ui.separator();
 
-    if menu_action_row(ui, MENU_WIDTH, copy_label, "Ctrl+C", has_image, false).clicked() {
+    if menu_action_row(
+        ui,
+        MENU_WIDTH,
+        copy_label,
+        &state.shortcut_label(ShortcutAction::CopyImage),
+        has_image,
+        false,
+    )
+    .clicked()
+    {
         actions.push(UiAction::CopyImage);
         close_now = true;
     }
@@ -317,7 +386,7 @@ pub(super) fn build_more_popover(ui: &mut egui::Ui, state: &UiState, actions: &m
         } else {
             "Scan QR Codes..."
         },
-        "Q",
+        &state.shortcut_label(ShortcutAction::ToggleQrReader),
         has_image && !is_video,
         state.qr_reader.is_some(),
     )
@@ -330,7 +399,7 @@ pub(super) fn build_more_popover(ui: &mut egui::Ui, state: &UiState, actions: &m
         ui,
         MENU_WIDTH,
         "Reveal in Explorer",
-        "Ctrl+Shift+E",
+        &state.shortcut_label(ShortcutAction::RevealInExplorer),
         can_reveal,
         false,
     )
@@ -356,7 +425,7 @@ pub(super) fn build_more_popover(ui: &mut egui::Ui, state: &UiState, actions: &m
         ui,
         MENU_WIDTH,
         "Print...",
-        "Ctrl+P",
+        &state.shortcut_label(ShortcutAction::Print),
         has_image && !is_video,
         false,
     )
@@ -365,7 +434,16 @@ pub(super) fn build_more_popover(ui: &mut egui::Ui, state: &UiState, actions: &m
         actions.push(UiAction::OpenPrintDialog);
         close_now = true;
     }
-    if menu_action_row(ui, MENU_WIDTH, "Rename...", "F2", can_rename_now, false).clicked() {
+    if menu_action_row(
+        ui,
+        MENU_WIDTH,
+        "Rename...",
+        &state.shortcut_label(ShortcutAction::Rename),
+        can_rename_now,
+        false,
+    )
+    .clicked()
+    {
         actions.push(UiAction::OpenRenameDialog);
         close_now = true;
     }
@@ -373,7 +451,7 @@ pub(super) fn build_more_popover(ui: &mut egui::Ui, state: &UiState, actions: &m
         ui,
         MENU_WIDTH,
         "Delete to Recycle Bin",
-        "Del",
+        &state.shortcut_label(ShortcutAction::DeleteToRecycleBin),
         can_delete_now,
         false,
     )
@@ -385,16 +463,12 @@ pub(super) fn build_more_popover(ui: &mut egui::Ui, state: &UiState, actions: &m
     if let Some(undo_name) = &state.undo_delete_name {
         let can_undo = state.file_op_label.is_none();
         let label = format!("Restore {undo_name}");
-        if menu_action_row(
-            ui,
-            MENU_WIDTH,
-            &label,
-            if state.can_edit_undo { "" } else { "Ctrl+Z" },
-            can_undo,
-            false,
-        )
-        .clicked()
-        {
+        let undo_sc = if state.can_edit_undo {
+            String::new()
+        } else {
+            state.shortcut_label(ShortcutAction::Undo)
+        };
+        if menu_action_row(ui, MENU_WIDTH, &label, &undo_sc, can_undo, false).clicked() {
             actions.push(UiAction::RestoreLastDeleted);
             close_now = true;
         }
@@ -406,7 +480,7 @@ pub(super) fn build_more_popover(ui: &mut egui::Ui, state: &UiState, actions: &m
         ui,
         MENU_WIDTH,
         "Smooth scaling",
-        "S",
+        &state.shortcut_label(ShortcutAction::ToggleSmooth),
         true,
         state.smooth_scaling,
     )
@@ -440,6 +514,20 @@ pub(super) fn build_more_popover(ui: &mut egui::Ui, state: &UiState, actions: &m
 
     ui.separator();
 
+    if menu_tool_row(
+        ui,
+        MENU_WIDTH,
+        Icon::Settings,
+        "Settings...",
+        &state.shortcut_label(ShortcutAction::OpenSettings),
+        true,
+        state.settings_modal.is_some(),
+    )
+    .clicked()
+    {
+        actions.push(UiAction::OpenSettings);
+        close_now = true;
+    }
     if menu_action_row(ui, MENU_WIDTH, "Windows Integration...", "", true, false).clicked() {
         actions.push(UiAction::OpenWindowsIntegration);
         close_now = true;
@@ -507,8 +595,15 @@ pub(super) fn build_context_menu_overlay(
                     ui.set_max_width(MENU_WIDTH);
                     ui.spacing_mut().item_spacing.y = 1.5;
 
-                    if menu_action_row(ui, MENU_WIDTH, "Open File...", "Ctrl+O", true, false)
-                        .clicked()
+                    if menu_action_row(
+                        ui,
+                        MENU_WIDTH,
+                        "Open File...",
+                        &state.shortcut_label(ShortcutAction::OpenFile),
+                        true,
+                        false,
+                    )
+                    .clicked()
                     {
                         actions.push(UiAction::OpenFileDialog);
                         close_menu = true;
@@ -517,7 +612,7 @@ pub(super) fn build_context_menu_overlay(
                         ui,
                         MENU_WIDTH,
                         "Paste from Clipboard",
-                        "Ctrl+V",
+                        &state.shortcut_label(ShortcutAction::PasteImage),
                         true,
                         false,
                     )
@@ -534,8 +629,15 @@ pub(super) fn build_context_menu_overlay(
 
                     ui.separator();
 
-                    if menu_action_row(ui, MENU_WIDTH, copy_label, "Ctrl+C", has_image, false)
-                        .clicked()
+                    if menu_action_row(
+                        ui,
+                        MENU_WIDTH,
+                        copy_label,
+                        &state.shortcut_label(ShortcutAction::CopyImage),
+                        has_image,
+                        false,
+                    )
+                    .clicked()
                     {
                         actions.push(UiAction::CopyImage);
                         close_menu = true;
@@ -548,7 +650,7 @@ pub(super) fn build_context_menu_overlay(
                         } else {
                             "Scan QR Codes..."
                         },
-                        "Q",
+                        &state.shortcut_label(ShortcutAction::ToggleQrReader),
                         has_image && !is_video,
                         state.qr_reader.is_some(),
                     )
@@ -569,7 +671,7 @@ pub(super) fn build_context_menu_overlay(
                         ui,
                         MENU_WIDTH,
                         "Reveal in Explorer",
-                        "Ctrl+Shift+E",
+                        &state.shortcut_label(ShortcutAction::RevealInExplorer),
                         can_reveal,
                         false,
                     )
@@ -595,7 +697,7 @@ pub(super) fn build_context_menu_overlay(
                         ui,
                         MENU_WIDTH,
                         "Print...",
-                        "Ctrl+P",
+                        &state.shortcut_label(ShortcutAction::Print),
                         has_image && !is_video,
                         false,
                     )
@@ -607,8 +709,15 @@ pub(super) fn build_context_menu_overlay(
 
                     ui.separator();
 
-                    if menu_action_row(ui, MENU_WIDTH, "Rename...", "F2", can_rename_now, false)
-                        .clicked()
+                    if menu_action_row(
+                        ui,
+                        MENU_WIDTH,
+                        "Rename...",
+                        &state.shortcut_label(ShortcutAction::Rename),
+                        can_rename_now,
+                        false,
+                    )
+                    .clicked()
                     {
                         actions.push(UiAction::OpenRenameDialog);
                         close_menu = true;
@@ -617,7 +726,7 @@ pub(super) fn build_context_menu_overlay(
                         ui,
                         MENU_WIDTH,
                         "Delete to Recycle Bin",
-                        "Del",
+                        &state.shortcut_label(ShortcutAction::DeleteToRecycleBin),
                         can_delete_now,
                         false,
                     )
@@ -629,15 +738,13 @@ pub(super) fn build_context_menu_overlay(
                     if let Some(name) = &undo_name {
                         let can_undo = state.file_op_label.is_none();
                         let label = format!("Restore {name}");
-                        if menu_action_row(
-                            ui,
-                            MENU_WIDTH,
-                            &label,
-                            if state.can_edit_undo { "" } else { "Ctrl+Z" },
-                            can_undo,
-                            false,
-                        )
-                        .clicked()
+                        let undo_sc = if state.can_edit_undo {
+                            String::new()
+                        } else {
+                            state.shortcut_label(ShortcutAction::Undo)
+                        };
+                        if menu_action_row(ui, MENU_WIDTH, &label, &undo_sc, can_undo, false)
+                            .clicked()
                         {
                             actions.push(UiAction::RestoreLastDeleted);
                             close_menu = true;
@@ -662,7 +769,7 @@ pub(super) fn build_context_menu_overlay(
                             ui,
                             MENU_WIDTH,
                             "Smooth scaling",
-                            "S",
+                            &state.shortcut_label(ShortcutAction::ToggleSmooth),
                             true,
                             state.smooth_scaling,
                         )
@@ -702,7 +809,7 @@ pub(super) fn build_context_menu_overlay(
                         ui,
                         MENU_WIDTH,
                         "Files Sidebar",
-                        "B",
+                        &state.shortcut_label(ShortcutAction::ToggleFilesSidebar),
                         true,
                         state.files_sidebar_open,
                     )
@@ -715,7 +822,7 @@ pub(super) fn build_context_menu_overlay(
                         ui,
                         MENU_WIDTH,
                         "Info Panel",
-                        "I",
+                        &state.shortcut_label(ShortcutAction::ToggleInfoPanel),
                         true,
                         state.info_panel_open,
                     )
@@ -724,8 +831,15 @@ pub(super) fn build_context_menu_overlay(
                         actions.push(UiAction::ToggleInfoPanel);
                         close_menu = true;
                     }
-                    if menu_action_row(ui, MENU_WIDTH, "Fullscreen", "F", true, state.fullscreen)
-                        .clicked()
+                    if menu_action_row(
+                        ui,
+                        MENU_WIDTH,
+                        "Fullscreen",
+                        &state.shortcut_label(ShortcutAction::ToggleFullscreen),
+                        true,
+                        state.fullscreen,
+                    )
+                    .clicked()
                     {
                         actions.push(UiAction::ToggleFullscreen);
                         close_menu = true;

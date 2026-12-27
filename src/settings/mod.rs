@@ -1,11 +1,14 @@
+pub mod keybindings;
+
 use std::fs::OpenOptions;
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use toml_edit::{DocumentMut, Item, Table, value};
+use toml_edit::{Array, DocumentMut, Item, Table, value};
 
+pub use self::keybindings::{KeyBinding, KeyMap, ShortcutAction, ShortcutCategory};
 use crate::render::ZoomMode;
 use crate::source::{FolderSortOrder, SortDirection, SortKey};
 
@@ -43,6 +46,7 @@ pub struct MonitorRect {
 /// Persistent user preferences and remembered window/panel layout.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Settings {
+    pub single_instance: bool,
     pub window_rect: Option<WindowRect>,
     pub window_maximized: bool,
     pub zoom_mode: ZoomMode,
@@ -57,11 +61,13 @@ pub struct Settings {
     pub video_muted: bool,
     pub video_loop: bool,
     pub video_auto_play_max_mb: u64,
+    pub keybindings: KeyMap,
 }
 
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            single_instance: false,
             window_rect: None,
             window_maximized: false,
             zoom_mode: ZoomMode::ShrinkToFit,
@@ -76,6 +82,7 @@ impl Default for Settings {
             video_muted: false,
             video_loop: true,
             video_auto_play_max_mb: VIDEO_AUTO_PLAY_MAX_MB_DEFAULT,
+            keybindings: KeyMap::default(),
         }
     }
 }
@@ -112,6 +119,17 @@ pub fn default_settings_path() -> Option<PathBuf> {
         .and_then(|p| p.parent().map(Path::to_path_buf));
     let appdata_dir = config_root_dir();
     resolve_settings_path(exe_dir.as_deref(), appdata_dir.as_deref())
+}
+
+/// Returns true when `settings_path` points to a portable `quicklime.toml` beside the executable.
+pub fn is_portable_settings_path(settings_path: &Path) -> bool {
+    let Some(exe_dir) = std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(Path::to_path_buf))
+    else {
+        return false;
+    };
+    settings_path.parent().is_some_and(|p| p == exe_dir)
 }
 
 /// Resolves the persistent wallpaper file path, matching portable vs AppData storage.
@@ -151,6 +169,12 @@ pub fn parse_toml(text: &str) -> Result<Settings, String> {
         .map_err(|err| format!("invalid TOML syntax in {SETTINGS_FILENAME}: {err}"))?;
 
     let mut settings = Settings::default();
+
+    if let Some(general) = doc.get("general").and_then(Item::as_table_like)
+        && let Some(single) = general.get("single_instance").and_then(Item::as_bool)
+    {
+        settings.single_instance = single;
+    }
 
     if let Some(window) = doc.get("window").and_then(Item::as_table_like) {
         if let Some(maximized) = window.get("maximized").and_then(Item::as_bool) {
@@ -259,6 +283,36 @@ pub fn parse_toml(text: &str) -> Result<Settings, String> {
         }
     }
 
+    if let Some(kb) = doc.get("keybindings").and_then(Item::as_table_like) {
+        for (k, item) in kb.iter() {
+            let Some(action) = ShortcutAction::from_id(k) else {
+                continue;
+            };
+            if let Some(single_str) = item.as_str() {
+                if single_str.trim().is_empty() {
+                    settings.keybindings.set_bindings(action, Vec::new());
+                } else if let Some(parsed) = KeyBinding::parse(single_str) {
+                    settings.keybindings.set_bindings(action, vec![parsed]);
+                }
+            } else if let Some(arr) = item.as_array() {
+                let mut bindings = Vec::new();
+                let mut valid = true;
+                for elem in arr.iter() {
+                    let Some(s) = elem.as_str() else {
+                        valid = false;
+                        break;
+                    };
+                    if let Some(parsed) = KeyBinding::parse(s) {
+                        bindings.push(parsed);
+                    }
+                }
+                if valid {
+                    settings.keybindings.set_bindings(action, bindings);
+                }
+            }
+        }
+    }
+
     Ok(settings)
 }
 
@@ -285,6 +339,11 @@ impl Settings {
             .unwrap_or_default();
 
         doc["version"] = value(SETTINGS_VERSION);
+
+        {
+            let general = ensure_table(&mut doc, "general");
+            general["single_instance"] = value(self.single_instance);
+        }
 
         {
             let window = ensure_table(&mut doc, "window");
@@ -353,6 +412,26 @@ impl Settings {
             video["loop_playback"] = value(self.video_loop);
             video["auto_play_max_mb"] =
                 value(self.video_auto_play_max_mb.min(VIDEO_AUTO_PLAY_MAX_MB_CAP) as i64);
+        }
+
+        if self.keybindings.has_customizations() || doc.get("keybindings").is_some() {
+            let kb = ensure_table(&mut doc, "keybindings");
+            let overrides = self.keybindings.overrides();
+            for &action in ShortcutAction::ALL {
+                let id = action.id();
+                if let Some(bindings) = overrides.get(&action) {
+                    let mut arr = Array::new();
+                    for b in bindings {
+                        arr.push(b.to_string());
+                    }
+                    kb[id] = value(arr);
+                } else {
+                    kb.remove(id);
+                }
+            }
+            if kb.is_empty() && kb.decor().prefix().is_none() {
+                doc.remove("keybindings");
+            }
         }
 
         doc.to_string()
@@ -614,7 +693,8 @@ keep_me = \"yes\"
             VIDEO_AUTO_PLAY_MAX_MB_DEFAULT
         );
 
-        let updated = Settings {
+        let mut updated = Settings {
+            single_instance: true,
             window_maximized: true,
             zoom_mode: ZoomMode::ActualSize,
             sort_order: FolderSortOrder {
@@ -627,6 +707,15 @@ keep_me = \"yes\"
             video_auto_play_max_mb: 750,
             ..parsed
         };
+        updated.keybindings.set_bindings(
+            crate::settings::ShortcutAction::ToggleSmooth,
+            vec![crate::settings::KeyBinding::ctrl(
+                crate::settings::keybindings::KeyToken::Char('k'),
+            )],
+        );
+        updated
+            .keybindings
+            .set_bindings(crate::settings::ShortcutAction::ToggleQrReader, Vec::new());
         let serialized = updated.to_toml_string(Some(existing));
         assert!(serialized.contains("# User preferences"));
         assert!(serialized.contains("custom_flag = true"));
@@ -635,6 +724,19 @@ keep_me = \"yes\"
 
         let reparsed = parse_toml(&serialized).expect("reparse serialized TOML");
         assert_eq!(reparsed, updated);
+        assert!(reparsed.single_instance);
+        assert_eq!(
+            reparsed
+                .keybindings
+                .primary_label(crate::settings::ShortcutAction::ToggleSmooth),
+            "Ctrl+K"
+        );
+        assert!(
+            reparsed
+                .keybindings
+                .bindings_for(crate::settings::ShortcutAction::ToggleQrReader)
+                .is_empty()
+        );
 
         // Invalid individual fields fall back safely without discarding valid fields.
         let partial = "\

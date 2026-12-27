@@ -9,6 +9,7 @@ mod modals;
 mod print_modal;
 mod qr_panel;
 mod save_panel;
+mod settings_modal;
 mod state;
 mod theme;
 mod top_bar;
@@ -20,7 +21,8 @@ pub use info_panel::format_file_size;
 pub use state::{
     CensorUiState, ColorAdjustUiState, CropDragState, CropUiState, DeleteConfirmState,
     FileTreeNode, PasswordPromptState, PermanentDeleteReason, PrintModalState, QrReaderUiState,
-    RenameState, ResizeModalState, SavePanelState, Toast, UiAction, UiFrameOutput, UiState,
+    RenameState, ResizeModalState, SavePanelState, SettingsModalState, SettingsTab,
+    ShortcutCaptureTarget, ShortcutConflictPrompt, Toast, UiAction, UiFrameOutput, UiState,
     UnsavedModalState, VideoGateState, VideoUiState, WallpaperModalState, WindowsIntegrationState,
     build_wallpaper_preview_image,
 };
@@ -263,6 +265,7 @@ pub fn build_ui(ui: &mut egui::Ui, state: &mut UiState) -> UiFrameOutput {
     modals::build_wallpaper_modal(ui, state, &mut actions);
     print_modal::build_print_modal(ui, state, &mut actions);
     modals::build_windows_integration_modal(ui, state, &mut actions);
+    settings_modal::build_settings_modal(ui, state, &mut actions);
 
     UiFrameOutput {
         central_rect,

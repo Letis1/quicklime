@@ -1,9 +1,11 @@
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use crate::settings::{self, Settings, WindowRect};
+use crate::platform;
+use crate::settings::{self, Settings, VIDEO_AUTO_PLAY_MAX_MB_CAP, WindowRect};
+use crate::ui::SettingsModalState;
 
-use super::QuicklimeApp;
+use super::{AppEvent, QuicklimeApp};
 
 pub(super) struct SettingsState {
     pub(super) path: Option<PathBuf>,
@@ -101,5 +103,115 @@ impl QuicklimeApp {
             self.settings.last_saved = self.settings.current.clone();
             self.settings.save_warned = false;
         }
+    }
+
+    pub(super) fn sync_single_instance_listener(&mut self) {
+        if self.settings.current.single_instance {
+            if self.single_instance_server.is_none() {
+                let proxy = self.proxy.clone();
+                self.single_instance_server =
+                    platform::start_single_instance_listener(move |req| {
+                        let _ = proxy.send_event(AppEvent::ExternalOpenRequest(req));
+                    });
+            }
+        } else {
+            self.single_instance_server = None;
+        }
+    }
+
+    pub(super) fn open_settings_modal(&mut self) {
+        self.sync_settings_from_runtime();
+        let is_portable = self
+            .settings
+            .path
+            .as_deref()
+            .is_some_and(settings::is_portable_settings_path);
+        self.ui_state.context_menu_pos = None;
+        self.ui_state.settings_modal = Some(SettingsModalState::new(
+            self.settings.current.clone(),
+            self.settings.path.clone(),
+            is_portable,
+            self.settings.load_error.clone(),
+        ));
+        self.request_redraw();
+    }
+
+    pub(super) fn close_settings_modal(&mut self) {
+        self.ui_state.settings_modal = None;
+        self.flush_settings_if_dirty();
+        self.request_redraw();
+    }
+
+    pub(super) fn apply_settings_from_modal(&mut self, next: Settings) {
+        let prev_single = self.settings.current.single_instance;
+        self.settings.current.single_instance = next.single_instance;
+        if next.single_instance != prev_single {
+            self.sync_single_instance_listener();
+        }
+
+        if next.zoom_mode != self.camera.base_zoom_mode {
+            self.set_zoom_mode(next.zoom_mode);
+        }
+
+        if next.smooth_scaling != self.camera.smooth_scaling {
+            self.camera.smooth_scaling = next.smooth_scaling;
+            self.ui_state.smooth_scaling = next.smooth_scaling;
+            self.sync_camera_transform();
+        }
+
+        self.ui_state.match_explorer_sort = next.match_explorer_sort;
+        if next.sort_order != self.settings.current.sort_order {
+            if self.ui_state.can_resort {
+                self.apply_user_sort_order(next.sort_order);
+            } else {
+                self.settings.current.sort_order = next.sort_order;
+                self.ui_state.sort_order = next.sort_order;
+            }
+        }
+
+        let clamped_vol = (next.video_volume.clamp(0.0, 1.0) * 100.0).round() / 100.0;
+        if (clamped_vol - self.media.video_volume).abs() > 0.004
+            || next.video_muted != self.media.video_muted
+            || next.video_loop != self.media.video_loop
+        {
+            self.media.video_volume = clamped_vol;
+            self.media.video_muted = next.video_muted;
+            self.media.video_loop = next.video_loop;
+            if let Some(player) = &self.media.video_player {
+                player.set_volume(clamped_vol);
+                player.set_muted(next.video_muted);
+                player.set_looping(next.video_loop);
+            }
+            if let Some(video_ui) = &mut self.ui_state.video {
+                video_ui.volume = clamped_vol;
+                video_ui.muted = next.video_muted;
+                video_ui.looping = next.video_loop;
+            }
+        }
+
+        let clamped_max_mb = next.video_auto_play_max_mb.min(VIDEO_AUTO_PLAY_MAX_MB_CAP);
+        self.settings.current.video_auto_play_max_mb = clamped_max_mb;
+        if let Some(gate) = &mut self.ui_state.video_gate {
+            gate.threshold_mb = clamped_max_mb;
+        }
+
+        self.settings.current.keybindings = next.keybindings.clone();
+        self.ui_state.keybindings = next.keybindings;
+
+        self.sync_settings_from_runtime();
+        self.request_redraw();
+    }
+
+    pub(super) fn reveal_settings_file(&mut self) {
+        let Some(path) = self.settings.path.clone() else {
+            return;
+        };
+        if !path.exists() && self.settings.load_error.is_none() {
+            let _ = settings::save_to_path(&self.settings.current, &path);
+        }
+        if let Err(err) = platform::reveal_in_explorer(&path) {
+            self.ui_state.show_toast(err, Duration::from_secs(3));
+        }
+        self.request_redraw();
     }
 }

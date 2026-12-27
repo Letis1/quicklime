@@ -10,6 +10,7 @@ use super::theme::{
     ELEVATED_HOVER_BG, TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, WELL_BG,
 };
 use crate::render::ZoomMode;
+use crate::settings::ShortcutAction;
 
 pub(super) fn build_bottom_bar(
     ui: &mut egui::Ui,
@@ -138,33 +139,45 @@ pub(super) fn build_bottom_bar(
                             ui.spacing_mut().item_spacing.x = 2.0;
                             let media_btn = Vec2::splat(20.0);
                             let prev_tip = if state.anim_is_multi_page {
-                                "Previous page (,)"
+                                state.shortcut_tip("Previous page", ShortcutAction::StepFramePrev)
                             } else {
-                                "Previous frame (,)"
+                                state.shortcut_tip("Previous frame", ShortcutAction::StepFramePrev)
                             };
-                            if icon_button(ui, Icon::StepBack, media_btn, false, true, prev_tip)
+                            if icon_button(ui, Icon::StepBack, media_btn, false, true, &prev_tip)
                                 .clicked()
                             {
                                 actions.push(UiAction::AnimStepPrev);
                             }
                             if !state.anim_is_multi_page {
                                 let (play_icon, play_tip) = if state.anim_playing {
-                                    (Icon::Pause, "Pause animation (P)")
+                                    (
+                                        Icon::Pause,
+                                        state.shortcut_tip(
+                                            "Pause animation",
+                                            ShortcutAction::PlayPause,
+                                        ),
+                                    )
                                 } else {
-                                    (Icon::Play, "Play animation (P)")
+                                    (
+                                        Icon::Play,
+                                        state.shortcut_tip(
+                                            "Play animation",
+                                            ShortcutAction::PlayPause,
+                                        ),
+                                    )
                                 };
-                                if icon_button(ui, play_icon, media_btn, false, true, play_tip)
+                                if icon_button(ui, play_icon, media_btn, false, true, &play_tip)
                                     .clicked()
                                 {
                                     actions.push(UiAction::AnimTogglePlay);
                                 }
                             }
                             let next_tip = if state.anim_is_multi_page {
-                                "Next page (.)"
+                                state.shortcut_tip("Next page", ShortcutAction::StepFrameNext)
                             } else {
-                                "Next frame (.)"
+                                state.shortcut_tip("Next frame", ShortcutAction::StepFrameNext)
                             };
-                            if icon_button(ui, Icon::StepForward, media_btn, false, true, next_tip)
+                            if icon_button(ui, Icon::StepForward, media_btn, false, true, &next_tip)
                                 .clicked()
                             {
                                 actions.push(UiAction::AnimStepNext);
@@ -293,19 +306,25 @@ pub(super) fn build_zoom_mode_segmented(
         (
             ZoomMode::ShrinkToFit,
             "Shrink",
-            "Shrink large images to fit window (0 / /)",
+            state.shortcut_tip(
+                "Shrink large images to fit window",
+                ShortcutAction::ZoomShrinkToFit,
+            ),
             UiAction::ZoomShrinkToFit,
         ),
         (
             ZoomMode::FitToWindow,
             "Fit",
-            "Scale any image to fill window (Shift+0)",
+            state.shortcut_tip(
+                "Scale any image to fill window",
+                ShortcutAction::ZoomFitWindow,
+            ),
             UiAction::ZoomFitWindow,
         ),
         (
             ZoomMode::ActualSize,
             "1:1",
-            "Actual pixel size 100% (1 / *)",
+            state.shortcut_tip("Actual pixel size 100%", ShortcutAction::ZoomActual),
             UiAction::ZoomActual,
         ),
     ];
@@ -374,7 +393,7 @@ pub(super) fn build_zoom_mode_segmented(
                 text_color,
             );
         }
-        if resp.on_hover_text(*tip).clicked() {
+        if resp.on_hover_text(tip.as_str()).clicked() {
             actions.push(action.clone());
         }
     }
@@ -413,7 +432,7 @@ fn build_zoom_stepper(ui: &mut egui::Ui, state: &UiState, actions: &mut Vec<UiAc
                 Vec2::splat(20.0),
                 false,
                 true,
-                "Zoom out (-)",
+                &state.shortcut_tip("Zoom out", ShortcutAction::ZoomOut),
             )
             .clicked()
             {
@@ -456,7 +475,7 @@ fn build_zoom_stepper(ui: &mut egui::Ui, state: &UiState, actions: &mut Vec<UiAc
                 Vec2::splat(20.0),
                 false,
                 true,
-                "Zoom in (+)",
+                &state.shortcut_tip("Zoom in", ShortcutAction::ZoomIn),
             )
             .clicked()
             {
@@ -535,9 +554,9 @@ fn build_smooth_pill(ui: &mut egui::Ui, state: &UiState, actions: &mut Vec<UiAct
     }
 
     let tip = if state.smooth_scaling {
-        "Smooth scaling: On (S)"
+        state.shortcut_tip("Smooth scaling: On", ShortcutAction::ToggleSmooth)
     } else {
-        "Smooth scaling: Off (S)"
+        state.shortcut_tip("Smooth scaling: Off", ShortcutAction::ToggleSmooth)
     };
     if resp.on_hover_text(tip).clicked() {
         actions.push(UiAction::ToggleSmooth);

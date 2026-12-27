@@ -1,12 +1,12 @@
 use winit::event::{ElementState, KeyEvent};
-use winit::keyboard::{Key, KeyCode, PhysicalKey};
-use winit::platform::modifier_supplement::KeyEventExtModifierSupplement;
+use winit::keyboard::{KeyCode, PhysicalKey};
 
 use crate::ops::{CropTransform, QuickFilter, nudge_crop_rect};
 use crate::platform;
 use crate::render::ZoomMode;
+use crate::settings::{KeyBinding, ShortcutAction};
 use crate::source::{FolderSortOrder, SourceError};
-use crate::ui::{UiAction, WindowsIntegrationState};
+use crate::ui::{ShortcutConflictPrompt, UiAction, WindowsIntegrationState};
 
 use super::edit::SaveOutcome;
 use super::{QuicklimeApp, ZOOM_STEP_FACTOR};
@@ -105,6 +105,10 @@ impl QuicklimeApp {
                         self.request_redraw();
                     }
                 }
+                UiAction::OpenSettings => self.open_settings_modal(),
+                UiAction::CloseSettings => self.close_settings_modal(),
+                UiAction::ApplySettings(next) => self.apply_settings_from_modal(*next),
+                UiAction::RevealSettingsFile => self.reveal_settings_file(),
                 UiAction::DeleteImage => self.request_delete_active(false),
                 UiAction::RestoreLastDeleted => self.request_restore_last_deleted(),
                 UiAction::ConfirmPermanentDelete => self.confirm_permanent_delete(),
@@ -276,6 +280,54 @@ impl QuicklimeApp {
         }
     }
 
+    pub(super) fn handle_shortcut_capture_key(&mut self, key_event: &KeyEvent) {
+        if key_event.state != ElementState::Pressed || key_event.repeat {
+            return;
+        }
+        let PhysicalKey::Code(code) = key_event.physical_key else {
+            return;
+        };
+        if code == KeyCode::Escape {
+            if let Some(modal) = &mut self.ui_state.settings_modal {
+                modal.capturing = None;
+            }
+            return;
+        }
+        let ctrl = self.camera.modifiers.control_key();
+        let shift = self.camera.modifiers.shift_key();
+        let alt = self.camera.modifiers.alt_key();
+        let Some(binding) = KeyBinding::from_key_event(key_event, ctrl, shift, alt) else {
+            return;
+        };
+
+        let mut apply_draft = None;
+        if let Some(modal) = &mut self.ui_state.settings_modal
+            && let Some(target) = modal.capturing.take()
+        {
+            let conflicts = modal
+                .draft
+                .keybindings
+                .conflicts_for(target.action, binding);
+            if conflicts.is_empty() {
+                modal
+                    .draft
+                    .keybindings
+                    .assign_binding(target.action, target.slot_index, binding);
+                modal.conflict_prompt = None;
+                apply_draft = Some(modal.draft.clone());
+            } else {
+                modal.conflict_prompt = Some(ShortcutConflictPrompt {
+                    target,
+                    binding,
+                    conflicts,
+                });
+            }
+        }
+        if let Some(draft) = apply_draft {
+            self.apply_settings_from_modal(draft);
+        }
+    }
+
     pub(super) fn handle_key_event(&mut self, key_event: &KeyEvent) -> bool {
         if key_event.state != ElementState::Pressed {
             return false;
@@ -283,11 +335,12 @@ impl QuicklimeApp {
         let PhysicalKey::Code(code) = key_event.physical_key else {
             return false;
         };
-        let (base_ch, logical_ch) =
-            shortcut_chars(&key_event.key_without_modifiers(), &key_event.logical_key);
         let ctrl = self.camera.modifiers.control_key();
         let alt = self.camera.modifiers.alt_key();
         let shift = self.camera.modifiers.shift_key();
+        let in_edit_panel = self.ui_state.crop.is_some()
+            || self.ui_state.censor.is_some()
+            || self.ui_state.color_adjust.is_some();
 
         if self.ui_state.crop.is_some() {
             match code {
@@ -353,14 +406,6 @@ impl QuicklimeApp {
                     }
                     return false;
                 }
-                KeyCode::Space
-                | KeyCode::PageUp
-                | KeyCode::PageDown
-                | KeyCode::Home
-                | KeyCode::End
-                | KeyCode::F2 => {
-                    return false;
-                }
                 _ => {}
             }
         } else if self.ui_state.color_adjust.is_some() {
@@ -382,18 +427,6 @@ impl QuicklimeApp {
                         }
                         return true;
                     }
-                    return false;
-                }
-                KeyCode::ArrowLeft
-                | KeyCode::ArrowRight
-                | KeyCode::Space
-                | KeyCode::PageUp
-                | KeyCode::PageDown
-                | KeyCode::Home
-                | KeyCode::End
-                | KeyCode::Backspace
-                | KeyCode::Delete
-                | KeyCode::F2 => {
                     return false;
                 }
                 _ => {}
@@ -455,296 +488,173 @@ impl QuicklimeApp {
                     }
                     return false;
                 }
-                KeyCode::Space
-                | KeyCode::PageUp
-                | KeyCode::PageDown
-                | KeyCode::Home
-                | KeyCode::End
-                | KeyCode::F2 => {
-                    return false;
-                }
                 _ => {}
             }
         }
 
-        // Physical navigation, function, numpad, and escape keys (independent of character layout).
-        if self.media.video_player.is_some() {
-            match code {
-                KeyCode::Space if !ctrl && !alt => {
-                    if !key_event.repeat {
-                        self.toggle_video_play();
-                    }
-                    return true;
-                }
-                KeyCode::ArrowRight if shift && !ctrl && !alt => {
-                    self.seek_video_relative(5.0);
-                    return true;
-                }
-                KeyCode::ArrowLeft if shift && !ctrl && !alt => {
-                    self.seek_video_relative(-5.0);
-                    return true;
-                }
-                KeyCode::ArrowUp if !ctrl && !alt && !shift => {
-                    self.set_video_volume(self.media.video_volume + 0.05);
-                    return true;
-                }
-                KeyCode::ArrowDown if !ctrl && !alt && !shift => {
-                    self.set_video_volume(self.media.video_volume - 0.05);
-                    return true;
-                }
-                _ => {}
+        if code == KeyCode::Escape && !key_event.repeat {
+            if self.ui_state.context_menu_pos.is_some() {
+                self.ui_state.context_menu_pos = None;
+                self.request_redraw();
+                return true;
+            }
+            if self.ui_state.qr_reader.is_some() {
+                self.close_qr_reader();
+                return true;
+            }
+            if self.ui_state.fullscreen {
+                self.toggle_fullscreen();
+                return true;
             }
         }
 
-        match code {
-            KeyCode::ArrowRight | KeyCode::Space | KeyCode::PageDown => {
-                self.step_entry(1);
-                return true;
-            }
-            KeyCode::ArrowLeft | KeyCode::Backspace | KeyCode::PageUp => {
-                self.step_entry(-1);
-                return true;
-            }
-            KeyCode::Home => {
-                self.select_entry(0);
-                return true;
-            }
-            KeyCode::End => {
+        let is_video = self.media.video_player.is_some();
+        let Some(mut action) = self
+            .settings
+            .current
+            .keybindings
+            .match_key_event(key_event, ctrl, shift, alt, is_video)
+        else {
+            return false;
+        };
+
+        // Preserve Space as video Play/Pause when Space is bound to NextImage (default).
+        if is_video
+            && code == KeyCode::Space
+            && !ctrl
+            && !alt
+            && !shift
+            && action == ShortcutAction::NextImage
+        {
+            action = ShortcutAction::PlayPause;
+        }
+
+        if in_edit_panel
+            && matches!(
+                action,
+                ShortcutAction::NextImage
+                    | ShortcutAction::PrevImage
+                    | ShortcutAction::FirstImage
+                    | ShortcutAction::LastImage
+                    | ShortcutAction::Rename
+                    | ShortcutAction::DeleteToRecycleBin
+                    | ShortcutAction::DeletePermanently
+                    | ShortcutAction::OpenFile
+            )
+        {
+            return false;
+        }
+
+        if key_event.repeat && !action.allows_repeat() {
+            return false;
+        }
+
+        self.execute_shortcut_action(action)
+    }
+
+    fn execute_shortcut_action(&mut self, action: ShortcutAction) -> bool {
+        match action {
+            ShortcutAction::NextImage => self.step_entry(1),
+            ShortcutAction::PrevImage => self.step_entry(-1),
+            ShortcutAction::FirstImage => self.select_entry(0),
+            ShortcutAction::LastImage => {
                 if let Some(source) = &self.source.source
                     && !source.is_empty()
                 {
                     self.select_entry(source.len() - 1);
                 }
-                return true;
             }
-            KeyCode::NumpadDivide if !ctrl => {
-                if shift {
-                    self.set_zoom_mode(ZoomMode::FitToWindow);
-                } else {
-                    self.set_zoom_mode(ZoomMode::ShrinkToFit);
+            ShortcutAction::ZoomIn => self.zoom_by(ZOOM_STEP_FACTOR, None),
+            ShortcutAction::ZoomOut => self.zoom_by(1.0 / ZOOM_STEP_FACTOR, None),
+            ShortcutAction::ZoomShrinkToFit => self.set_zoom_mode(ZoomMode::ShrinkToFit),
+            ShortcutAction::ZoomFitWindow => self.set_zoom_mode(ZoomMode::FitToWindow),
+            ShortcutAction::ZoomActual => self.set_zoom_mode(ZoomMode::ActualSize),
+            ShortcutAction::ToggleSmooth => self.toggle_smooth(),
+            ShortcutAction::ToggleFullscreen => self.toggle_fullscreen(),
+            ShortcutAction::ToggleFilesSidebar => {
+                if self.ui_state.fullscreen {
+                    return false;
                 }
-                return true;
+                self.toggle_files_sidebar();
             }
-            KeyCode::NumpadMultiply if !ctrl => {
-                self.set_zoom_mode(ZoomMode::ActualSize);
-                return true;
+            ShortcutAction::ToggleInfoPanel => {
+                if self.ui_state.fullscreen {
+                    return false;
+                }
+                self.toggle_info_panel();
             }
-            KeyCode::NumpadAdd => {
-                self.zoom_by(ZOOM_STEP_FACTOR, None);
-                return true;
+            ShortcutAction::ToggleQrReader => self.toggle_qr_reader(),
+            ShortcutAction::OpenFile => self.request_open_file_dialog(),
+            ShortcutAction::Save => {
+                let _ = self.save_active_image(false);
             }
-            KeyCode::NumpadSubtract => {
-                self.zoom_by(1.0 / ZOOM_STEP_FACTOR, None);
-                return true;
+            ShortcutAction::SaveAs => {
+                let _ = self.save_active_image(true);
             }
-            KeyCode::F11 if !key_event.repeat && !ctrl => {
-                self.toggle_fullscreen();
-                return true;
-            }
-            KeyCode::Escape if !key_event.repeat && self.ui_state.context_menu_pos.is_some() => {
-                self.ui_state.context_menu_pos = None;
-                self.request_redraw();
-                return true;
-            }
-            KeyCode::Escape if !key_event.repeat && self.ui_state.qr_reader.is_some() => {
-                self.close_qr_reader();
-                return true;
-            }
-            KeyCode::Escape if !key_event.repeat && self.ui_state.fullscreen => {
-                self.toggle_fullscreen();
-                return true;
-            }
-            KeyCode::F2 if !key_event.repeat && !ctrl && !alt && !shift => {
-                self.request_open_rename_modal();
-                return true;
-            }
-            KeyCode::Delete if !key_event.repeat && !ctrl && !alt => {
-                self.request_delete_active(shift);
-                return true;
-            }
-            _ => {}
-        }
-
-        // Character & punctuation shortcuts use OS keyboard layout characters (QWERTZ/AZERTY safe).
-        if !ctrl && !alt && logical_ch == Some('/') {
-            self.set_zoom_mode(ZoomMode::ShrinkToFit);
-            return true;
-        }
-        if !ctrl && !alt && base_ch == Some('0') {
-            if shift {
-                self.set_zoom_mode(ZoomMode::FitToWindow);
-            } else {
-                self.set_zoom_mode(ZoomMode::ShrinkToFit);
-            }
-            return true;
-        }
-        if !ctrl && !alt && base_ch == Some('1') {
-            self.set_zoom_mode(ZoomMode::ActualSize);
-            return true;
-        }
-        if logical_ch == Some('+') || (!ctrl && !alt && !shift && base_ch == Some('=')) {
-            self.zoom_by(ZOOM_STEP_FACTOR, None);
-            return true;
-        }
-        if logical_ch == Some('-') || (!alt && base_ch == Some('-')) {
-            self.zoom_by(1.0 / ZOOM_STEP_FACTOR, None);
-            return true;
-        }
-        if !ctrl && !alt && (logical_ch == Some(',') || base_ch == Some(',')) {
-            if self.media.video_player.is_some() {
-                self.step_video_frame(false);
-            } else {
-                self.step_anim_frame(-1);
-            }
-            return true;
-        }
-        if !ctrl && !alt && (logical_ch == Some('.') || base_ch == Some('.')) {
-            if self.media.video_player.is_some() {
-                self.step_video_frame(true);
-            } else {
-                self.step_anim_frame(1);
-            }
-            return true;
-        }
-
-        let Some(ch) = base_ch else {
-            return false;
-        };
-
-        match ch {
-            's' if !key_event.repeat && ctrl && !alt => {
-                let _ = self.save_active_image(shift);
-                true
-            }
-            's' if !key_event.repeat && !ctrl && !alt => {
-                self.toggle_smooth();
-                true
-            }
-            'g' if !key_event.repeat && !ctrl && !alt && !shift => {
-                self.apply_monochrome();
-                true
-            }
-            'x' if !key_event.repeat && !ctrl && !alt => {
-                self.enter_crop_mode();
-                true
-            }
-            'c' if !key_event.repeat && !ctrl && !alt && !shift => {
-                self.enter_censor_mode();
-                true
-            }
-            'a' if !key_event.repeat && ctrl && shift && !alt => {
-                self.apply_quick_filter(QuickFilter::AutoContrast);
-                true
-            }
-            'a' if !key_event.repeat && !ctrl && !alt && !shift => {
-                self.enter_color_adjust_mode();
-                true
-            }
-            'q' if !key_event.repeat && !ctrl && !alt && !shift => {
-                self.toggle_qr_reader();
-                true
-            }
-            'r' if !key_event.repeat && ctrl && !alt => {
-                self.open_resize_dialog();
-                true
-            }
-            'r' if !key_event.repeat && !ctrl && !alt && !shift => {
-                self.apply_orientation_edit(CropTransform::RotateCw);
-                true
-            }
-            'l' if !key_event.repeat && ctrl && shift && !alt => {
-                self.apply_quick_filter(QuickFilter::AutoLevels);
-                true
-            }
-            'l' if !key_event.repeat && ctrl && !shift && !alt => {
-                self.enter_color_adjust_mode();
-                true
-            }
-            'l' if !key_event.repeat && !ctrl && !alt && !shift => {
-                self.apply_orientation_edit(CropTransform::RotateCcw);
-                true
-            }
-            'h' if !key_event.repeat && !ctrl && !alt && !shift => {
+            ShortcutAction::CopyImage => self.copy_active_image_to_clipboard(),
+            ShortcutAction::PasteImage => self.paste_from_clipboard(),
+            ShortcutAction::Rename => self.request_open_rename_modal(),
+            ShortcutAction::DeleteToRecycleBin => self.request_delete_active(false),
+            ShortcutAction::DeletePermanently => self.request_delete_active(true),
+            ShortcutAction::RevealInExplorer => self.reveal_active_in_explorer(),
+            ShortcutAction::Print => self.open_print_dialog(),
+            ShortcutAction::OpenSettings => self.open_settings_modal(),
+            ShortcutAction::CropMode => self.enter_crop_mode(),
+            ShortcutAction::CensorMode => self.enter_censor_mode(),
+            ShortcutAction::AdjustMode => self.enter_color_adjust_mode(),
+            ShortcutAction::RotateCw => self.apply_orientation_edit(CropTransform::RotateCw),
+            ShortcutAction::RotateCcw => self.apply_orientation_edit(CropTransform::RotateCcw),
+            ShortcutAction::FlipHorizontal => {
                 self.apply_orientation_edit(CropTransform::FlipHorizontal);
-                true
             }
-            'v' if !key_event.repeat && !ctrl && !alt && !shift => {
+            ShortcutAction::FlipVertical => {
                 self.apply_orientation_edit(CropTransform::FlipVertical);
-                true
             }
-            'p' if !key_event.repeat && ctrl && !alt && !shift => {
-                self.open_print_dialog();
-                true
+            ShortcutAction::Resize => self.open_resize_dialog(),
+            ShortcutAction::Monochrome => self.apply_monochrome(),
+            ShortcutAction::QuickNegative => self.apply_quick_filter(QuickFilter::Negative),
+            ShortcutAction::QuickAutoContrast => {
+                self.apply_quick_filter(QuickFilter::AutoContrast);
             }
-            'p' if !key_event.repeat && !ctrl && !alt => {
+            ShortcutAction::QuickAutoLevels => self.apply_quick_filter(QuickFilter::AutoLevels),
+            ShortcutAction::Undo => {
+                if self.edit.can_undo() {
+                    self.undo_edit();
+                } else {
+                    self.request_restore_last_deleted();
+                }
+            }
+            ShortcutAction::Redo => self.redo_edit(),
+            ShortcutAction::PlayPause => {
                 if self.media.video_player.is_some() {
                     self.toggle_video_play();
                 } else {
                     self.toggle_anim_play();
                 }
-                true
             }
-            'm' if !key_event.repeat
-                && !ctrl
-                && !alt
-                && !shift
-                && self.media.video_player.is_some() =>
-            {
-                self.toggle_video_mute();
-                true
-            }
-            'f' if !key_event.repeat && ctrl && shift && !alt => {
-                self.enter_color_adjust_mode();
-                true
-            }
-            'f' if !key_event.repeat && !ctrl && !alt => {
-                self.toggle_fullscreen();
-                true
-            }
-            'b' if !key_event.repeat && !ctrl && !alt && !self.ui_state.fullscreen => {
-                self.toggle_files_sidebar();
-                true
-            }
-            'i' if !key_event.repeat && ctrl && !shift && !alt => {
-                self.apply_quick_filter(QuickFilter::Negative);
-                true
-            }
-            'i' if !key_event.repeat && !ctrl && !alt && !self.ui_state.fullscreen => {
-                self.toggle_info_panel();
-                true
-            }
-            'c' if !key_event.repeat && ctrl && !alt => {
-                self.copy_active_image_to_clipboard();
-                true
-            }
-            'v' if !key_event.repeat && ctrl && !alt => {
-                self.paste_from_clipboard();
-                true
-            }
-            'o' if !key_event.repeat && ctrl && !alt => {
-                self.request_open_file_dialog();
-                true
-            }
-            'e' if !key_event.repeat && ctrl && shift && !alt => {
-                self.reveal_active_in_explorer();
-                true
-            }
-            'y' if !key_event.repeat && ctrl && !alt && !shift => {
-                self.redo_edit();
-                true
-            }
-            'z' if !key_event.repeat && ctrl && !alt => {
-                if shift {
-                    self.redo_edit();
-                } else if self.edit.can_undo() {
-                    self.undo_edit();
+            ShortcutAction::StepFramePrev => {
+                if self.media.video_player.is_some() {
+                    self.step_video_frame(false);
                 } else {
-                    self.request_restore_last_deleted();
+                    self.step_anim_frame(-1);
                 }
-                true
             }
-            _ => false,
+            ShortcutAction::StepFrameNext => {
+                if self.media.video_player.is_some() {
+                    self.step_video_frame(true);
+                } else {
+                    self.step_anim_frame(1);
+                }
+            }
+            ShortcutAction::VideoMute => self.toggle_video_mute(),
+            ShortcutAction::VideoSeekForward => self.seek_video_relative(5.0),
+            ShortcutAction::VideoSeekBackward => self.seek_video_relative(-5.0),
+            ShortcutAction::VideoVolumeUp => self.set_video_volume(self.media.video_volume + 0.05),
+            ShortcutAction::VideoVolumeDown => {
+                self.set_video_volume(self.media.video_volume - 0.05);
+            }
         }
+        true
     }
 
     fn toggle_files_sidebar(&mut self) {
@@ -778,60 +688,5 @@ impl QuicklimeApp {
         }
         self.sync_settings_from_runtime();
         self.request_redraw();
-    }
-}
-
-fn single_ascii_lower(key: &Key) -> Option<char> {
-    let Key::Character(s) = key else {
-        return None;
-    };
-    let mut chars = s.chars();
-    let ch = chars.next()?;
-    if chars.next().is_some() {
-        return None;
-    }
-    Some(ch.to_ascii_lowercase())
-}
-
-fn shortcut_chars(key_without_mods: &Key, logical_key: &Key) -> (Option<char>, Option<char>) {
-    (
-        single_ascii_lower(key_without_mods),
-        single_ascii_lower(logical_key),
-    )
-}
-
-#[cfg(test)]
-mod tests {
-    use winit::keyboard::Key;
-
-    use super::shortcut_chars;
-
-    #[test]
-    fn shortcut_chars_respect_qwertz_and_international_key_mappings() {
-        // German QWERTZ Z/Y and Ctrl+Y / Ctrl+Z base chars map cleanly to printed letters.
-        assert_eq!(
-            shortcut_chars(
-                &Key::Character("z".into()),
-                &Key::Character("\u{1a}".into())
-            ),
-            (Some('z'), Some('\u{1a}'))
-        );
-        assert_eq!(
-            shortcut_chars(
-                &Key::Character("y".into()),
-                &Key::Character("\u{19}".into())
-            ),
-            (Some('y'), Some('\u{19}'))
-        );
-        // German Shift+0 yields '=' while base remains '0' so Shift+0 fits without triggering '+' zoom.
-        assert_eq!(
-            shortcut_chars(&Key::Character("0".into()), &Key::Character("=".into())),
-            (Some('0'), Some('='))
-        );
-        // US Shift+'=' yields '+' on logical key; German '+' key yields '+' directly.
-        assert_eq!(
-            shortcut_chars(&Key::Character("=".into()), &Key::Character("+".into())),
-            (Some('='), Some('+'))
-        );
     }
 }

@@ -473,6 +473,67 @@ pub fn set_window_cloaked(raw_hwnd: isize, cloaked: bool) -> bool {
     }
 }
 
+/// RAII handle for the single-instance IPC listener.
+pub struct SingleInstanceServer {
+    #[cfg(windows)]
+    _inner: windows::SingleInstanceServer,
+}
+
+/// Result of attempting to acquire or hand off to a single-instance Quicklime window.
+pub enum SingleInstanceAcquire {
+    /// Another running instance accepted the request and will open/focus.
+    ForwardedToExisting,
+    /// This process is the active listener (or fallback if IPC could not initialize).
+    Primary(Option<SingleInstanceServer>),
+}
+
+/// Either forwards `open_path` to an existing single-instance Quicklime process or starts listening.
+pub fn acquire_single_instance(
+    open_path: Option<&Path>,
+    on_request: impl Fn(Option<PathBuf>) + Send + Sync + 'static,
+) -> SingleInstanceAcquire {
+    #[cfg(windows)]
+    {
+        match windows::acquire_single_instance(open_path, on_request) {
+            windows::SingleInstanceAcquire::ForwardedToExisting => {
+                SingleInstanceAcquire::ForwardedToExisting
+            }
+            windows::SingleInstanceAcquire::Primary(server) => {
+                SingleInstanceAcquire::Primary(server.map(|_inner| SingleInstanceServer { _inner }))
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = (open_path, on_request);
+        SingleInstanceAcquire::Primary(None)
+    }
+}
+
+/// Starts a single-instance IPC listener at runtime without exiting if another already exists.
+pub fn start_single_instance_listener(
+    on_request: impl Fn(Option<PathBuf>) + Send + Sync + 'static,
+) -> Option<SingleInstanceServer> {
+    #[cfg(windows)]
+    {
+        windows::start_single_instance_listener(on_request)
+            .map(|_inner| SingleInstanceServer { _inner })
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = on_request;
+        None
+    }
+}
+
+/// Restores (if minimized) and brings `raw_hwnd` to the foreground.
+pub fn bring_window_to_foreground(raw_hwnd: isize) {
+    #[cfg(windows)]
+    windows::bring_window_to_foreground(raw_hwnd);
+    #[cfg(not(windows))]
+    let _ = raw_hwnd;
+}
+
 /// RAII handle for the OS precision-touchpad pinch-to-zoom window hook.
 pub struct TouchpadPinchHook {
     #[cfg(windows)]

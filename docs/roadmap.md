@@ -42,7 +42,8 @@ The old phase numbers have been retired. Below is the complete flat backlog of r
 |---|---|---|
 | External Editor Launcher | Launch configured external editor(s) via `E` (automatic reload on external save already works) | P2 |
 | Copy File / Path Shortcuts | Global `Ctrl+Shift+C` shortcut to copy active file path or file object (`CF_HDROP`) to clipboard | P2 |
-| Preferences & Keybinding Editor UI | Graphical settings dialog, custom keybindings, and optional single-instance window toggle | P2 |
+
+*(Preferences & Keybinding Editor UI (`Ctrl+,`) and optional single-instance window mode completed.)*
 
 ---
 

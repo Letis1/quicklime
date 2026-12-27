@@ -25,8 +25,10 @@ use winit::window::{Fullscreen, Window, WindowId};
 
 use crate::cache::{DEFAULT_CACHE_BUDGET_BYTES, ImageCache, SourceId};
 use crate::codec::OutputColorProfile;
-use crate::platform::{self, PrintJobOutcome, TouchpadPinchHook, WallpaperStyle};
-use crate::settings::{self, MonitorRect, Settings, clamp_window_rect_to_monitors};
+use crate::platform::{
+    self, PrintJobOutcome, SingleInstanceServer, TouchpadPinchHook, WallpaperStyle,
+};
+use crate::settings::{MonitorRect, Settings, clamp_window_rect_to_monitors};
 use crate::source::FolderSource;
 use crate::ui::{self, UiAction, UiState};
 
@@ -75,6 +77,7 @@ pub(crate) enum AppEvent {
         delta_lines: f32,
         cursor_pos: [f32; 2],
     },
+    ExternalOpenRequest(Option<PathBuf>),
 }
 
 /// Top-level `winit` application controller owning the window, GPU state, cache, and UI state.
@@ -82,6 +85,7 @@ pub(crate) struct QuicklimeApp {
     proxy: EventLoopProxy<AppEvent>,
     window: Option<Arc<Window>>,
     touchpad_pinch_hook: Option<TouchpadPinchHook>,
+    single_instance_server: Option<SingleInstanceServer>,
     gpu: Option<GpuState>,
     egui_ctx: egui::Context,
     egui_state: Option<egui_winit::State>,
@@ -104,7 +108,14 @@ pub(crate) struct QuicklimeApp {
 
 impl QuicklimeApp {
     /// Creates the application state, optionally pre-loading `initial_path` at `t = 0 ms`.
-    pub(crate) fn new(initial_path: Option<PathBuf>, proxy: EventLoopProxy<AppEvent>) -> Self {
+    pub(crate) fn new(
+        initial_path: Option<PathBuf>,
+        proxy: EventLoopProxy<AppEvent>,
+        settings_path: Option<PathBuf>,
+        loaded_settings: Settings,
+        settings_load_error: Option<String>,
+        single_instance_server: Option<SingleInstanceServer>,
+    ) -> Self {
         let egui_ctx = egui::Context::default();
         ui::apply_theme_fast(&egui_ctx);
 
@@ -123,12 +134,6 @@ impl QuicklimeApp {
                 });
         }
 
-        let settings_path = settings::default_settings_path();
-        let (loaded_settings, settings_load_error) = match settings_path.as_deref() {
-            Some(p) => settings::load_from_path(p),
-            None => (Settings::default(), None),
-        };
-
         let ui_state = UiState {
             zoom_mode: loaded_settings.zoom_mode,
             smooth_scaling: loaded_settings.smooth_scaling,
@@ -138,6 +143,7 @@ impl QuicklimeApp {
             info_panel_width: loaded_settings.info_panel_width,
             sort_order: loaded_settings.sort_order,
             match_explorer_sort: loaded_settings.match_explorer_sort,
+            keybindings: loaded_settings.keybindings.clone(),
             ..UiState::default()
         };
 
@@ -171,6 +177,7 @@ impl QuicklimeApp {
             proxy,
             window: None,
             touchpad_pinch_hook: None,
+            single_instance_server,
             gpu: None,
             egui_ctx,
             egui_state: None,
@@ -474,6 +481,7 @@ impl QuicklimeApp {
 
 impl Drop for QuicklimeApp {
     fn drop(&mut self) {
+        self.single_instance_server = None;
         self.touchpad_pinch_hook = None;
         self.cancel_and_clear_svg_zoom();
         self.begin_shutdown_all_videos();
@@ -676,6 +684,19 @@ impl ApplicationHandler<AppEvent> for QuicklimeApp {
                     self.apply_gesture_action(action);
                 }
             }
+            AppEvent::ExternalOpenRequest(path) => {
+                if let Some(window) = &self.window {
+                    window.set_minimized(false);
+                    window.focus_window();
+                }
+                if let Some(hwnd) = self.owner_hwnd() {
+                    platform::bring_window_to_foreground(hwnd);
+                }
+                if let Some(path) = path {
+                    self.open_path(path);
+                }
+                self.request_redraw();
+            }
         }
     }
 
@@ -823,6 +844,16 @@ impl ApplicationHandler<AppEvent> for QuicklimeApp {
                     ScrollAxis::None => {}
                 }
             }
+        }
+
+        // Intercept raw keystrokes while the Preferences shortcut recorder is active so egui
+        // does not steal Tab, Space, Enter, Escape, or arrow keys.
+        if let WindowEvent::KeyboardInput { event, .. } = &event
+            && self.ui_state.is_capturing_shortcut()
+        {
+            self.handle_shortcut_capture_key(event);
+            self.request_redraw();
+            return;
         }
 
         let mut needs_redraw = false;

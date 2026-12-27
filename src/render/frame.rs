@@ -4193,4 +4193,146 @@ mod tests {
             &rgba[center_idx..center_idx + 4]
         );
     }
+
+    #[test]
+    fn headless_render_settings_modal_tabs() {
+        use crate::settings::{KeyBinding, Settings, ShortcutAction, keybindings::KeyToken};
+        use crate::ui::{
+            SettingsModalState, SettingsTab, ShortcutCaptureTarget, ShortcutConflictPrompt,
+        };
+
+        let sample_w = 640u32;
+        let sample_h = 400u32;
+        let mut sample_rgba = vec![0u8; (sample_w * sample_h * 4) as usize];
+        for y in 0..sample_h {
+            for x in 0..sample_w {
+                let i = ((y * sample_w + x) * 4) as usize;
+                sample_rgba[i] = ((x * 255) / sample_w) as u8;
+                sample_rgba[i + 1] = ((y * 255) / sample_h) as u8;
+                sample_rgba[i + 2] = 160;
+                sample_rgba[i + 3] = 255;
+            }
+        }
+
+        let mut settings = Settings {
+            single_instance: true,
+            video_volume: 0.65,
+            ..Settings::default()
+        };
+        settings.keybindings.assign_binding(
+            ShortcutAction::ToggleSmooth,
+            Some(0),
+            KeyBinding::ctrl(KeyToken::Char('k')),
+        );
+
+        let tabs = [
+            (SettingsTab::General, "settings_modal_general", None, None),
+            (SettingsTab::Video, "settings_modal_video", None, None),
+            (
+                SettingsTab::Shortcuts,
+                "settings_modal_shortcuts",
+                Some(ShortcutCaptureTarget {
+                    action: ShortcutAction::ZoomIn,
+                    slot_index: Some(0),
+                }),
+                None,
+            ),
+            (
+                SettingsTab::Shortcuts,
+                "settings_modal_shortcuts_conflict",
+                None,
+                Some(ShortcutConflictPrompt {
+                    target: ShortcutCaptureTarget {
+                        action: ShortcutAction::ToggleSmooth,
+                        slot_index: Some(0),
+                    },
+                    binding: KeyBinding::ctrl(KeyToken::Char('s')),
+                    conflicts: vec![ShortcutAction::Save],
+                }),
+            ),
+        ];
+
+        // Measure the modal's exact outer bounds (top, bottom, left, right) so every tab matches.
+        let measure_modal_bounds = |rgba: &[u8]| -> (u32, u32, u32, u32) {
+            let mut top = None;
+            let mut bottom = None;
+            for y in 44..760u32 {
+                let idx = ((y * 1280 + 640) * 4) as usize;
+                let (r, g, b) = (rgba[idx], rgba[idx + 1], rgba[idx + 2]);
+                if r >= 48 && g >= 52 && b >= 64 {
+                    if top.is_none() {
+                        top = Some(y);
+                    }
+                    bottom = Some(y);
+                }
+            }
+            let mut left = None;
+            let mut right = None;
+            for x in 100..1180u32 {
+                let idx = ((400 * 1280 + x) * 4) as usize;
+                let (r, g, b) = (rgba[idx], rgba[idx + 1], rgba[idx + 2]);
+                if r >= 48 && g >= 52 && b >= 64 {
+                    if left.is_none() {
+                        left = Some(x);
+                    }
+                    right = Some(x);
+                }
+            }
+            (
+                top.expect("modal top border"),
+                bottom.expect("modal bottom border"),
+                left.expect("modal left border"),
+                right.expect("modal right border"),
+            )
+        };
+
+        let mut baseline_bounds: Option<(u32, u32, u32, u32)> = None;
+        for (tab, frame_name, capturing, conflict) in tabs {
+            let mut modal = SettingsModalState::new(
+                settings.clone(),
+                Some(PathBuf::from(
+                    r"C:\Users\Tim\AppData\Roaming\Quicklime\quicklime.toml",
+                )),
+                false,
+                None,
+            );
+            modal.tab = tab;
+            modal.capturing = capturing;
+            modal.conflict_prompt = conflict;
+
+            let mut state = UiState {
+                source_label: Some(r"C:\Photos".to_owned()),
+                active_path: Some(PathBuf::from(r"C:\Photos\sunset.png")),
+                display_name: Some("sunset.png".to_owned()),
+                entry_index: 2,
+                entry_count: 14,
+                image_dimensions: Some((sample_w, sample_h)),
+                file_size: Some(420_000),
+                format_name: Some("PNG"),
+                keybindings: settings.keybindings.clone(),
+                settings_modal: Some(modal),
+                ..Default::default()
+            };
+
+            let (rgba, rect) = render_offscreen_frame(
+                1280,
+                800,
+                &mut state,
+                Some((sample_w, sample_h, &sample_rgba)),
+                ViewportTransform::default(),
+            );
+            maybe_dump_png(frame_name, 1280, 800, &rgba);
+            assert_eq!(rect.y, 40);
+
+            let bounds = measure_modal_bounds(&rgba);
+            if let Some(expected) = baseline_bounds {
+                assert_eq!(
+                    bounds, expected,
+                    "settings modal bounds shifted on {frame_name}: got {bounds:?}, expected {expected:?}"
+                );
+            } else {
+                baseline_bounds = Some(bounds);
+            }
+        }
+    }
 }

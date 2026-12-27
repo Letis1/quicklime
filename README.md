@@ -14,6 +14,8 @@ interface.
   inline sorting (`Name`, `Date Modified`, `Size`, `Type`), and optional automatic Windows Explorer sort matching.
 - **Info panel:** Displays dimensions, format, file size, frame count, color/ICC profile info, filesystem timestamps and
   attributes, EXIF metadata, and embedded text/XMP chunks with one-click copy.
+- **QR code reader:** On-demand local QR code scanning (`Q`) with structured payload cards (URLs, Wi-Fi, contacts,
+  email/phone/SMS/geo/2FA) and 1:1 viewport quadrilateral highlights.
 
 ### Fast Browsing & GPU Rendering
 
@@ -37,8 +39,9 @@ interface.
 - **Crop:** Draw-first interactive crop box with aspect-ratio presets, orientation swap, pixel coordinate fields,
   pixel-accurate nudging, and direct Crop to Clipboard or Crop to File.
 - **Censor:** Interactive region Blur and Pixelate (mosaic) redaction tool.
-- **Color & Contrast:** Real-time GPU-previewed Brightness, Contrast, Gamma, Hue, Saturation, and RGB balance sliders
-  with Hold-to-Compare.
+- **Adjust & Filters:** Real-time GPU-previewed Levels, Brightness, Contrast, Gamma, Hue, Saturation, RGB balance,
+  and spatial effects (Gaussian Blur, Unsharp Mask, Edge Detect, Emboss) with Hold-to-Compare, plus one-click Auto
+  Contrast, Auto Levels, Negative, and Sepia presets.
 - **Transform & Resize:** 90°/180° rotation, horizontal and vertical flip, Monochrome, and Resize, backed by multi-step
   Undo/Redo.
 - **Lossless & animated edits:** Pure-Rust lossless JPEG DCT rotation, flip, and MCU-aligned crop without re-encoding;
@@ -55,8 +58,9 @@ interface.
 - **Desktop wallpaper:** Set as Wallpaper dialog with live preview across Fill, Fit, Stretch, Tile, and Center modes.
 - **Per-user Shell integration:** Built-in Windows Integration dialog (no administrator rights required) for image file
   associations, archive `"Open with Quicklime"` right-click entries, and folder context-menu entries.
-- **Portable or AppData config:** Persists window layout and preferences in `%APPDATA%\Quicklime\quicklime.toml`, or
-  automatically runs in portable mode when `quicklime.toml` exists beside `quicklime.exe`.
+- **Portable or AppData config & Preferences UI:** Graphical Settings dialog (`Ctrl+,`) covering General, Video, and
+  searchable live Keybinding Editor with conflict detection, optional single-instance window mode, and automatic
+  portable mode when `quicklime.toml` exists beside `quicklime.exe`.
 
 ## Supported Formats
 

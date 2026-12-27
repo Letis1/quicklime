@@ -7,6 +7,7 @@ use super::theme::{
     ACCENT, ACTIVE_PILL_BG, BORDER_STRONG, BORDER_SUBTLE, CHROME_BG, ELEVATED_BG, MENU_WIDTH,
     TEXT_MUTED, TEXT_PRIMARY, TEXT_SECONDARY, WELL_BG,
 };
+use crate::settings::ShortcutAction;
 
 pub(super) fn build_top_bar(
     ui: &mut egui::Ui,
@@ -49,7 +50,10 @@ pub(super) fn build_top_bar(
                             btn_h,
                             state.files_sidebar_open && !edit_tool_active,
                             true,
-                            "Files & archive tree (B)",
+                            &state.shortcut_tip(
+                                "Files & archive tree",
+                                ShortcutAction::ToggleFilesSidebar,
+                            ),
                         )
                         .clicked()
                         {
@@ -63,7 +67,10 @@ pub(super) fn build_top_bar(
                             btn_h,
                             false,
                             true,
-                            "Open image, archive, or folder (Ctrl+O)",
+                            &state.shortcut_tip(
+                                "Open image, archive, or folder",
+                                ShortcutAction::OpenFile,
+                            ),
                         )
                         .clicked()
                         {
@@ -99,9 +106,10 @@ pub(super) fn build_top_bar(
 
                         if state.edit_dirty {
                             let save_tip = if state.can_save_in_place {
-                                "Save edited image (Ctrl+S)"
+                                state.shortcut_tip("Save edited image", ShortcutAction::Save)
                             } else {
-                                "Save edited image as... (Ctrl+Shift+S)"
+                                state
+                                    .shortcut_tip("Save edited image as...", ShortcutAction::SaveAs)
                             };
                             if pill_toggle_button(
                                 ui,
@@ -110,7 +118,7 @@ pub(super) fn build_top_bar(
                                 btn_h,
                                 false,
                                 has_image_top,
-                                save_tip,
+                                &save_tip,
                             )
                             .clicked()
                             {
@@ -170,7 +178,10 @@ pub(super) fn build_top_bar(
                             icon_btn,
                             false,
                             true,
-                            "Toggle fullscreen (F / F11)",
+                            &state.shortcut_tip(
+                                "Toggle fullscreen",
+                                ShortcutAction::ToggleFullscreen,
+                            ),
                         )
                         .clicked()
                         {
@@ -184,7 +195,7 @@ pub(super) fn build_top_bar(
                             btn_h,
                             state.info_panel_open && state.qr_reader.is_none(),
                             true,
-                            "Image info (I)",
+                            &state.shortcut_tip("Image info", ShortcutAction::ToggleInfoPanel),
                         )
                         .clicked()
                         {
@@ -198,7 +209,7 @@ pub(super) fn build_top_bar(
                             btn_h,
                             state.qr_reader.is_some(),
                             can_edit_image,
-                            "Scan QR codes (Q)",
+                            &state.shortcut_tip("Scan QR codes", ShortcutAction::ToggleQrReader),
                         )
                         .clicked()
                         {
@@ -244,7 +255,7 @@ pub(super) fn build_top_bar(
                                 Vec2::splat(step_w),
                                 false,
                                 can_navigate,
-                                "Previous image (Left / Wheel Up)",
+                                &state.shortcut_tip("Previous image", ShortcutAction::PrevImage),
                             )
                             .clicked()
                             {
@@ -259,7 +270,7 @@ pub(super) fn build_top_bar(
                                 Vec2::splat(step_w),
                                 false,
                                 can_navigate,
-                                "Next image (Right / Wheel Down)",
+                                &state.shortcut_tip("Next image", ShortcutAction::NextImage),
                             )
                             .clicked()
                             {
