@@ -306,7 +306,7 @@ pub fn parse_toml(text: &str) -> Result<Settings, String> {
                         bindings.push(parsed);
                     }
                 }
-                if valid {
+                if valid && (arr.is_empty() || !bindings.is_empty()) {
                     settings.keybindings.set_bindings(action, bindings);
                 }
             }
@@ -324,7 +324,8 @@ fn as_f32_num(item: &Item) -> Option<f32> {
 
 fn ensure_table<'a>(doc: &'a mut DocumentMut, key: &str) -> &'a mut Table {
     if !doc.get(key).is_some_and(Item::is_table) {
-        doc[key] = Item::Table(Table::new());
+        let existing = doc.remove(key).unwrap_or_default();
+        doc[key] = Item::Table(existing.into_table().unwrap_or_default());
     }
     doc[key]
         .as_table_mut()
@@ -333,9 +334,11 @@ fn ensure_table<'a>(doc: &'a mut DocumentMut, key: &str) -> &'a mut Table {
 
 impl Settings {
     /// Serializes `self` to TOML, preserving comments and unrecognized keys from `existing_text`.
-    pub fn to_toml_string(&self, existing_text: Option<&str>) -> String {
+    pub fn to_toml_string(&self, existing_text: Option<&str>) -> Result<String, String> {
         let mut doc = existing_text
-            .and_then(|t| t.parse::<DocumentMut>().ok())
+            .map(str::parse::<DocumentMut>)
+            .transpose()
+            .map_err(|err| format!("invalid TOML syntax in {SETTINGS_FILENAME}: {err}"))?
             .unwrap_or_default();
 
         doc["version"] = value(SETTINGS_VERSION);
@@ -434,7 +437,7 @@ impl Settings {
             }
         }
 
-        doc.to_string()
+        Ok(doc.to_string())
     }
 }
 
@@ -463,8 +466,12 @@ pub fn load_from_path(path: &Path) -> (Settings, Option<String>) {
 
 /// Atomically writes `settings` to `path` via a sibling temp file, preserving comments/unknown keys.
 pub fn save_to_path(settings: &Settings, path: &Path) -> Result<(), String> {
-    let existing = std::fs::read_to_string(path).ok();
-    let content = settings.to_toml_string(existing.as_deref());
+    let existing = match std::fs::read_to_string(path) {
+        Ok(text) => Some(text),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => None,
+        Err(err) => return Err(format!("failed to read {}: {err}", path.display())),
+    };
+    let content = settings.to_toml_string(existing.as_deref())?;
 
     let parent = path
         .parent()
@@ -716,7 +723,7 @@ keep_me = \"yes\"
         updated
             .keybindings
             .set_bindings(crate::settings::ShortcutAction::ToggleQrReader, Vec::new());
-        let serialized = updated.to_toml_string(Some(existing));
+        let serialized = updated.to_toml_string(Some(existing)).unwrap();
         assert!(serialized.contains("# User preferences"));
         assert!(serialized.contains("custom_flag = true"));
         assert!(serialized.contains("[future_section]"));
@@ -768,6 +775,32 @@ auto_play_max_mb = 999999999
         assert_eq!(fallback.sort_order, FolderSortOrder::default());
         assert!(fallback.match_explorer_sort);
         assert_eq!(fallback.video_auto_play_max_mb, VIDEO_AUTO_PLAY_MAX_MB_CAP);
+    }
+
+    #[test]
+    fn invalid_shortcuts_fall_back_without_losing_explicit_unbindings_or_inline_keys() {
+        use super::ShortcutAction;
+        let text = r#"
+general = { single_instance = true, extra = 42 }
+keybindings = { save = ["日本語"], print = [], undo = ["未知", "Ctrl+U"], extra = "ok" }
+"#;
+        let settings = parse_toml(text).unwrap();
+        assert!(!settings.keybindings.is_customized(ShortcutAction::Save));
+        assert!(
+            settings
+                .keybindings
+                .bindings_for(ShortcutAction::Print)
+                .is_empty()
+        );
+        assert_eq!(
+            settings.keybindings.primary_label(ShortcutAction::Undo),
+            "Ctrl+U"
+        );
+        let saved = settings.to_toml_string(Some(text)).unwrap();
+        let doc = saved.parse::<toml_edit::DocumentMut>().unwrap();
+        assert_eq!(doc["general"]["extra"].as_integer(), Some(42));
+        assert_eq!(doc["keybindings"]["extra"].as_str(), Some("ok"));
+        assert_eq!(parse_toml(&saved).unwrap(), settings);
     }
 
     #[test]
@@ -860,6 +893,12 @@ auto_play_max_mb = 999999999
             .map(|e| e.file_name().to_string_lossy().into_owned())
             .collect();
         assert_eq!(entries, vec!["quicklime.toml".to_string()]);
+
+        for invalid in [b"[unfinished".as_slice(), &[0xff, 0xfe]] {
+            std::fs::write(&path, invalid).unwrap();
+            assert!(save_to_path(&updated, &path).is_err());
+            assert_eq!(std::fs::read(&path).unwrap(), invalid);
+        }
 
         let _ = std::fs::remove_dir_all(&root);
     }
