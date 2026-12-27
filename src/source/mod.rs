@@ -30,6 +30,17 @@ pub struct EntryRevision {
     pub modified: Option<SystemTime>,
 }
 
+impl EntryRevision {
+    /// Reads the current size and modification time of a file on disk.
+    pub fn from_path(path: &Path) -> Option<Self> {
+        let meta = std::fs::metadata(path).ok()?;
+        meta.is_file().then(|| Self {
+            byte_size: meta.len(),
+            modified: meta.modified().ok(),
+        })
+    }
+}
+
 /// Operations supported by an `ImageSource`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 #[allow(dead_code)]

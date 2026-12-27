@@ -17,6 +17,7 @@ pub use color::OutputColorProfile;
 pub use encode::{
     DEFAULT_JPEG_QUALITY, PngCompressionLevel, SaveFormat, SaveOptions, TiffCompression,
     detect_webp_is_lossless, encode_rgba_to_format, encode_rgba_with_options, write_file_atomic,
+    write_file_atomic_checked,
 };
 pub use svg::{
     SVG_MAX_TEXTURE_DIM, SVG_RERASTER_MIN_ZOOM, SvgRasterizedRegion, SvgVectorSource,

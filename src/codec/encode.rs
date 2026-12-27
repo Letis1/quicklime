@@ -677,6 +677,16 @@ pub fn encode_rgba_with_options(
 
 /// Writes `bytes` to `target` atomically via a sibling temp file, preserving the original on error.
 pub fn write_file_atomic(target: &Path, bytes: &[u8]) -> Result<(), String> {
+    write_file_atomic_checked(target, bytes, None).map(|_| ())
+}
+
+/// Checks the backing revision immediately before replacement and returns the staged revision.
+pub fn write_file_atomic_checked(
+    target: &Path,
+    bytes: &[u8],
+    expected: Option<crate::source::EntryRevision>,
+) -> Result<crate::source::EntryRevision, String> {
+    use crate::source::EntryRevision;
     let parent = target
         .parent()
         .filter(|p| !p.as_os_str().is_empty())
@@ -732,12 +742,20 @@ pub fn write_file_atomic(target: &Path, bytes: &[u8]) -> Result<(), String> {
         return Err(err);
     }
 
+    let Some(revision) = EntryRevision::from_path(&tmp_path) else {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err("Cannot verify temporary save file".to_owned());
+    };
+    if expected.is_some() && EntryRevision::from_path(target) != expected {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err("Original file changed or is no longer available".to_owned());
+    }
     if let Err(err) = platform::replace_file_atomic(&tmp_path, target) {
         let _ = std::fs::remove_file(&tmp_path);
         return Err(err);
     }
 
-    Ok(())
+    Ok(revision)
 }
 
 #[cfg(test)]
@@ -977,10 +995,19 @@ mod tests {
         let target = dir.join("edited.png");
 
         std::fs::write(&target, b"old bytes").expect("seed target");
+        let original = crate::source::EntryRevision::from_path(&target).unwrap();
         write_file_atomic(&target, b"new atomic bytes").expect("atomic write");
+        assert!(super::write_file_atomic_checked(&target, b"stale edit", Some(original)).is_err());
         assert_eq!(
             std::fs::read(&target).expect("read replaced target"),
             b"new atomic bytes"
+        );
+        let current = crate::source::EntryRevision::from_path(&target).unwrap();
+        let written =
+            super::write_file_atomic_checked(&target, b"another save", Some(current)).unwrap();
+        assert_eq!(
+            crate::source::EntryRevision::from_path(&target),
+            Some(written)
         );
 
         let leftovers: Vec<_> = std::fs::read_dir(&dir)
