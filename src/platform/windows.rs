@@ -61,14 +61,13 @@ use windows::Win32::UI::Shell::{
     ShellWindows,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    AllowSetForegroundWindow, CREATESTRUCTW, CreatePopupMenu, CreateWindowExW, DefWindowProcW,
-    DestroyMenu, DestroyWindow, DispatchMessageW, FindWindowExW, GA_ROOT, GWLP_USERDATA,
-    GetAncestor, GetForegroundWindow, GetMessageW, GetWindowLongPtrW, GetWindowThreadProcessId,
-    HMENU, HWND_MESSAGE, IsIconic, MB_ICONERROR, MB_OK, MSG, MessageBoxW, PostMessageW,
-    PostQuitMessage, RegisterClassW, SMTO_ABORTIFHUNG, SMTO_BLOCK, SPI_SETDESKWALLPAPER,
-    SPIF_SENDCHANGE, SPIF_UPDATEINIFILE, SW_RESTORE, SW_SHOWNORMAL, SendMessageTimeoutW,
-    SetForegroundWindow, SetWindowLongPtrW, ShowWindow, SystemParametersInfoW, WINDOW_EX_STYLE,
-    WINDOW_STYLE, WM_CLOSE, WM_COPYDATA, WM_NCCREATE, WM_NCDESTROY, WNDCLASSW,
+    AllowSetForegroundWindow, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu,
+    DestroyWindow, DispatchMessageW, FindWindowExW, GA_ROOT, GetAncestor, GetForegroundWindow,
+    GetMessageW, GetWindowThreadProcessId, HMENU, HWND_MESSAGE, IsIconic, MB_ICONERROR, MB_OK, MSG,
+    MessageBoxW, PostMessageW, PostQuitMessage, RegisterClassW, SMTO_ABORTIFHUNG, SMTO_BLOCK,
+    SPI_SETDESKWALLPAPER, SPIF_SENDCHANGE, SPIF_UPDATEINIFILE, SW_RESTORE, SW_SHOWNORMAL,
+    SendMessageTimeoutW, SetForegroundWindow, ShowWindow, SystemParametersInfoW, WINDOW_EX_STYLE,
+    WINDOW_STYLE, WM_CLOSE, WM_COPYDATA, WM_NCDESTROY, WNDCLASSW,
 };
 use windows::core::{
     BOOL, GUID, HRESULT, HSTRING, Interface, PCSTR, PCWSTR, PWSTR, Ref, implement, s, w,
@@ -2214,6 +2213,11 @@ const MAX_SINGLE_INSTANCE_PAYLOAD_BYTES: usize = 65_536;
 
 type SingleInstanceCallback = Box<dyn Fn(Option<PathBuf>) + Send + Sync>;
 
+thread_local! {
+    // Each listener owns one message window on a dedicated thread.
+    static SINGLE_INSTANCE_CALLBACK: std::cell::OnceCell<SingleInstanceCallback> = const { std::cell::OnceCell::new() };
+}
+
 pub enum SingleInstanceAcquire {
     ForwardedToExisting,
     Primary(Option<SingleInstanceServer>),
@@ -2284,16 +2288,6 @@ unsafe extern "system" fn single_instance_wnd_proc(
     lparam: LPARAM,
 ) -> LRESULT {
     match msg {
-        WM_NCCREATE => {
-            let cs = lparam.0 as *const CREATESTRUCTW;
-            if !cs.is_null() {
-                let param = unsafe { (*cs).lpCreateParams };
-                unsafe {
-                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, param as isize);
-                }
-            }
-            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
-        }
         WM_COPYDATA => {
             let cds_ptr = lparam.0 as *const COPYDATASTRUCT;
             if cds_ptr.is_null() {
@@ -2326,49 +2320,41 @@ unsafe extern "system" fn single_instance_wnd_proc(
                 }
             };
 
-            let cb_ptr =
-                unsafe { GetWindowLongPtrW(hwnd, GWLP_USERDATA) } as *const SingleInstanceCallback;
-            if !cb_ptr.is_null() {
-                let callback = unsafe { &*cb_ptr };
+            SINGLE_INSTANCE_CALLBACK.with(|slot| {
+                let Some(callback) = slot.get() else {
+                    return LRESULT(0);
+                };
                 callback(path);
-            }
-            LRESULT(SINGLE_INSTANCE_ACK as isize)
+                LRESULT(SINGLE_INSTANCE_ACK as isize)
+            })
         }
         WM_CLOSE => {
             let _ = unsafe { DestroyWindow(hwnd) };
             LRESULT(0)
         }
-        WM_NCDESTROY => {
-            let cb_ptr =
-                unsafe { SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0) } as *mut SingleInstanceCallback;
-            if !cb_ptr.is_null() {
-                unsafe {
-                    drop(Box::from_raw(cb_ptr));
-                }
-            }
-            unsafe { PostQuitMessage(0) };
-            LRESULT(0)
-        }
+        WM_NCDESTROY => unsafe {
+            PostQuitMessage(0);
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        },
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
     }
 }
 
-fn try_send_to_window(window_name: &str, open_path: Option<&Path>) -> bool {
+fn single_instance_window(window_name: &str) -> Option<HWND> {
     let title_wide: Vec<u16> = window_name.encode_utf16().chain(Some(0)).collect();
-    let Ok(target_hwnd) = (unsafe {
+    unsafe {
         FindWindowExW(
             Some(HWND_MESSAGE),
             None,
             SINGLE_INSTANCE_CLASS,
             PCWSTR(title_wide.as_ptr()),
         )
-    }) else {
-        return false;
-    };
-    if target_hwnd.0.is_null() {
-        return false;
     }
+    .ok()
+    .filter(|hwnd| !hwnd.0.is_null())
+}
 
+fn try_send_to_window(target_hwnd: HWND, open_path: Option<&Path>) -> bool {
     let mut target_pid = 0u32;
     unsafe {
         GetWindowThreadProcessId(target_hwnd, Some(&mut target_pid));
@@ -2427,13 +2413,12 @@ fn spawn_single_instance_listener(
 ) -> Option<SingleInstanceServer> {
     ensure_single_instance_class_registered();
     let title_wide: Vec<u16> = window_name.encode_utf16().chain(Some(0)).collect();
-    let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel::<Option<isize>>(1);
-    let callback: SingleInstanceCallback = Box::new(on_request);
+    // The listener must hand off its window before it can enter the message loop.
+    let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(0);
 
     let thread = thread::Builder::new()
         .name("quicklime-single-instance".to_owned())
         .spawn(move || {
-            let boxed_ptr = Box::into_raw(Box::new(callback));
             let hwnd = unsafe {
                 CreateWindowExW(
                     WINDOW_EX_STYLE(0),
@@ -2447,17 +2432,19 @@ fn spawn_single_instance_listener(
                     Some(HWND_MESSAGE),
                     None,
                     None,
-                    Some(boxed_ptr.cast::<c_void>()),
+                    None,
                 )
             };
             let Ok(hwnd) = hwnd else {
-                unsafe {
-                    drop(Box::from_raw(boxed_ptr));
-                }
-                let _ = ready_tx.send(None);
                 return;
             };
-            let _ = ready_tx.send(Some(hwnd.0 as isize));
+            SINGLE_INSTANCE_CALLBACK.with(|slot| {
+                slot.get_or_init(|| Box::new(on_request));
+            });
+            if ready_tx.send(hwnd.0 as isize).is_err() {
+                let _ = unsafe { DestroyWindow(hwnd) };
+                return;
+            }
 
             let mut msg = MSG::default();
             loop {
@@ -2472,16 +2459,11 @@ fn spawn_single_instance_listener(
         })
         .ok()?;
 
-    match ready_rx.recv_timeout(Duration::from_secs(2)) {
-        Ok(Some(hwnd_raw)) if hwnd_raw != 0 => Some(SingleInstanceServer {
-            hwnd_raw,
-            thread: Some(thread),
-        }),
-        _ => {
-            let _ = thread.join();
-            None
-        }
-    }
+    let hwnd_raw = ready_rx.recv_timeout(Duration::from_secs(2)).ok()?;
+    Some(SingleInstanceServer {
+        hwnd_raw,
+        thread: Some(thread),
+    })
 }
 
 pub fn acquire_single_instance(
@@ -2496,31 +2478,25 @@ fn acquire_single_instance_named(
     open_path: Option<&Path>,
     on_request: impl Fn(Option<PathBuf>) + Send + Sync + 'static,
 ) -> SingleInstanceAcquire {
-    let _gate = StartupGateMutex::acquire(SINGLE_INSTANCE_MUTEX);
-    if try_send_to_window(window_name, open_path) {
-        return SingleInstanceAcquire::ForwardedToExisting;
+    let gate = StartupGateMutex::acquire(SINGLE_INSTANCE_MUTEX);
+    if let Some(hwnd) = single_instance_window(window_name) {
+        return if try_send_to_window(hwnd, open_path) {
+            SingleInstanceAcquire::ForwardedToExisting
+        } else {
+            SingleInstanceAcquire::Primary(None)
+        };
     }
-    let server = spawn_single_instance_listener(window_name, on_request);
+    let server = gate
+        .as_ref()
+        .and_then(|_| spawn_single_instance_listener(window_name, on_request));
     SingleInstanceAcquire::Primary(server)
 }
 
 pub fn start_single_instance_listener(
     on_request: impl Fn(Option<PathBuf>) + Send + Sync + 'static,
 ) -> Option<SingleInstanceServer> {
-    let _gate = StartupGateMutex::acquire(SINGLE_INSTANCE_MUTEX);
-    let title_wide: Vec<u16> = SINGLE_INSTANCE_WINDOW
-        .encode_utf16()
-        .chain(Some(0))
-        .collect();
-    let existing = unsafe {
-        FindWindowExW(
-            Some(HWND_MESSAGE),
-            None,
-            SINGLE_INSTANCE_CLASS,
-            PCWSTR(title_wide.as_ptr()),
-        )
-    };
-    if existing.is_ok_and(|h| !h.0.is_null()) {
+    let _gate = StartupGateMutex::acquire(SINGLE_INSTANCE_MUTEX)?;
+    if single_instance_window(SINGLE_INSTANCE_WINDOW).is_some() {
         return None;
     }
     spawn_single_instance_listener(SINGLE_INSTANCE_WINDOW, on_request)
@@ -3011,7 +2987,13 @@ mod tests {
             Some(sample_path)
         );
 
-        assert!(super::try_send_to_window(&unique_name, None));
+        let oversized = PathBuf::from("a".repeat(super::MAX_SINGLE_INSTANCE_PAYLOAD_BYTES));
+        assert!(matches!(
+            super::acquire_single_instance_named(&unique_name, Some(&oversized), |_| {}),
+            super::SingleInstanceAcquire::Primary(None)
+        ));
+        let hwnd = super::single_instance_window(&unique_name).unwrap();
+        assert!(super::try_send_to_window(hwnd, None));
         assert_eq!(
             rx.recv_timeout(Duration::from_secs(2))
                 .expect("primary should receive focus-only request"),
@@ -3019,6 +3001,6 @@ mod tests {
         );
 
         drop(primary);
-        assert!(!super::try_send_to_window(&unique_name, None));
+        assert!(super::single_instance_window(&unique_name).is_none());
     }
 }
