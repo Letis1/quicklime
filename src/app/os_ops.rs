@@ -10,7 +10,7 @@ use crate::codec::{
 };
 use crate::ops::{
     DEFAULT_SOURCE_DPI, DeletedFileRecord, FileUndoStack, PrintOrientation, PrintSettings,
-    dirs_match, extract_dpi_from_metadata, next_index_after_delete, validate_rename_filename,
+    dirs_match, extract_dpi_from_metadata, validate_rename_filename,
 };
 use crate::platform::{
     self, ClipboardContent, DragOutOutcome, PrintJob, PrintJobOutcome, RecycleOutcome,
@@ -33,6 +33,7 @@ use super::{AppEvent, QuicklimeApp, absolutize_path, archive_password_key, paths
 
 pub(crate) struct FileOpOutcome {
     op_id: u64,
+    edit_generation: u64,
     source_id: SourceId,
     folder_dir: PathBuf,
     kind: FileOpResultKind,
@@ -658,19 +659,15 @@ impl QuicklimeApp {
     }
 
     pub(super) fn prepare_drag_out_file(&mut self) -> Result<DragOutFile, String> {
-        if self.edit.session.is_none()
-            && self
-                .edit
-                .anim_edit
-                .as_ref()
-                .is_some_and(|(_, s)| !s.current().is_identity() || s.is_dirty())
-        {
+        if self.edit.session.is_none() && self.edit.anim_edit.is_some() {
             let (_, staged_file) = self.resolve_edited_anim_staged()?;
             return Ok(DragOutFile::CachedAnim(staged_file));
         }
 
-        let is_edited = self.edit.has_unsaved_edits();
-        if !is_edited && let Some(source) = &self.source.source {
+        // Save As marks edits clean without changing the backing file.
+        if self.edit.session.is_none()
+            && let Some(source) = &self.source.source
+        {
             if let Some(path) = source.entry_path(self.source.active_index)
                 && path.is_file()
             {
@@ -813,9 +810,11 @@ impl QuicklimeApp {
     ) -> Result<(), String> {
         self.os_ops.next_file_op_id += 1;
         let op_id = self.os_ops.next_file_op_id;
+        let edit_generation = self.edit.generation;
         let source_id = self.source.source_id;
         let proxy = self.proxy.clone();
         self.os_ops.active_file_op_id = Some(op_id);
+        self.source.folder_rescan_pending |= self.source.folder_rescan_in_flight;
         self.ui_state.file_op_label = Some(status_label);
         self.request_redraw();
 
@@ -830,6 +829,7 @@ impl QuicklimeApp {
                 };
                 let _ = proxy.send_event(AppEvent::FileOpFinished(Box::new(FileOpOutcome {
                     op_id,
+                    edit_generation,
                     source_id,
                     folder_dir,
                     kind,
@@ -848,6 +848,22 @@ impl QuicklimeApp {
     }
 
     pub(super) fn request_delete_active(&mut self, permanent: bool) {
+        if self.edit.has_unsaved_edits()
+            && self.source.active_folder.is_some()
+            && !self.source.active_file_unavailable()
+            && !self.ui_state.has_modal()
+            && let Some(entry_id) = self.source.active_entry_id.clone()
+            && !self.guard_unsaved(PendingUnsavedAction::Delete {
+                entry_id,
+                permanent,
+            })
+        {
+            return;
+        }
+        self.delete_active_immediate(permanent);
+    }
+
+    pub(super) fn delete_active_immediate(&mut self, permanent: bool) {
         if self.source.active_file_unavailable() {
             self.ui_state
                 .show_toast("Original file unavailable", Duration::from_secs(3));
@@ -897,7 +913,10 @@ impl QuicklimeApp {
         let Some(path) = folder.entry_path(index) else {
             return;
         };
-        let revision = folder.entry_revision(index);
+        let revision = self
+            .source
+            .backing_revision
+            .unwrap_or_else(|| folder.entry_revision(index));
         let meta = folder.entry_meta(index);
         let display_name = meta
             .as_ref()
@@ -931,7 +950,11 @@ impl QuicklimeApp {
                     for mut player in players_to_release {
                         player.shutdown_blocking();
                     }
-                    let result = platform::move_to_recycle_bin(&path);
+                    let result = if EntryRevision::from_path(&path) == Some(revision) {
+                        platform::move_to_recycle_bin(&path)
+                    } else {
+                        Err("File changed or is no longer available".to_owned())
+                    };
                     FileOpResultKind::Recycle {
                         entry_id,
                         revision,
@@ -1095,7 +1118,10 @@ impl QuicklimeApp {
         let Some(old_path) = folder.entry_path(index) else {
             return;
         };
-        let expected_revision = folder.entry_revision(index);
+        let expected_revision = self
+            .source
+            .backing_revision
+            .unwrap_or_else(|| folder.entry_revision(index));
         let old_name = folder
             .entry_meta(index)
             .map(|m| m.display_name)
@@ -1300,10 +1326,10 @@ impl QuicklimeApp {
                         recycled,
                     });
                     self.sync_undo_ui_state();
-                    self.reconcile_entry_removed(&entry_id, &path);
+                    self.reconcile_entry_removed(&entry_id, &path, outcome.edit_generation);
                 }
                 Ok(RecycleOutcome::RecycledWithoutRestoreId) => {
-                    self.reconcile_entry_removed(&entry_id, &path);
+                    self.reconcile_entry_removed(&entry_id, &path, outcome.edit_generation);
                 }
                 Ok(RecycleOutcome::NotRecyclable(reason)) => {
                     self.reopen_active_video_if_released();
@@ -1343,7 +1369,7 @@ impl QuicklimeApp {
                         .and_then(|f| f.entry_id_matching_path(&entry_id, dummy_path))
                         .unwrap_or_else(|| entry_id.clone());
                     self.cache.remove_entry(self.source.source_id, &resolved_id);
-                    self.reconcile_entry_removed(&resolved_id, dummy_path);
+                    self.reconcile_entry_removed(&resolved_id, dummy_path, outcome.edit_generation);
                 }
                 Err(err) => {
                     self.reopen_active_video_if_released();
@@ -1362,10 +1388,18 @@ impl QuicklimeApp {
                         Ok((updated, restored_index)) => {
                             let updated_arc = Arc::new(updated);
                             let source: Arc<dyn ImageSource> = updated_arc.clone();
+                            if let Some(active_id) = &self.source.active_entry_id
+                                && let Some(index) = updated_arc.index_of(active_id)
+                            {
+                                self.source.active_index = index;
+                                self.ui_state.entry_index = index;
+                                self.ui_state.entry_count = updated_arc.len();
+                            }
                             self.source.active_folder = Some(updated_arc);
                             self.ui_state
                                 .update_entries_preserving_filter(source.entry_summaries());
                             self.source.source = Some(source);
+                            self.update_window_title();
                             self.select_entry(restored_index);
                         }
                         Err(err) => {
@@ -1402,34 +1436,40 @@ impl QuicklimeApp {
                     let Some(folder) = self.source.active_folder.clone() else {
                         return;
                     };
-                    let old_len = folder.len();
-                    let old_idx = folder.index_of(&old_id).unwrap_or(self.source.active_index);
                     match folder.with_renamed_file(&old_id, &new_path) {
                         Ok((updated, maybe_new_idx)) => {
-                            let updated_arc = Arc::new(updated);
-                            let source: Arc<dyn ImageSource> = updated_arc.clone();
-                            self.source.active_folder = Some(updated_arc.clone());
-                            self.ui_state
-                                .update_entries_preserving_filter(source.entry_summaries());
-                            self.source.source = Some(source);
-
-                            if let Some(new_idx) = maybe_new_idx {
-                                if let Some(new_key) = cache_key_for(
-                                    updated_arc.as_ref(),
-                                    self.source.source_id,
-                                    new_idx,
-                                ) {
+                            let was_active = self.source.active_entry_id.as_ref() == Some(&old_id);
+                            if was_active
+                                && !self.edit.has_unsaved_edits()
+                                && let Some(index) = maybe_new_idx
+                                && (entry_is_video(&updated, index)
+                                    || entry_is_video(folder.as_ref(), self.source.active_index))
+                            {
+                                let folder = Arc::new(updated);
+                                self.ui_state
+                                    .update_entries_preserving_filter(folder.entry_summaries());
+                                self.source.active_folder = Some(folder.clone());
+                                self.source.source = Some(folder);
+                                self.select_entry_immediate(index);
+                                return;
+                            }
+                            if let Some(new_idx) = maybe_new_idx
+                                && !entry_is_video(&updated, new_idx)
+                                && let Some(new_key) =
+                                    cache_key_for(&updated, self.source.source_id, new_idx)
+                                && new_key.revision == old_key.revision
+                            {
+                                if was_active {
+                                    self.source.active_entry_id = Some(new_key.entry_id.clone());
+                                }
+                                if same_source {
                                     self.cache.rename_entry(&old_key, new_key);
                                 }
-                                self.select_entry(new_idx);
                             } else {
                                 self.cache.remove_entry(self.source.source_id, &old_id);
-                                if let Some(next_idx) = next_index_after_delete(old_idx, old_len) {
-                                    self.select_entry(next_idx);
-                                } else {
-                                    self.enter_empty_folder_state();
-                                }
                             }
+                            self.apply_folder_rescan_result(Ok(updated));
+                            self.sync_edit_ui_state();
                         }
                         Err(err) => {
                             self.ui_state.show_toast(

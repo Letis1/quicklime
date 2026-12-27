@@ -7,7 +7,6 @@ use crate::codec::jpeg_lossless::transform_jpeg_lossless;
 use crate::codec::{
     AnimatedFormat, PngCompressionLevel, SaveFormat, SaveOptions, WebpAnimOptions,
     detect_webp_is_lossless, encode_rgba_with_options, transform_animation_with_options,
-    write_file_atomic,
 };
 use crate::ops::{AnimEditState, CropRect, Orientation};
 use crate::ui::{SavePanelState, format_file_size};
@@ -774,7 +773,9 @@ impl QuicklimeApp {
             }
         };
 
-        if let Err(err) = write_file_atomic(&target_path, &encoded.bytes) {
+        if let Err(err) =
+            self.write_image_output(&target_path, &encoded.bytes, target.is_crop_export)
+        {
             self.ui_state
                 .show_toast(format!("Save failed: {err}"), Duration::from_secs(4));
             self.request_redraw();
@@ -796,7 +797,6 @@ impl QuicklimeApp {
             {
                 session.mark_saved();
             }
-            self.record_saved_active_path(&target_path, byte_len);
             self.sync_edit_ui_state();
             self.update_window_title();
         }

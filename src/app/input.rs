@@ -257,16 +257,7 @@ impl QuicklimeApp {
                 }
                 UiAction::UnsavedDiscard => {
                     self.ui_state.unsaved_modal = None;
-                    self.edit.session = None;
-                    self.edit.jpeg_lossless = None;
-                    self.clear_anim_edit_state();
-                    self.ui_state.crop = None;
-                    self.ui_state.censor = None;
-                    self.clear_adjust_panel();
-                    self.close_qr_reader();
-                    self.close_save_panel(false);
-                    self.sync_edit_ui_state();
-                    self.update_window_title();
+                    // The switch clears the session only when the replacement is ready.
                     if let Some(action) = self.edit.pending_unsaved_action.take() {
                         self.execute_pending_unsaved_action(action);
                     }

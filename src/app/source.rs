@@ -8,8 +8,8 @@ use crate::ops::{dirs_match, next_index_after_delete};
 use crate::platform::{self, FolderWatcher};
 use crate::source::archive::{self, ArchiveOpenError};
 use crate::source::{
-    EntryId, FolderSortOrder, FolderSource, ImageSource, SourceError, is_archive_path,
-    is_supported_video_extension, normalized_path_id,
+    EntryId, EntryRevision, FolderSortOrder, FolderSource, ImageSource, SourceError,
+    is_archive_path, is_supported_video_extension, normalized_path_id,
 };
 use crate::ui::PasswordPromptState;
 use crate::video::VideoLoadState;
@@ -19,6 +19,7 @@ use super::{AppEvent, QuicklimeApp, absolutize_path, archive_password_key, resol
 
 pub(super) struct OpenOutcome {
     pub(super) generation: u64,
+    edit_generation: u64,
     pub(super) path: PathBuf,
     pub(super) result: OpenResult,
 }
@@ -42,6 +43,8 @@ pub(super) struct SourceState {
     pub(super) archive_passwords: HashMap<PathBuf, String>,
     pub(super) active_index: usize,
     pub(super) active_entry_id: Option<EntryId>,
+    /// Disk revision represented by the displayed image or its most recent in-place save.
+    pub(super) backing_revision: Option<EntryRevision>,
     pub(super) folder_watcher: Option<FolderWatcher>,
     pub(super) folder_rescan_at: Option<Instant>,
     pub(super) folder_rescan_in_flight: bool,
@@ -56,11 +59,16 @@ impl SourceState {
         self.unavailable_entry.is_some() && self.unavailable_entry == self.active_entry_id
     }
 
-    /// Keeps the active index tied to its original file until a missing file's edits are resolved.
+    /// Keeps the active index tied to its original revision while edits are unresolved.
     fn defer_rescan_for_edits(&mut self, dirty: bool, scan: Option<&FolderSource>) -> bool {
         if dirty
             && let Some(id) = &self.active_entry_id
-            && scan.and_then(|folder| folder.index_of(id)).is_none()
+            && !scan.is_some_and(|folder| {
+                folder.index_of(id).is_some_and(|idx| {
+                    self.backing_revision
+                        .is_none_or(|rev| rev == folder.entry_revision(idx))
+                })
+            })
         {
             self.unavailable_entry = Some(id.clone());
         }
@@ -78,6 +86,7 @@ impl SourceState {
             archive_passwords: HashMap::new(),
             active_index: 0,
             active_entry_id: None,
+            backing_revision: None,
             folder_watcher: None,
             folder_rescan_at: None,
             folder_rescan_in_flight: false,
@@ -175,6 +184,7 @@ impl QuicklimeApp {
         task: impl FnOnce() -> OpenResult + Send + 'static,
     ) {
         let results = Arc::clone(&self.source.open_results);
+        let edit_generation = self.edit.generation;
         let proxy = self.proxy.clone();
         let err_path = path.clone();
         let spawn_res = std::thread::Builder::new()
@@ -189,6 +199,7 @@ impl QuicklimeApp {
                 if let Ok(mut guard) = results.lock() {
                     guard.push(OpenOutcome {
                         generation,
+                        edit_generation,
                         path,
                         result,
                     });
@@ -215,6 +226,18 @@ impl QuicklimeApp {
                 continue;
             }
             self.ui_state.opening_label = None;
+            if self.edit.has_unsaved_edits()
+                && self.edit.generation != outcome.edit_generation
+                && !self.completes_startup_image(&outcome.result)
+            {
+                self.ui_state.loading = false;
+                self.ui_state.show_toast(
+                    "Open canceled because the current image was edited.",
+                    Duration::from_secs(4),
+                );
+                self.request_redraw();
+                continue;
+            }
 
             match outcome.result {
                 OpenResult::Folder(Ok((folder, start_index, matched_explorer))) => {
@@ -280,6 +303,23 @@ impl QuicklimeApp {
                 },
             }
         }
+    }
+
+    fn completes_startup_image(&self, result: &OpenResult) -> bool {
+        let OpenResult::Folder(Ok((folder, index, _))) = result else {
+            return false;
+        };
+        self.startup
+            .fast_opened_image
+            .as_ref()
+            .is_some_and(|(path, revision, img)| {
+                self.media
+                    .active_image
+                    .as_ref()
+                    .is_some_and(|active| Arc::ptr_eq(active, img))
+                    && folder.entry_path(*index).as_ref() == Some(path)
+                    && folder.entry_revision(*index) == *revision
+            })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -405,7 +445,7 @@ impl QuicklimeApp {
 
     pub(super) fn apply_open_error(&mut self, path: PathBuf, err: String) {
         self.ui_state.opening_label = None;
-        if self.source.source.is_some() {
+        if self.source.source.is_some() || self.edit.has_unsaved_edits() {
             self.ui_state.loading = self.media.active_image.is_none()
                 && self.media.video_player.is_none()
                 && self.ui_state.error_message.is_none();
@@ -517,8 +557,13 @@ impl QuicklimeApp {
                 })
         };
 
-        if !already_active && !self.guard_unsaved(PendingUnsavedAction::SelectEntry(index)) {
-            return;
+        if !already_active {
+            let Some(id) = source.entry_id(index) else {
+                return;
+            };
+            if !self.guard_unsaved(PendingUnsavedAction::SelectEntry(id)) {
+                return;
+            }
         }
         self.select_entry_immediate(index);
     }
@@ -562,6 +607,9 @@ impl QuicklimeApp {
                 })
         };
 
+        if self.source.active_file_unavailable() && !already_active {
+            self.schedule_folder_rescan(self.source.source_id);
+        }
         self.source.active_index = index;
         self.source.active_entry_id = source.entry_id(index);
         self.source.pending_reload_notice_key = None;
@@ -578,6 +626,7 @@ impl QuicklimeApp {
             self.ui_state.entry_count = source.len();
             self.ui_state.expand_ancestors_of(index);
             self.ui_state.loading = false;
+            self.sync_edit_ui_state();
             self.refresh_fs_metadata();
             self.request_or_prefetch_active(&source, index);
             self.update_window_title();
@@ -657,15 +706,12 @@ impl QuicklimeApp {
         if len <= 1 {
             return;
         }
-        if !self.guard_unsaved(PendingUnsavedAction::StepEntry(delta)) {
-            return;
-        }
         let next = (self.source.active_index as isize + delta).rem_euclid(len as isize) as usize;
-        self.select_entry_immediate(next);
+        self.select_entry(next);
     }
 
     fn request_or_prefetch_active(&mut self, source: &Arc<dyn ImageSource>, index: usize) {
-        if self.media.active_image.is_some()
+        if (self.media.active_image.is_some() && self.source.pending_reload_notice_key.is_none())
             || self.startup_fast_decode_matches_entry(source.as_ref(), index)
         {
             self.cache
@@ -692,7 +738,8 @@ impl QuicklimeApp {
                 continue;
             }
             if res.cancelled {
-                if self.media.active_image.is_none()
+                if (self.media.active_image.is_none()
+                    || self.source.pending_reload_notice_key.as_ref() == Some(&res.key))
                     && let Some(source) = self.source.source.clone()
                 {
                     self.request_or_prefetch_active(&source, self.source.active_index);
@@ -791,8 +838,6 @@ impl QuicklimeApp {
                 }
                 Err(err) => {
                     // An external writer may have been mid-flush when the 180 ms rescan fired; schedule one retry.
-                    let is_reload =
-                        self.source.pending_reload_notice_key.as_ref() == Some(&res.key);
                     if is_reload
                         && self.source.active_folder.is_some()
                         && self.source.pending_write_retry_key.as_ref() != Some(&res.key)
@@ -815,7 +860,12 @@ impl QuicklimeApp {
         }
     }
 
-    pub(super) fn reconcile_entry_removed(&mut self, removed_id: &EntryId, removed_path: &Path) {
+    pub(super) fn reconcile_entry_removed(
+        &mut self,
+        removed_id: &EntryId,
+        removed_path: &Path,
+        edit_generation: u64,
+    ) {
         let Some(folder) = self.source.active_folder.clone() else {
             return;
         };
@@ -823,6 +873,10 @@ impl QuicklimeApp {
             return;
         };
         let was_active = self.source.active_entry_id.as_ref() == Some(&resolved_id);
+        if was_active && self.edit.has_unsaved_edits() && self.edit.generation != edit_generation {
+            self.apply_folder_rescan_result(Ok(folder.without_entry(&resolved_id)));
+            return;
+        }
         let old_len = folder.len();
         let removed_idx = folder
             .index_of(&resolved_id)
@@ -940,7 +994,7 @@ impl QuicklimeApp {
     ) {
         self.source.folder_rescan_in_flight = false;
 
-        if source_id == self.source.source_id {
+        if source_id == self.source.source_id && !self.source.folder_rescan_pending {
             self.apply_folder_rescan_result(res);
         }
 
@@ -950,7 +1004,7 @@ impl QuicklimeApp {
         self.request_redraw();
     }
 
-    fn apply_folder_rescan_result(&mut self, res: Result<FolderSource, String>) {
+    pub(super) fn apply_folder_rescan_result(&mut self, res: Result<FolderSource, String>) {
         if self
             .source
             .defer_rescan_for_edits(self.edit.has_unsaved_edits(), res.as_ref().ok())
@@ -959,7 +1013,7 @@ impl QuicklimeApp {
             self.ui_state.rename_prompt = None;
             self.sync_edit_ui_state();
             self.ui_state.show_toast(
-                "Original file unavailable. Unsaved edits are still open.",
+                "Original file changed or unavailable. Unsaved edits are still open.",
                 Duration::from_secs(5),
             );
             return;
@@ -1002,6 +1056,17 @@ impl QuicklimeApp {
             rescanned
         };
         if prev_folder.content_matches(&rescanned) {
+            if self.source.pending_write_retry_key.is_some()
+                && self.source.pending_write_retry_key == self.source.pending_reload_notice_key
+                && !self.edit.has_unsaved_edits()
+                && let Some(source) = self.source.source.clone()
+            {
+                self.cache.request_and_prefetch(
+                    &source,
+                    self.source.source_id,
+                    self.source.active_index,
+                );
+            }
             return;
         }
 
@@ -1039,24 +1104,11 @@ impl QuicklimeApp {
                 self.update_window_title();
 
                 if old_revision != Some(new_rev) {
-                    let is_self_save = self
-                        .edit
-                        .last_self_save
-                        .as_ref()
-                        .zip(self.ui_state.active_path.as_ref())
-                        .is_some_and(|((saved_path, saved_at), cur_path)| {
-                            normalized_path_id(saved_path) == normalized_path_id(cur_path)
-                                && saved_at.elapsed() <= Duration::from_secs(3)
-                        });
-                    let is_edit_dirty = self.edit.has_unsaved_edits();
-
-                    if is_self_save || is_edit_dirty {
-                        if is_self_save {
-                            self.edit.last_self_save = None;
-                            self.refresh_fs_metadata();
-                        }
+                    self.source.pending_write_retry_key = None;
+                    self.source.pending_reload_notice_key = None;
+                    if self.source.backing_revision == Some(new_rev) {
+                        self.refresh_fs_metadata();
                     } else if entry_is_video(updated_arc.as_ref(), new_idx) {
-                        self.source.pending_reload_notice_key = None;
                         self.open_video_entry(&source, new_idx);
                         self.ui_state
                             .show_toast("Reloaded updated video", Duration::from_secs(2));
@@ -1137,6 +1189,91 @@ mod tests {
     use super::*;
 
     #[test]
+    #[cfg(windows)]
+    fn jpeg_session_preserves_visible_pixels_across_save_drag_and_undo() {
+        use crate::app::edit::SaveOutcome;
+        use crate::ui::UiAction;
+        use winit::event_loop::EventLoop;
+        use winit::platform::windows::EventLoopBuilderExtWindows;
+
+        let event_loop = EventLoop::<AppEvent>::with_user_event()
+            .with_any_thread(true)
+            .build()
+            .unwrap();
+        let mut app = QuicklimeApp::new(
+            None,
+            event_loop.create_proxy(),
+            None,
+            Default::default(),
+            None,
+            None,
+        );
+        let dir =
+            std::env::temp_dir().join(format!("quicklime_edit_session_{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("color.jpg");
+        image::RgbImage::from_pixel(16, 16, image::Rgb([240u8, 24, 18]))
+            .save(&path)
+            .unwrap();
+        let (folder, index) = FolderSource::open(&path).unwrap();
+        let source = Arc::new(folder);
+        app.source.active_folder = Some(source.clone());
+        app.source.source = Some(source.clone());
+        let decoded =
+            crate::codec::decode_bytes(&std::fs::read(&path).unwrap(), Some("jpg")).unwrap();
+        let key = cache_key_for(source.as_ref(), app.source.source_id, index).unwrap();
+        app.cache.insert(key, Arc::new(decoded));
+        app.select_entry_immediate(index);
+        app.source.open_results.lock().unwrap().push(OpenOutcome {
+            generation: app.source.open_generation,
+            edit_generation: app.edit.generation,
+            path: dir.clone(),
+            result: OpenResult::Folder(Ok((source.rescan().unwrap(), index, false))),
+        });
+        app.apply_monochrome();
+        app.handle_source_opened();
+        assert!(app.edit.has_unsaved_edits());
+        app.request_delete_active(true);
+        assert!(
+            !app.ui_state
+                .unsaved_modal
+                .as_ref()
+                .unwrap()
+                .can_save_in_place
+        );
+        app.handle_ui_actions(vec![UiAction::UnsavedDiscard]);
+        assert!(app.ui_state.delete_confirm.take().is_some());
+        assert!(app.edit.has_unsaved_edits());
+
+        app.edit.session.as_mut().unwrap().mark_saved();
+        let drag = app.prepare_drag_out_file().unwrap();
+        assert_ne!(drag.path(), path);
+        let gray = image::open(drag.path())
+            .unwrap()
+            .to_rgb8()
+            .get_pixel(0, 0)
+            .0;
+        assert_eq!(gray[0], gray[1]);
+        assert_eq!(app.save_active_image(false), SaveOutcome::Saved);
+        app.undo_edit();
+        assert_eq!(app.save_active_image(false), SaveOutcome::Saved);
+        let restored = image::open(&path).unwrap().to_rgb8().get_pixel(0, 0).0;
+        assert!(restored[0] > 200 && restored[1] < 60);
+
+        let target = dir.join("next.jpg");
+        std::fs::copy(&path, &target).unwrap();
+        app.apply_folder_rescan_result(source.rescan());
+        app.apply_monochrome();
+        app.step_entry(1);
+        std::fs::copy(&path, dir.join("a.jpg")).unwrap();
+        app.apply_folder_rescan_result(source.rescan());
+        app.handle_ui_actions(vec![UiAction::UnsavedDiscard]);
+        assert_eq!(app.ui_state.active_path.as_ref(), Some(&target));
+        drop(app);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn rescan_preserves_a_missing_edited_entry_even_when_its_index_is_reused() {
         let dir =
             std::env::temp_dir().join(format!("quicklime_edited_rescan_{}", std::process::id()));
@@ -1147,7 +1284,12 @@ mod tests {
         let (folder, index) = FolderSource::open(&path).unwrap();
         let mut state = SourceState::new();
         state.active_entry_id = folder.entry_id(index);
+        state.backing_revision = Some(folder.entry_revision(index));
         assert!(!state.defer_rescan_for_edits(true, Some(&folder)));
+
+        std::fs::write(&path, b"replacement").unwrap();
+        assert!(state.defer_rescan_for_edits(true, Some(&folder.rescan().unwrap())));
+        state.unavailable_entry = None;
 
         std::fs::remove_file(&path).unwrap();
         let scan = folder.rescan().unwrap();

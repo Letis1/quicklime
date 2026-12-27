@@ -7,7 +7,7 @@ use std::time::{Duration, Instant};
 use crate::codec::jpeg_lossless::transform_jpeg_lossless;
 use crate::codec::{
     ANIMATION_IN_MEMORY_BUDGET_BYTES, AnimatedFormat, DecodedFrame, SaveFormat, SaveOptions,
-    WEBP_MAX_DIMENSION, encode_rgba_with_options, transform_animation, write_file_atomic,
+    WEBP_MAX_DIMENSION, encode_rgba_with_options, transform_animation, write_file_atomic_checked,
 };
 use crate::ops::{
     AnimEditSession, AnimEditState, AnimGeometricOp, CensorMode, CropRect, CropTransform,
@@ -18,7 +18,8 @@ use crate::ops::{
     render_censor_preview_rgba, resize_rgba, rotate_90_ccw, rotate_90_cw, rotate_180,
 };
 use crate::platform;
-use crate::source::{MemorySource, normalized_path_id};
+use crate::source::folder::{MAX_ENCODED_FILE_BYTES, read_bytes_and_revision_with_limit};
+use crate::source::{EntryId, MemorySource};
 use crate::ui::{
     CensorUiState, ColorAdjustUiState, CropUiState, ResizeModalState, UnsavedModalState,
 };
@@ -28,8 +29,11 @@ use super::{AppEvent, QuicklimeApp};
 
 #[derive(Debug, Clone)]
 pub(super) enum PendingUnsavedAction {
-    StepEntry(isize),
-    SelectEntry(usize),
+    SelectEntry(EntryId),
+    Delete {
+        entry_id: EntryId,
+        permanent: bool,
+    },
     OpenPath(PathBuf),
     OpenMemory {
         source: Arc<MemorySource>,
@@ -205,6 +209,8 @@ pub(super) enum SaveOutcome {
 }
 
 pub(super) struct EditState {
+    /// Advances on every edit, including undo and redo, across all documents.
+    pub(super) generation: u64,
     pub(super) session: Option<EditSession>,
     pub(super) jpeg_lossless: Option<JpegLosslessPlan>,
     pub(super) anim_edit: Option<(AnimatedFormat, AnimEditSession)>,
@@ -221,7 +227,6 @@ pub(super) struct EditState {
     pub(super) last_censor_strength: u32,
     pub(super) censor_preview_key: Option<(usize, CropRect, CensorMode, u32)>,
     pub(super) pending_unsaved_action: Option<PendingUnsavedAction>,
-    pub(super) last_self_save: Option<(PathBuf, Instant)>,
     pub(super) save_options: SaveOptions,
     pub(super) save_preview: SavePreviewRuntime,
 }
@@ -229,6 +234,7 @@ pub(super) struct EditState {
 impl EditState {
     pub(super) fn new(on_save_estimate_ready: impl Fn() + Send + Sync + 'static) -> Self {
         Self {
+            generation: 0,
             session: None,
             jpeg_lossless: None,
             anim_edit: None,
@@ -245,7 +251,6 @@ impl EditState {
             last_censor_strength: 16,
             censor_preview_key: None,
             pending_unsaved_action: None,
-            last_self_save: None,
             save_options: SaveOptions::default(),
             save_preview: SavePreviewRuntime::new(on_save_estimate_ready),
         }
@@ -404,7 +409,11 @@ impl QuicklimeApp {
         self.ui_state.can_edit_redo = can_redo;
         self.ui_state.can_save_in_place = can_save_in_place;
         if let Some(prompt) = &mut self.ui_state.unsaved_modal {
-            prompt.can_save_in_place = can_save_in_place;
+            prompt.can_save_in_place = can_save_in_place
+                && !matches!(
+                    self.edit.pending_unsaved_action,
+                    Some(PendingUnsavedAction::Delete { .. })
+                );
         }
     }
 
@@ -462,6 +471,7 @@ impl QuicklimeApp {
         prev_dims: (u32, u32),
         crop_op: Option<CropTransform>,
     ) {
+        self.edit.generation += 1;
         self.cancel_and_clear_svg_zoom();
         // Pause and detach multi-frame streaming when pixel edits alter the active frame.
         self.media.anim_stream = None;
@@ -533,7 +543,7 @@ impl QuicklimeApp {
                 Some(op),
                 Some(AnimDeltaFallback::Orientation(op)),
             );
-            self.schedule_anim_pre_encode(anim_fmt, &next_state);
+            self.on_animation_edited(anim_fmt, &next_state);
             return;
         }
 
@@ -933,7 +943,7 @@ impl QuicklimeApp {
                     None,
                     Some(AnimDeltaFallback::Crop(rect)),
                 );
-                self.schedule_anim_pre_encode(anim_fmt, &next_state);
+                self.on_animation_edited(anim_fmt, &next_state);
             } else {
                 self.sync_camera_transform();
                 self.request_redraw();
@@ -1102,7 +1112,7 @@ impl QuicklimeApp {
                         None,
                         Some(AnimDeltaFallback::Resize(width, height, filter)),
                     );
-                    self.schedule_anim_pre_encode(anim_fmt, &next_state);
+                    self.on_animation_edited(anim_fmt, &next_state);
                 }
                 Ok(false) => {
                     self.request_redraw();
@@ -1120,6 +1130,29 @@ impl QuicklimeApp {
         });
     }
 
+    fn read_original_bytes(&self) -> Result<Vec<u8>, String> {
+        let source = self
+            .source
+            .source
+            .as_ref()
+            .ok_or("No active image source")?;
+        if self.source.active_folder.is_some() {
+            let path = source
+                .entry_path(self.source.active_index)
+                .ok_or("Original file unavailable")?;
+            let (bytes, revision) =
+                read_bytes_and_revision_with_limit(&path, MAX_ENCODED_FILE_BYTES)
+                    .map_err(|err| err.to_string())?;
+            if self.source.backing_revision != Some(revision) {
+                return Err("Original file changed on disk".to_owned());
+            }
+            return Ok(bytes);
+        }
+        source
+            .read_bytes(self.source.active_index)
+            .map_err(|err| err.to_string())
+    }
+
     pub(super) fn ensure_jpeg_source_bytes(&mut self) -> Option<Arc<[u8]>> {
         if let Some(plan) = &self.edit.jpeg_lossless
             && let Some(bytes) = &plan.source_bytes
@@ -1129,17 +1162,7 @@ impl QuicklimeApp {
         if self.source.active_file_unavailable() {
             return None;
         }
-        let raw = self
-            .source
-            .source
-            .as_ref()
-            .and_then(|src| src.read_bytes(self.source.active_index).ok())
-            .or_else(|| {
-                self.ui_state
-                    .active_path
-                    .as_deref()
-                    .and_then(|p| std::fs::read(p).ok())
-            })?;
+        let raw = self.read_original_bytes().ok()?;
         let arc: Arc<[u8]> = Arc::from(raw);
         if let Some(plan) = &mut self.edit.jpeg_lossless {
             plan.source_bytes = Some(Arc::clone(&arc));
@@ -1175,14 +1198,7 @@ impl QuicklimeApp {
             self.edit.anim_source_bytes = Some(Arc::clone(&bytes));
             return Ok(bytes);
         }
-        let source = self
-            .source
-            .source
-            .as_ref()
-            .ok_or_else(|| "no active image source".to_owned())?;
-        let raw = source
-            .read_bytes(self.source.active_index)
-            .map_err(|err| format!("failed to read animation bytes: {err}"))?;
+        let raw = self.read_original_bytes()?;
         let bytes: Arc<[u8]> = Arc::from(raw);
         self.edit.anim_source_bytes = Some(Arc::clone(&bytes));
         Ok(bytes)
@@ -1246,11 +1262,8 @@ impl QuicklimeApp {
         self.request_redraw();
     }
 
-    pub(super) fn schedule_anim_pre_encode(
-        &mut self,
-        format: AnimatedFormat,
-        state: &AnimEditState,
-    ) {
+    fn on_animation_edited(&mut self, format: AnimatedFormat, state: &AnimEditState) {
+        self.edit.generation += 1;
         self.cancel_anim_pre_encode();
         if let Some(staged) = &self.edit.anim_staged
             && staged.format == format
@@ -1513,7 +1526,7 @@ impl QuicklimeApp {
                 self.update_window_title();
                 self.request_redraw();
             }
-            self.schedule_anim_pre_encode(anim_fmt, &next_state);
+            self.on_animation_edited(anim_fmt, &next_state);
         }
     }
 
@@ -1544,7 +1557,7 @@ impl QuicklimeApp {
                 self.update_window_title();
                 self.request_redraw();
             }
-            self.schedule_anim_pre_encode(anim_fmt, &next_state);
+            self.on_animation_edited(anim_fmt, &next_state);
         }
     }
 
@@ -1580,20 +1593,56 @@ impl QuicklimeApp {
         (format!("{stem}{stem_suffix}"), default_dir, default_ext)
     }
 
-    pub(super) fn record_saved_active_path(&mut self, saved_path: &Path, byte_len: u64) {
-        if self
-            .ui_state
-            .active_path
-            .as_ref()
-            .is_some_and(|p| normalized_path_id(p) == normalized_path_id(saved_path))
-        {
-            self.edit.last_self_save = Some((saved_path.to_path_buf(), Instant::now()));
+    pub(super) fn write_image_output(
+        &mut self,
+        target: &Path,
+        bytes: &[u8],
+        crop_export: bool,
+    ) -> Result<(), String> {
+        let active = self.source.active_folder.is_some()
+            && self
+                .ui_state
+                .active_path
+                .as_deref()
+                .is_some_and(|path| super::paths_match(target, path));
+        let expected = if active {
+            if matches!(
+                self.edit.pending_unsaved_action,
+                Some(PendingUnsavedAction::Delete { .. })
+            ) {
+                return Err(
+                    "The original file is pending deletion. A separate copy is required."
+                        .to_owned(),
+                );
+            }
+            Some(
+                self.source
+                    .backing_revision
+                    .ok_or("Original file revision unavailable")?,
+            )
+        } else {
+            None
+        };
+        let revision = write_file_atomic_checked(target, bytes, expected)?;
+        if active {
+            self.source.folder_rescan_pending |= self.source.folder_rescan_in_flight;
+            self.schedule_folder_rescan(self.source.source_id);
+        }
+        if active && !crop_export {
+            self.source.backing_revision = Some(revision);
+            // A lossless plan is relative to the original JPEG, including after undo.
+            self.edit.jpeg_lossless = self
+                .edit
+                .jpeg_lossless
+                .take()
+                .filter(|plan| plan.source_bytes.is_some());
             if let Some(entry_id) = &self.source.active_entry_id {
                 self.cache.remove_entry(self.source.source_id, entry_id);
             }
-            self.ui_state.file_size = Some(byte_len);
+            self.ui_state.file_size = Some(revision.byte_size);
             self.refresh_fs_metadata();
         }
+        Ok(())
     }
 
     pub(super) fn save_active_image(&mut self, force_save_as: bool) -> SaveOutcome {
@@ -1656,14 +1705,12 @@ impl QuicklimeApp {
                     }
                 }
             };
-            let byte_len = encoded.len() as u64;
-            if let Err(err) = write_file_atomic(&target_path, &encoded) {
+            if let Err(err) = self.write_image_output(&target_path, &encoded, false) {
                 self.ui_state
                     .show_toast(format!("Save failed: {err}"), Duration::from_secs(4));
                 self.request_redraw();
                 return SaveOutcome::Failed;
             }
-            self.record_saved_active_path(&target_path, byte_len);
             if let Some(session) = &mut self.edit.session {
                 session.mark_saved();
             }
@@ -1701,14 +1748,12 @@ impl QuicklimeApp {
                     return SaveOutcome::Failed;
                 }
             };
-            let byte_len = encoded.len() as u64;
-            if let Err(err) = write_file_atomic(&target_path, &encoded) {
+            if let Err(err) = self.write_image_output(&target_path, &encoded, false) {
                 self.ui_state
                     .show_toast(format!("Save failed: {err}"), Duration::from_secs(4));
                 self.request_redraw();
                 return SaveOutcome::Failed;
             }
-            self.record_saved_active_path(&target_path, byte_len);
             if let Some((_, session)) = &mut self.edit.anim_edit {
                 session.mark_saved();
             }
@@ -1743,9 +1788,8 @@ impl QuicklimeApp {
         }
 
         let action_description = match &action {
-            PendingUnsavedAction::StepEntry(_) | PendingUnsavedAction::SelectEntry(_) => {
-                "switching images"
-            }
+            PendingUnsavedAction::SelectEntry(_) => "switching images",
+            PendingUnsavedAction::Delete { .. } => "deleting the original file",
             PendingUnsavedAction::OpenPath(_) => "opening another file",
             PendingUnsavedAction::OpenMemory { .. } => "opening another image",
             PendingUnsavedAction::PasteImage => "pasting from clipboard",
@@ -1762,10 +1806,12 @@ impl QuicklimeApp {
         self.ui_state.wallpaper_modal = None;
         self.ui_state.resize_modal = None;
         self.sync_edit_ui_state();
+        let can_save_in_place = self.ui_state.can_save_in_place
+            && !matches!(action, PendingUnsavedAction::Delete { .. });
         self.edit.pending_unsaved_action = Some(action);
         self.ui_state.unsaved_modal = Some(UnsavedModalState {
             display_name,
-            can_save_in_place: self.ui_state.can_save_in_place,
+            can_save_in_place,
             action_description,
         });
         self.request_redraw();
@@ -1774,17 +1820,25 @@ impl QuicklimeApp {
 
     pub(super) fn execute_pending_unsaved_action(&mut self, action: PendingUnsavedAction) {
         match action {
-            PendingUnsavedAction::StepEntry(delta) => {
-                if let Some(source) = &self.source.source
-                    && !source.is_empty()
-                {
-                    let len = source.len();
-                    let next = (self.source.active_index as isize + delta).rem_euclid(len as isize)
-                        as usize;
-                    self.select_entry_immediate(next);
+            PendingUnsavedAction::SelectEntry(id) => {
+                if let Some(index) = self.source.source.as_ref().and_then(|s| s.index_of(&id)) {
+                    self.select_entry_immediate(index);
+                } else {
+                    self.ui_state.show_toast(
+                        "Selected file is no longer available",
+                        Duration::from_secs(3),
+                    );
+                    self.request_redraw();
                 }
             }
-            PendingUnsavedAction::SelectEntry(idx) => self.select_entry_immediate(idx),
+            PendingUnsavedAction::Delete {
+                entry_id,
+                permanent,
+            } => {
+                if self.source.active_entry_id.as_ref() == Some(&entry_id) {
+                    self.delete_active_immediate(permanent);
+                }
+            }
             PendingUnsavedAction::OpenPath(path) => self.open_path_immediate(path),
             PendingUnsavedAction::OpenMemory {
                 source,
@@ -1816,7 +1870,7 @@ impl QuicklimeApp {
                 .get_or_insert_with(|| (anim_fmt, AnimEditSession::new(src_w, src_h)));
             session.push_monochrome();
             let next_state = session.current().clone();
-            self.schedule_anim_pre_encode(anim_fmt, &next_state);
+            self.on_animation_edited(anim_fmt, &next_state);
             self.sync_edit_ui_state();
             self.sync_camera_transform();
             self.update_window_title();

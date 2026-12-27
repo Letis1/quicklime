@@ -238,6 +238,7 @@ impl QuicklimeApp {
     }
 
     pub(super) fn clear_active_media(&mut self) {
+        self.source.backing_revision = None;
         self.cancel_and_clear_svg_zoom();
         self.media.active_image = None;
         self.media.active_displayed_frame = None;
@@ -684,6 +685,18 @@ impl QuicklimeApp {
     }
 
     pub(super) fn activate_decoded_image(&mut self, img: Arc<DecodedImage>) {
+        self.source.backing_revision = self
+            .startup
+            .fast_opened_image
+            .as_ref()
+            .filter(|(_, _, fast)| Arc::ptr_eq(fast, &img))
+            .map(|(_, revision, _)| *revision)
+            .or_else(|| {
+                self.source
+                    .active_folder
+                    .as_ref()
+                    .map(|folder| folder.entry_revision(self.source.active_index))
+            });
         self.cancel_and_clear_svg_zoom();
         self.media.anim_stream = None;
         self.media.anim_waiting_frame = None;
